@@ -1,0 +1,22 @@
+[package]
+name = "plum"
+version = "0.1.0"
+edition = "2024"
+authors = ["Quentin Richert <noreply@richert.co>"]
+description = "Prune stuff."
+keywords = ["file-management", "media", "images", "video"]
+categories = ["filesystem", "multimedia"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/qrichert/plum.git"
+readme = "README.md"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
+
+[dependencies]
