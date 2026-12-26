@@ -43,6 +43,7 @@ pub struct Player<'a> {
     target: Option<Surface>,
     pub state: State,
     seeking: bool,
+    resume_video: bool,
 }
 
 #[derive(Debug)]
@@ -84,10 +85,16 @@ impl<'a> Player<'a> {
             target: None,
             state: State::Idle,
             seeking: false,
+            resume_video: false,
         })
     }
 
     pub fn open(&mut self, path: Option<&Path>) {
+        // Loading pauses mpv. Photos and failed previews must not
+        // overwrite the last video's playback state.
+        if let Some(playing) = self.state.playing(self.mpv) {
+            self.resume_video = playing;
+        }
         self.seeking = false;
         self.state =
             State::open(self.mpv, path).unwrap_or_else(|error| State::Failed(error.to_string()));
@@ -114,7 +121,7 @@ impl<'a> Player<'a> {
     }
 
     pub fn paused(&self) -> bool {
-        self.mpv.get_property::<String>("pause").as_deref() == Ok("yes")
+        self.state.playing(self.mpv) != Some(true)
     }
 
     pub fn muted(&self) -> bool {
@@ -138,8 +145,6 @@ impl<'a> Player<'a> {
         if matches!(self.state, State::Idle | State::Failed(_)) {
             return Ok(());
         }
-        let was_loading = self.state.loading();
-        self.read_events()?;
         let scale = ui.ctx().pixels_per_point();
         // Convert viewport points to physical framebuffer pixels.
         let size = (rect.size() * scale).round();
@@ -148,6 +153,8 @@ impl<'a> Player<'a> {
         if width < 1 || height < 1 {
             return Ok(());
         }
+        let was_loading = self.state.loading();
+        self.read_events()?;
         if self.target.is_none() {
             self.target = Some(Surface::new(frame)?);
         }
@@ -166,6 +173,11 @@ impl<'a> Player<'a> {
         let updated = self.renderer.update()? & mpv_render_update::Frame != 0;
         if resized || updated || (was_loading && !self.state.loading()) {
             target.render(&self.renderer)?;
+        }
+        // A seek also emits `PlaybackRestart`. Only the first frame
+        // of a new video may resume playback.
+        if was_loading && matches!(self.state, State::Video) && self.resume_video {
+            self.mpv.set_property("pause", false)?;
         }
         if !self.state.loading() {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -195,6 +207,11 @@ impl<'a> Player<'a> {
 impl State {
     pub const fn loading(&self) -> bool {
         matches!(self, Self::WaitingForStart | Self::Loading)
+    }
+
+    fn playing(&self, mpv: &Mpv) -> Option<bool> {
+        matches!(self, Self::Video)
+            .then(|| mpv.get_property::<String>("pause").as_deref() == Ok("no"))
     }
 
     fn open(mpv: &Mpv, path: Option<&Path>) -> Result<Self, Error> {
@@ -354,11 +371,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_the_next_file_pauses_a_running_player() {
+    fn only_a_video_updates_playback_when_switching_files() {
+        let mpv = engine().unwrap();
+        assert_eq!(State::Video.playing(&mpv), Some(false));
+        mpv.set_property("pause", false).unwrap();
+        assert_eq!(State::Video.playing(&mpv), Some(true));
+        for state in [State::Idle, State::Image, State::Failed("Invalid".into())] {
+            assert_eq!(state.playing(&mpv), None);
+        }
+    }
+
+    #[test]
+    fn loading_always_starts_paused_until_the_file_is_identified() {
         let mpv = engine().unwrap();
         mpv.set_property("pause", false).unwrap();
-        // Loading is asynchronous. Even a failed decode must leave
-        // the next review item paused.
+        // A file can fail to decode, so wait for a video frame
+        // before resuming playback.
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         State::open(&mpv, Some(&file)).unwrap();
         assert_eq!(mpv.get_property::<String>("pause").unwrap(), "yes");

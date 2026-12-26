@@ -1,29 +1,54 @@
 //! Track temporary review decisions without touching files on disk.
 
-use std::collections::VecDeque;
 use std::mem;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Keep,
     Delete,
     Skip,
 }
 
+struct File {
+    path: PathBuf,
+    decision: Option<Decision>,
+}
+
 pub struct Review {
-    pending: VecDeque<PathBuf>,
-    skipped: VecDeque<PathBuf>,
+    // Indices distinguish repeated paths and keep decided files
+    // accessible when browsing the current pass.
+    files: Vec<File>,
+    order: Vec<usize>,
+    cursor: usize,
+    skipped: Vec<usize>,
     kept: usize,
     rejected: usize,
     history: Vec<ReviewStep>,
 }
 
+enum ReviewStep {
+    Decision {
+        cursor: usize,
+        previous: Option<Decision>,
+        skip_position: Option<usize>,
+    },
+    StartedSkippedPass(Vec<usize>),
+}
+
 impl Review {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         Self {
-            pending: paths.into(),
-            skipped: VecDeque::new(),
+            order: (0..paths.len()).collect(),
+            files: paths
+                .into_iter()
+                .map(|path| File {
+                    path,
+                    decision: None,
+                })
+                .collect(),
+            cursor: 0,
+            skipped: Vec::new(),
             kept: 0,
             rejected: 0,
             history: Vec::new(),
@@ -31,54 +56,74 @@ impl Review {
     }
 
     pub fn current(&self) -> Option<&Path> {
-        self.pending.front().map(PathBuf::as_path)
+        self.order
+            .get(self.cursor)
+            .map(|&index| self.files[index].path.as_path())
+    }
+
+    pub fn current_decision(&self) -> Option<Decision> {
+        self.files[*self.order.get(self.cursor)?].decision
+    }
+
+    pub const fn next(&mut self) -> bool {
+        if self.cursor + 1 >= self.order.len() {
+            return false;
+        }
+        self.cursor += 1;
+        true
+    }
+
+    pub const fn previous(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        true
     }
 
     pub fn decide(&mut self, decision: Decision) -> bool {
-        let Some(path) = self.pending.pop_front() else {
+        let Some(&index) = self.order.get(self.cursor) else {
             return false;
         };
-        match decision {
-            Decision::Keep => {
-                self.kept += 1;
-                self.history.push(ReviewStep::Kept(path));
-            }
-            Decision::Delete => {
-                self.rejected += 1;
-                self.history.push(ReviewStep::Rejected(path));
-            }
-            Decision::Skip => {
-                self.skipped.push_back(path);
-                self.history.push(ReviewStep::Skipped);
-            }
+        let previous = self.files[index].decision;
+        if previous != Some(decision) {
+            let skip_position = self.replace_decision(index, Some(decision), None);
+            self.history.push(ReviewStep::Decision {
+                cursor: self.cursor,
+                previous,
+                skip_position,
+            });
         }
+        // Browsing may have left undecided files before the cursor.
+        // One past the end displays the summary.
+        self.cursor = (self.cursor + 1..self.order.len())
+            .chain(0..self.cursor)
+            .find(|&position| self.files[self.order[position]].decision.is_none())
+            .unwrap_or(self.order.len());
         true
     }
 
     pub fn undo(&mut self) -> bool {
         while let Some(step) = self.history.pop() {
-            let path = match step {
-                ReviewStep::Kept(path) => {
-                    self.kept -= 1;
-                    path
+            match step {
+                ReviewStep::Decision {
+                    cursor,
+                    previous,
+                    skip_position,
+                } => {
+                    self.cursor = cursor;
+                    self.replace_decision(self.order[cursor], previous, skip_position);
+                    return true;
                 }
-                ReviewStep::Rejected(path) => {
-                    self.rejected -= 1;
-                    path
-                }
-                ReviewStep::Skipped => self
-                    .skipped
-                    .pop_back()
-                    .expect("The most recent skip is at the back of the skipped queue"),
-                ReviewStep::StartedSkippedPass => {
+                ReviewStep::StartedSkippedPass(order) => {
                     // Undo the preceding decision across the pass
                     // boundary. Starting a pass is not a decision.
-                    mem::swap(&mut self.pending, &mut self.skipped);
-                    continue;
+                    self.skipped = mem::replace(&mut self.order, order);
+                    for &index in &self.skipped {
+                        self.files[index].decision = Some(Decision::Skip);
+                    }
                 }
-            };
-            self.pending.push_front(path);
-            return true;
+            }
         }
         false
     }
@@ -87,11 +132,11 @@ impl Review {
         !self.history.is_empty()
     }
 
-    pub fn remaining(&self) -> usize {
-        self.pending.len()
+    pub const fn remaining(&self) -> usize {
+        self.files.len() - self.kept - self.rejected - self.skipped.len()
     }
 
-    pub fn skipped(&self) -> usize {
+    pub const fn skipped(&self) -> usize {
         self.skipped.len()
     }
 
@@ -104,18 +149,49 @@ impl Review {
     }
 
     pub fn review_skipped(&mut self) {
-        if self.pending.is_empty() && !self.skipped.is_empty() {
-            mem::swap(&mut self.pending, &mut self.skipped);
-            self.history.push(ReviewStep::StartedSkippedPass);
+        if self.current().is_some() || self.skipped.is_empty() {
+            return;
         }
+        let order = mem::replace(&mut self.order, mem::take(&mut self.skipped));
+        self.history.push(ReviewStep::StartedSkippedPass(order));
+        for &index in &self.order {
+            self.files[index].decision = None;
+        }
+        self.cursor = 0;
     }
-}
 
-enum ReviewStep {
-    Kept(PathBuf),
-    Rejected(PathBuf),
-    Skipped,
-    StartedSkippedPass,
+    /// Return the former skip position so undo preserves skip order.
+    fn replace_decision(
+        &mut self,
+        index: usize,
+        decision: Option<Decision>,
+        skip_position: Option<usize>,
+    ) -> Option<usize> {
+        let mut previous_position = None;
+        match mem::replace(&mut self.files[index].decision, decision) {
+            Some(Decision::Keep) => self.kept -= 1,
+            Some(Decision::Delete) => self.rejected -= 1,
+            Some(Decision::Skip) => {
+                let position = self
+                    .skipped
+                    .iter()
+                    .rposition(|&i| i == index)
+                    .expect("A skipped file belongs to the skipped queue");
+                self.skipped.remove(position);
+                previous_position = Some(position);
+            }
+            None => {}
+        }
+        match decision {
+            Some(Decision::Keep) => self.kept += 1,
+            Some(Decision::Delete) => self.rejected += 1,
+            Some(Decision::Skip) => self
+                .skipped
+                .insert(skip_position.unwrap_or(self.skipped.len()), index),
+            None => {}
+        }
+        previous_position
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +213,99 @@ mod tests {
         assert_eq!(review.current(), None);
         assert_eq!(review.remaining(), 0);
         assert!(!review.decide(Decision::Delete));
+    }
+
+    #[test]
+    fn browsing_visits_decided_files_without_adding_undo_steps() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into(), "c.png".into()]);
+
+        assert!(review.decide(Decision::Keep));
+        assert!(review.decide(Decision::Delete));
+        assert!(review.previous());
+        assert_eq!(review.current(), Some(Path::new("b.mp4")));
+        assert_eq!(review.current_decision(), Some(Decision::Delete));
+        assert!(review.previous());
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
+        assert_eq!(review.current_decision(), Some(Decision::Keep));
+        assert!(review.next());
+        assert!(review.next());
+        assert_eq!(review.current(), Some(Path::new("c.png")));
+
+        assert!(review.undo());
+        assert_eq!(review.current(), Some(Path::new("b.mp4")));
+        assert_eq!(review.current_decision(), None);
+    }
+
+    #[test]
+    fn navigation_at_boundaries_preserves_the_current_view() {
+        let mut review = Review::new(vec!["a.jpg".into()]);
+
+        assert!(!review.previous());
+        assert!(!review.next());
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
+
+        assert!(review.decide(Decision::Keep));
+        assert!(!review.next());
+        assert_eq!(review.current(), None);
+        assert!(review.previous());
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
+    }
+
+    #[test]
+    fn deciding_wraps_to_an_earlier_undecided_file() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into()]);
+
+        assert!(review.next());
+        assert!(review.decide(Decision::Keep));
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
+        assert_eq!(review.remaining(), 1);
+    }
+
+    #[test]
+    fn undo_restores_the_decision_replaced_by_a_correction() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into(), "c.png".into()]);
+
+        assert!(review.decide(Decision::Keep));
+        assert!(review.decide(Decision::Delete));
+        assert!(review.previous());
+        assert!(review.decide(Decision::Keep));
+        assert_eq!(review.current(), Some(Path::new("c.png")));
+        assert_eq!(review.kept(), 2);
+        assert_eq!(review.rejected(), 0);
+
+        assert!(review.undo());
+        assert_eq!(review.current(), Some(Path::new("b.mp4")));
+        assert_eq!(review.current_decision(), Some(Decision::Delete));
+        assert_eq!(review.kept(), 1);
+        assert_eq!(review.rejected(), 1);
+    }
+
+    #[test]
+    fn repeating_a_decision_advances_without_adding_an_undo_step() {
+        let mut review = Review::new(vec!["a.jpg".into()]);
+
+        assert!(review.decide(Decision::Keep));
+        assert!(review.previous());
+        assert!(review.decide(Decision::Keep));
+        assert_eq!(review.current(), None);
+
+        assert!(review.undo());
+        assert_eq!(review.current_decision(), None);
+        assert!(!review.can_undo());
+    }
+
+    #[test]
+    fn duplicate_paths_have_independent_decisions() {
+        let mut review = Review::new(vec!["a.jpg".into(), "a.jpg".into()]);
+
+        assert!(review.decide(Decision::Keep));
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
+        assert_eq!(review.current_decision(), None);
+        assert!(review.decide(Decision::Delete));
+        assert!(review.previous());
+        assert_eq!(review.current_decision(), Some(Decision::Delete));
+        assert!(review.previous());
+        assert_eq!(review.current_decision(), Some(Decision::Keep));
     }
 
     #[test]
@@ -198,6 +367,30 @@ mod tests {
         assert!(review.undo());
         assert_eq!(review.kept(), 0);
         assert_eq!(review.rejected(), 0);
+    }
+
+    #[test]
+    fn undo_returns_a_corrected_skip_to_its_original_position() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into(), "c.png".into()]);
+
+        assert!(review.next());
+        assert!(review.decide(Decision::Skip));
+        assert!(review.decide(Decision::Skip));
+        assert!(review.decide(Decision::Skip));
+        assert!(review.previous());
+        assert_eq!(review.current(), Some(Path::new("c.png")));
+        assert!(review.decide(Decision::Keep));
+        assert_eq!(review.skipped(), 2);
+
+        assert!(review.undo());
+        assert_eq!(review.current_decision(), Some(Decision::Skip));
+        assert!(review.decide(Decision::Skip));
+        review.review_skipped();
+        assert_eq!(review.current(), Some(Path::new("b.mp4")));
+        assert!(review.next());
+        assert_eq!(review.current(), Some(Path::new("c.png")));
+        assert!(review.next());
+        assert_eq!(review.current(), Some(Path::new("a.jpg")));
     }
 
     #[test]

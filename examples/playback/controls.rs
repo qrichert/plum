@@ -12,6 +12,7 @@ pub fn show(
     ui: &mut Ui,
     viewport: Rect,
     player: &Player<'_>,
+    fullscreen: bool,
     last_interaction: &mut f64,
 ) -> Option<Action> {
     let center = pos2(viewport.center().x, viewport.bottom() - 69.0);
@@ -91,7 +92,7 @@ pub fn show(
     }
     let expand = pos2(bounds.right() - 22.0, y);
     if icon_button(ui, expand, "Toggle fullscreen").clicked() {
-        action = Some(Action::Fullscreen);
+        action = Some(Action::Fullscreen(!fullscreen));
     }
     for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
         let corner = expand + vec2(x * 8.0, y * 6.0);

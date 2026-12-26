@@ -6,6 +6,7 @@ mod player;
 mod review;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Key, Rect, RichText, ViewportCommand, pos2, vec2,
@@ -45,6 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 review,
                 player,
                 last_interaction: 0.0,
+                requested_fullscreen: None,
+                fullscreen_ready_at: 0.0,
             }))
         }),
     )?;
@@ -55,15 +58,19 @@ struct PlayerApp<'a> {
     review: Review,
     player: Player<'a>,
     last_interaction: f64,
+    requested_fullscreen: Option<bool>,
+    fullscreen_ready_at: f64,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Decide(Decision),
+    Next,
+    Previous,
     Undo,
     ReviewSkipped,
     Playback(Playback),
-    Fullscreen,
+    Fullscreen(bool),
 }
 
 impl eframe::App for PlayerApp<'_> {
@@ -72,16 +79,26 @@ impl eframe::App for PlayerApp<'_> {
         ui.painter()
             .rect_filled(bounds, 0, Color32::from_rgb(25, 25, 29));
         let waiting = self.player.state.loading();
-        let mut action = ui.input(|input| input.events.iter().find_map(shortcut));
+        let fullscreen = self
+            .requested_fullscreen
+            .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
+        let mut action = ui.input(|input| keyboard_action(&input.events, fullscreen, waiting));
         if let Some(path) = self.review.current() {
             let viewport = show_path(ui, bounds, path);
             ui.painter().rect_filled(viewport, 0, Color32::BLACK);
             self.player.draw(ui, frame, viewport);
             match &self.player.state {
                 State::Video => {
-                    let controls =
-                        controls::show(ui, viewport, &self.player, &mut self.last_interaction);
-                    action = controls.or(action);
+                    let controls = controls::show(
+                        ui,
+                        viewport,
+                        &self.player,
+                        fullscreen,
+                        &mut self.last_interaction,
+                    );
+                    if !waiting {
+                        action = controls.or(action);
+                    }
                 }
                 State::Failed(reason) => {
                     message(
@@ -97,16 +114,14 @@ impl eframe::App for PlayerApp<'_> {
             self.finished(ui, bounds, &mut action);
         }
 
-        // A key pressed during loading still belongs to the old frame.
-        // Wait until the new frame has actually been presented.
         ui.add_enabled_ui(!waiting, |ui| self.actions(ui, bounds, &mut action));
-        if waiting {
-            if !self.player.state.loading() {
-                ui.ctx().request_repaint();
-            }
-        } else if let Some(action) = action {
+        if waiting && !self.player.state.loading() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(action) = action {
             self.apply(ui.ctx(), action);
         }
+        self.update_fullscreen(ui.ctx());
     }
 }
 
@@ -114,6 +129,8 @@ impl PlayerApp<'_> {
     fn apply(&mut self, context: &egui::Context, action: Action) {
         let changed = match action {
             Action::Decide(decision) => self.review.decide(decision),
+            Action::Next => self.review.next(),
+            Action::Previous => self.review.previous(),
             Action::Undo => self.review.undo(),
             Action::ReviewSkipped => {
                 self.review.review_skipped();
@@ -127,9 +144,8 @@ impl PlayerApp<'_> {
                 }
                 false
             }
-            Action::Fullscreen => {
-                let fullscreen = context.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                context.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+            Action::Fullscreen(fullscreen) => {
+                self.requested_fullscreen = Some(fullscreen);
                 false
             }
         };
@@ -137,6 +153,26 @@ impl PlayerApp<'_> {
             self.player.open(self.review.current());
         }
         context.request_repaint();
+    }
+
+    fn update_fullscreen(&mut self, context: &egui::Context) {
+        let Some(requested) = self.requested_fullscreen else {
+            return;
+        };
+        let (now, current) = context.input(|i| (i.time, i.viewport().fullscreen));
+        if now < self.fullscreen_ready_at {
+            context.request_repaint_after(Duration::from_secs_f64(self.fullscreen_ready_at - now));
+            return;
+        }
+        self.requested_fullscreen = None;
+        if current != Some(requested) {
+            context.send_viewport_cmd(ViewportCommand::Fullscreen(requested));
+            if cfg!(target_os = "macos") {
+                // AppKit can drop an exit during the Space animation.
+                // Allow 800 ms for it before sending another change.
+                self.fullscreen_ready_at = now + 0.8;
+            }
+        }
     }
 
     fn actions(&self, ui: &mut egui::Ui, bounds: Rect, action: &mut Option<Action>) {
@@ -186,8 +222,14 @@ impl PlayerApp<'_> {
                 *action = Some(command);
             }
         }
+        let decision = match self.review.current_decision() {
+            Some(Decision::Keep) => "Kept",
+            Some(Decision::Delete) => "Rejected",
+            Some(Decision::Skip) => "Skipped",
+            None => "No files changed",
+        };
         let status = format!(
-            "Preview only   ·   No files changed   ·   {} remaining",
+            "Preview only   ·   {decision}   ·   {} remaining",
             self.review.remaining()
         );
         ui.painter().text(
@@ -259,7 +301,25 @@ fn message(ui: &egui::Ui, bounds: Rect, text: &str) {
     );
 }
 
-fn shortcut(event: &egui::Event) -> Option<Action> {
+fn keyboard_action(events: &[egui::Event], mut fullscreen: bool, loading: bool) -> Option<Action> {
+    let mut action = None;
+    for event in events {
+        let Some(command) = shortcut(event, fullscreen) else {
+            continue;
+        };
+        // A decision during loading still belongs to the old frame.
+        // Window commands are independent of the file being decoded.
+        if let Action::Fullscreen(requested) = command {
+            fullscreen = requested;
+            action = Some(command);
+        } else if !loading && action.is_none() {
+            action = Some(command);
+        }
+    }
+    action
+}
+
+fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
     let egui::Event::Key {
         key,
         pressed: true,
@@ -281,8 +341,11 @@ fn shortcut(event: &egui::Event) -> Option<Action> {
         Key::K => Action::Decide(Decision::Keep),
         Key::D => Action::Decide(Decision::Delete),
         Key::S => Action::Decide(Decision::Skip),
+        Key::N if modifiers.shift => Action::Previous,
+        Key::N => Action::Next,
         Key::U => Action::Undo,
-        Key::F => Action::Fullscreen,
+        Key::F => Action::Fullscreen(!fullscreen),
+        Key::Escape => Action::Fullscreen(false),
         Key::M => Action::Playback(Playback::Mute),
         Key::Space => Action::Playback(Playback::Toggle),
         Key::ArrowLeft => Action::Playback(Playback::Seek(-step)),
@@ -299,6 +362,56 @@ mod tests {
     use egui::{Event, Modifiers};
 
     #[test]
+    fn shift_reverses_navigation() {
+        assert!(matches!(
+            shortcut(&press(Key::N, Modifiers::NONE), false),
+            Some(Action::Next)
+        ));
+        assert!(matches!(
+            shortcut(&press(Key::N, Modifiers::SHIFT), false),
+            Some(Action::Previous)
+        ));
+        assert!(shortcut(&press(Key::N, Modifiers::COMMAND), false).is_none());
+    }
+
+    #[test]
+    fn escape_only_requests_an_exit_even_while_loading() {
+        let events = [
+            press(Key::D, Modifiers::NONE),
+            press(Key::Escape, Modifiers::NONE),
+        ];
+        for fullscreen in [false, true] {
+            assert!(matches!(
+                keyboard_action(&events, fullscreen, true),
+                Some(Action::Fullscreen(false))
+            ));
+        }
+        assert!(keyboard_action(&events[..1], false, true).is_none());
+    }
+
+    #[test]
+    fn fullscreen_can_toggle_while_a_file_loads() {
+        let events = [press(Key::F, Modifiers::NONE)];
+        for current in [false, true] {
+            assert!(matches!(
+                keyboard_action(&events, current, true),
+                Some(Action::Fullscreen(requested)) if requested != current
+            ));
+        }
+    }
+
+    #[test]
+    fn rapid_fullscreen_keys_use_the_last_requested_mode() {
+        let toggle = press(Key::F, Modifiers::NONE);
+        for second in [toggle.clone(), press(Key::Escape, Modifiers::NONE)] {
+            assert!(matches!(
+                keyboard_action(&[toggle.clone(), second], false, false),
+                Some(Action::Fullscreen(false))
+            ));
+        }
+    }
+
+    #[test]
     fn a_deep_path_leaves_room_for_video_and_controls_at_minimum_size() {
         egui::__run_test_ui(|ui| {
             let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 360.0));
@@ -313,19 +426,19 @@ mod tests {
     fn holding_delete_does_not_reject_the_next_file() {
         let mut event = press(Key::D, Modifiers::NONE);
         assert!(matches!(
-            shortcut(&event),
+            shortcut(&event, false),
             Some(Action::Decide(Decision::Delete))
         ));
         if let Event::Key { repeat, .. } = &mut event {
             *repeat = true;
         }
-        assert!(shortcut(&event).is_none());
+        assert!(shortcut(&event, false).is_none());
     }
 
     #[test]
     fn command_shortcuts_cannot_review_files() {
         for key in [Key::S, Key::K, Key::D] {
-            assert!(shortcut(&press(key, Modifiers::COMMAND)).is_none());
+            assert!(shortcut(&press(key, Modifiers::COMMAND), false).is_none());
         }
     }
 
@@ -336,7 +449,7 @@ mod tests {
             press(Key::Z, Modifiers::CTRL),
             press(Key::Z, Modifiers::MAC_CMD),
         ] {
-            assert!(matches!(shortcut(&event), Some(Action::Undo)));
+            assert!(matches!(shortcut(&event, false), Some(Action::Undo)));
         }
     }
 
@@ -347,7 +460,7 @@ mod tests {
             (Key::ArrowLeft, Modifiers::SHIFT, -30),
         ] {
             assert!(
-                matches!(shortcut(&press(key, modifiers)), Some(Action::Playback(Playback::Seek(seconds))) if seconds == expected)
+                matches!(shortcut(&press(key, modifiers), false), Some(Action::Playback(Playback::Seek(seconds))) if seconds == expected)
             );
         }
     }
@@ -356,7 +469,7 @@ mod tests {
     fn numbers_jump_to_tenths_of_the_video() {
         for (key, expected) in [(Key::Num0, 0.0), (Key::Num5, 50.0), (Key::Num9, 90.0)] {
             assert!(
-                matches!(shortcut(&press(key, Modifiers::NONE)), Some(Action::Playback(Playback::Jump(percent))) if (percent - expected).abs() < f64::EPSILON)
+                matches!(shortcut(&press(key, Modifiers::NONE), false), Some(Action::Playback(Playback::Jump(percent))) if (percent - expected).abs() < f64::EPSILON)
             );
         }
     }
