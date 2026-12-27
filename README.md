@@ -10,7 +10,7 @@ Install [Rust](https://rustup.rs/) and the Xcode Command Line Tools
 (`xcode-select --install`). Plum also needs `libmpv` to display images
 and play videos. Choose one of the following options.
 
-### Local install for development
+### Local install with IINA
 
 [IINA][iina] bundles `libmpv` and its dependencies. The commands below
 verify IINA 1.5.2 and copy its libraries into your home directory. You
@@ -37,14 +37,16 @@ can use this option without installing IINA or full Xcode.
 )
 ```
 
-Debug builds and tests find these libraries automatically, even after
-`cargo clean`. Release builds need a system installation of `libmpv`.
+Debug builds, release builds and tests find these libraries
+automatically, even after `cargo clean`. Plum records the absolute path
+to `~/.local/share/plum/Frameworks` in the executable, so keep the
+libraries there even if you move the executable or run `just install`.
 
 ### System install with MacPorts
 
 The [mpv port][mpv] includes `libmpv` and OpenGL support. Building it
 from source requires full Xcode. If MacPorts has no binary for your
-macOS version, you can use the local install above for development.
+macOS version, use the local install above to avoid installing Xcode.
 
 ```sh
 sudo port install mpv +libmpv +opengl

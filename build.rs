@@ -4,11 +4,11 @@ fn main() {
     configure_local_libmpv();
 }
 
+// MacPorts needs full Xcode to build `mpv` from source. IINA's
+// prebuilt libraries let us build Plum with just the Command Line
+// Tools, including in release mode.
 fn configure_local_libmpv() {
-    // Keep the user's home directory out of release binaries.
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
-        || env::var("PROFILE").as_deref() != Ok("debug")
-    {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
 
