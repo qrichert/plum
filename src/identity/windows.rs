@@ -15,73 +15,110 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, VOLUME_NAME_GUID,
 };
 
-use super::{Stamp, Volume, is_link, system_time, uncertain_key};
+use super::{Stamp, Volume, changed_file, is_link, system_time, uncertain_key};
 
 pub(super) fn resolve(path: &Path) -> io::Result<Volume> {
-    let (root, guid, serial, persistent_ids) = match metadata_handle(path) {
-        Ok(file) => {
-            if is_link(&file.metadata()?) {
-                return Err(io::Error::other(
-                    "cannot resolve a volume through a reparse point",
-                ));
-            }
-            let serial = query::<FILE_ID_INFO>(&file, FileIdInfo).map(|id| id.VolumeSerialNumber);
-            let persistent_ids = supports_persistent_ids(&file);
-            match volume_location(&file, path) {
-                Some((root, guid)) => (root, Some(guid), serial, persistent_ids),
-                None => (path_root(path), None, serial, false),
-            }
-        }
-        Err(_) => (path_root(path), None, None, false),
+    let Ok(file) = metadata_handle(path) else {
+        let root = path_root(path);
+        return Ok(Volume {
+            key: uncertain_key(&root, 0),
+            root,
+            serial: None,
+            reliable: false,
+        });
     };
-    let key = guid.map_or_else(
-        || uncertain_key(&root, serial.unwrap_or_default()),
-        |guid| format!("windows:{guid}:{}", serial.unwrap_or_default()),
-    );
-    Ok(Volume {
+    if is_link(&file.metadata()?) {
+        return Err(changed_file(
+            "cannot resolve a volume through a reparse point",
+        ));
+    }
+    Ok(resolve_file(path, &file))
+}
+
+pub(super) fn observe(path: &Path, metadata: &Metadata, serial: Option<u64>) -> io::Result<Stamp> {
+    let Ok(file) = metadata_handle(path) else {
+        return Ok(metadata_stamp(metadata));
+    };
+    let opened = file.metadata()?;
+    if is_link(&opened) || !(opened.is_file() || opened.is_dir()) {
+        return Err(changed_file("expected a regular file or directory"));
+    }
+    observe_handle(&file, &opened, serial)
+}
+
+pub(super) fn open_file(path: &Path) -> io::Result<File> {
+    // SECURITY: Open the final component without following a reparse
+    // point, so verification can reject a replacement.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+pub(super) fn observe_file(
+    path: &Path,
+    file: &File,
+    metadata: &Metadata,
+    expected: &Volume,
+) -> io::Result<Stamp> {
+    let opened = resolve_file(path, file);
+    if opened.key != expected.key
+        || opened.root != expected.root
+        || opened.reliable != expected.reliable
+    {
+        return Err(changed_file("file handle left the observed volume"));
+    }
+    observe_handle(file, metadata, opened.serial)
+}
+
+fn resolve_file(path: &Path, file: &File) -> Volume {
+    let serial = query::<FILE_ID_INFO>(file, FileIdInfo).map(|id| id.VolumeSerialNumber);
+    let (root, key, persistent_ids) = if let Some((root, guid)) = volume_location(file, path) {
+        let key = format!("windows:{guid}:{}", serial.unwrap_or_default());
+        (root, key, supports_persistent_ids(file))
+    } else {
+        let root = path_root(path);
+        let key = uncertain_key(&root, serial.unwrap_or_default());
+        (root, key, false)
+    };
+    Volume {
         key,
         root,
         serial,
         reliable: persistent_ids && serial.is_some(),
-    })
+    }
 }
 
-pub(super) fn observe(path: &Path, metadata: &Metadata, serial: Option<u64>) -> io::Result<Stamp> {
-    let mut stamp = Stamp {
+fn observe_handle(file: &File, metadata: &Metadata, serial: Option<u64>) -> io::Result<Stamp> {
+    let mut stamp = metadata_stamp(metadata);
+    if let Some(id) = query::<FILE_ID_INFO>(file, FileIdInfo) {
+        if serial.is_some_and(|expected| id.VolumeSerialNumber != expected) {
+            return Err(changed_file("path left the observed volume"));
+        }
+        if serial.is_some() && id.FileId.Identifier != [0; 16] {
+            stamp.object = Some(id.FileId.Identifier.to_vec());
+        }
+    }
+    if let Some(info) = query::<FILE_BASIC_INFO>(file, FileBasicInfo) {
+        stamp.modified = file_time(info.LastWriteTime);
+        stamp.created = file_time(info.CreationTime);
+        stamp.changed = file_time(info.ChangeTime);
+    }
+    if let Some(info) = query::<FILE_STANDARD_INFO>(file, FileStandardInfo) {
+        stamp.links = Some(u64::from(info.NumberOfLinks));
+    }
+    Ok(stamp)
+}
+
+fn metadata_stamp(metadata: &Metadata) -> Stamp {
+    Stamp {
         object: None,
         size: metadata.len(),
         modified: metadata.modified().ok().and_then(system_time),
         created: metadata.created().ok().and_then(system_time),
         changed: None,
         links: None,
-    };
-    let Ok(file) = metadata_handle(path) else {
-        return Ok(stamp);
-    };
-    let opened = file.metadata()?;
-    if is_link(&opened) || !(opened.is_file() || opened.is_dir()) {
-        return Err(io::Error::other("expected a regular file or directory"));
     }
-    if let Some(id) = query::<FILE_ID_INFO>(&file, FileIdInfo) {
-        if serial.is_some_and(|expected| id.VolumeSerialNumber != expected) {
-            return Err(io::Error::other("path left the observed volume"));
-        }
-        if serial.is_some() && id.FileId.Identifier != [0; 16] {
-            stamp.object = Some(id.FileId.Identifier.to_vec());
-        }
-    }
-    stamp.size = opened.len();
-    stamp.modified = opened.modified().ok().and_then(system_time);
-    stamp.created = opened.created().ok().and_then(system_time);
-    if let Some(info) = query::<FILE_BASIC_INFO>(&file, FileBasicInfo) {
-        stamp.modified = file_time(info.LastWriteTime);
-        stamp.created = file_time(info.CreationTime);
-        stamp.changed = file_time(info.ChangeTime);
-    }
-    if let Some(info) = query::<FILE_STANDARD_INFO>(&file, FileStandardInfo) {
-        stamp.links = Some(u64::from(info.NumberOfLinks));
-    }
-    Ok(stamp)
 }
 
 fn metadata_handle(path: &Path) -> io::Result<File> {

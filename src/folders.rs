@@ -174,10 +174,70 @@ fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Comma
                 source_group(ui, state, exclude, busy, command);
                 ui.add_space(6.0);
             }
+            duplicate_detection(ui, state, busy, command);
             if let Some(problem) = &state.last_problem {
                 ui.collapsing("Last scan problem", |ui| {
                     ui.add(egui::Label::new(problem).wrap());
                 });
+            }
+        });
+}
+
+fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    let progress = &state.hashing;
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.heading("Duplicate detection");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if progress.paused { "Resume" } else { "Pause" };
+                    if ui.add_enabled(!busy, Button::new(label)).clicked() {
+                        *command = Some(Command::HashPause(!progress.paused));
+                    }
+                });
+            });
+            let status = if progress.paused {
+                "Paused · "
+            } else if progress.active {
+                "Checking contents… "
+            } else {
+                ""
+            };
+            ui.add(
+                egui::Label::new(format!(
+                    "{status}{} of {} files checked",
+                    progress.completed, progress.total
+                ))
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Includes known files in unchecked folders.").color(SECONDARY),
+                )
+                .wrap(),
+            );
+            if progress.waiting > 0 {
+                ui.add(
+                    egui::Label::new(format!("Files waiting for access · {}", progress.waiting))
+                        .wrap(),
+                );
+            }
+            if progress.errors > 0 {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Read errors · {} · Use Refresh to retry.",
+                            progress.errors
+                        ))
+                        .color(WARNING),
+                    )
+                    .wrap(),
+                );
             }
         });
 }
@@ -456,6 +516,25 @@ mod tests {
     #[test]
     fn busy_refresh_cannot_issue_a_command() {
         assert!(click(&Snapshot::default(), true, "Refresh").is_none());
+    }
+
+    #[test]
+    fn pause_and_resume_duplicate_detection_are_available_in_folders() {
+        let mut state = Snapshot::default();
+        assert!(matches!(
+            click(&state, false, "Pause"),
+            Some(Command::HashPause(true))
+        ));
+        state.hashing.paused = true;
+        assert!(matches!(
+            click(&state, false, "Resume"),
+            Some(Command::HashPause(false))
+        ));
+    }
+
+    #[test]
+    fn an_outstanding_command_disables_pause() {
+        assert!(click(&Snapshot::default(), true, "Pause").is_none());
     }
 
     #[test]

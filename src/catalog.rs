@@ -1,5 +1,6 @@
 //! Own the durable index and the current selection on one worker.
 
+mod copies;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encode, is_link};
 use crate::scan::{Source, selected};
 
+pub use copies::{CopyGroup, IndexedFile};
 pub use review::{Saved, Sort, Token};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -35,12 +37,15 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 => {
+            0 | 1 => {
                 let tx = db.transaction()?;
-                tx.execute_batch(include_str!("catalog/schema.sql"))?;
+                if version == 0 {
+                    tx.execute_batch(include_str!("catalog/schema.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/fingerprints.sql"))?;
                 tx.commit()?;
             }
-            1 => {}
+            2 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."
@@ -130,13 +135,19 @@ impl Catalog {
     }
 
     pub fn begin_scan(&self) -> Result<()> {
-        self.db.execute("DELETE FROM eligible", [])?;
+        self.db
+            .execute_batch("DELETE FROM eligible; DELETE FROM visited_copies;")?;
         Ok(())
     }
 
     /// Drop the affected subtree from this review without changing
     /// decisions. The trailing separator distinguishes sibling names.
     pub fn withdraw(&self, root: &Path) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM visited_copies WHERE id IN (SELECT f.id FROM visited_copies c
+             JOIN files f ON f.id=c.id WHERE substr(f.path,1,length(?1))=?1)",
+            [encode(&root.join(""))],
+        )?;
         self.db.execute(
             "DELETE FROM eligible WHERE substr(path,1,length(?1))=?1",
             [encode(&root.join(""))],
@@ -190,6 +201,8 @@ impl Catalog {
             return Ok(Some(file));
         }
         self.db
+            .execute("DELETE FROM visited_copies WHERE id=?1", [token.id])?;
+        self.db
             .execute("DELETE FROM eligible WHERE id=?1", [token.id])?;
         Ok(None)
     }
@@ -200,18 +213,10 @@ impl Catalog {
             .query_row(
                 "SELECT f.path,f.relative,f.volume,f.reliable,
                 f.object,f.size,f.modified,f.created,f.changed,f.links
-                FROM files f JOIN eligible e ON e.id=f.id
+                FROM actionable f
                 WHERE f.id=?1 AND f.revision=?2 AND f.mark=?3",
                 params![token.id, token.revision, token.mark.value()],
-                |row| {
-                    Ok(Observation {
-                        path: decode(row.get(0)?),
-                        relative: decode(row.get(1)?),
-                        volume: row.get(2)?,
-                        reliable: row.get(3)?,
-                        stamp: read_stamp(row)?,
-                    })
-                },
+                read_observation,
             )
             .optional()?)
     }
@@ -264,6 +269,8 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             reliable=excluded.reliable,object=excluded.object,size=excluded.size,
             modified=excluded.modified,created=excluded.created,changed=excluded.changed,
             links=excluded.links,missing=0,revision=revision+(NOT ?12),
+            sample=CASE WHEN ?12 AND changed IS excluded.changed THEN sample END,
+            digest=CASE WHEN ?12 AND changed IS excluded.changed THEN digest END,
             mark=CASE WHEN ?12 THEN mark ELSE 0 END RETURNING id",
         )?
         .query_row(
@@ -316,6 +323,16 @@ fn confirmed_absent(path: &Path, volume: &str) -> bool {
         && path.parent().is_some_and(|parent| {
             Volume::read(parent).is_ok_and(|old| old.reliable && old.key == volume)
         })
+}
+
+fn read_observation(row: &Row<'_>) -> rusqlite::Result<Observation> {
+    Ok(Observation {
+        path: decode(row.get(0)?),
+        relative: decode(row.get(1)?),
+        volume: row.get(2)?,
+        reliable: row.get(3)?,
+        stamp: read_stamp(row)?,
+    })
 }
 
 fn read_stamp(row: &Row<'_>) -> rusqlite::Result<Stamp> {

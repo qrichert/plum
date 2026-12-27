@@ -3,6 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,8 +18,13 @@ use crate::external;
 use crate::identity::Observation;
 use crate::scan::{self, Batch, Source, Status};
 
+mod copies;
+mod hashing;
 #[cfg(test)]
 mod tests;
+
+use copies::CopyReview;
+use hashing::Hashing;
 
 pub const PAGE_SIZE: usize = 32;
 
@@ -25,6 +34,7 @@ pub struct Library {
     pub failed: bool,
     commands: Sender<Command>,
     updates: Receiver<(Snapshot, bool)>,
+    playback_busy: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +65,50 @@ pub struct Snapshot {
     pub has_more: bool,
     pub current: Option<Item>,
     pub undo: Option<Token>,
+    pub copy_marker: CopyMarker,
+    pub copies: Option<CopyPage>,
+    pub hashing: HashProgress,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyMarker {
+    #[default]
+    None,
+    Available,
+    Reviewing,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HashProgress {
+    pub paused: bool,
+    pub completed: usize,
+    pub total: usize,
+    pub active: bool,
+    pub errors: usize,
+    pub waiting: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopyPage {
+    pub origin: Token,
+    pub rows: Vec<CopyRow>,
+    pub previous: bool,
+    pub next: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopyRow {
+    pub token: Token,
+    pub path: PathBuf,
+    pub status: Status,
+    pub hard_link: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyDirection {
+    First,
+    Next,
+    Previous,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +131,15 @@ pub enum Command {
     Offset(usize),
     Reset(Token),
     DismissError,
+    HashPause(bool),
+    Copies(Token, CopyDirection),
+    ReviewCopies(Token),
+    EndCopies,
+    RevealCopy {
+        origin: Token,
+        token: Token,
+        request: external::Request,
+    },
     Review(Action, Option<Token>),
     External {
         page: Page,
@@ -89,9 +152,13 @@ impl Library {
     pub fn start(context: egui::Context) -> Self {
         let (commands, requests) = mpsc::channel();
         let (updates, receiver) = mpsc::sync_channel(2);
+        let playback_busy = Arc::new(AtomicBool::new(false));
+        let busy = Arc::clone(&playback_busy);
         thread::spawn(move || {
-            let result =
-                Worker::open().and_then(|mut worker| worker.run(&requests, &updates, &context));
+            let result = Worker::open().and_then(|mut worker| {
+                worker.hashing.playback_busy = busy;
+                worker.run(&requests, &updates, &context)
+            });
             if let Err(error) = result {
                 let state = Snapshot {
                     error: Some(error.to_string()),
@@ -108,7 +175,12 @@ impl Library {
             failed: false,
             commands,
             updates: receiver,
+            playback_busy,
         }
+    }
+
+    pub fn set_playback_busy(&self, busy: bool) {
+        self.playback_busy.store(busy, Ordering::Relaxed);
     }
 
     pub fn send(&mut self, command: Command) {
@@ -150,6 +222,8 @@ struct Worker {
     history: Vec<Token>,
     position: usize,
     pass: Option<i64>,
+    hashing: Hashing,
+    copy_review: Option<CopyReview>,
 }
 
 impl Worker {
@@ -173,6 +247,8 @@ impl Worker {
             history: Vec::new(),
             position: 0,
             pass: None,
+            hashing: Hashing::new(),
+            copy_review: None,
         };
         worker.refresh()?;
         if worker
@@ -198,7 +274,27 @@ impl Worker {
         let mut last_update = Instant::now();
         let mut pending = false;
         loop {
-            let request = if let Some(scan) = &self.scan {
+            let hashing = self.state.hashing.active && self.scan.is_none();
+            let request = if hashing {
+                // PERF: A page of singletons needs no disk reads.
+                // Yield between pages to bound catalog CPU use too.
+                let wait = if self.hashing.between_pages() {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::ZERO
+                };
+                match commands.recv_timeout(wait) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        pending |= self.hash_step()?;
+                        if !pending {
+                            continue;
+                        }
+                        None
+                    }
+                }
+            } else if let Some(scan) = &self.scan {
                 match commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Disconnected) => break,
@@ -228,12 +324,19 @@ impl Worker {
                 if let Err(error) = self.handle(command) {
                     self.state.error = Some(error.to_string());
                 }
-            } else if self.state.scanning && last_update.elapsed() < Duration::from_millis(100) {
+            } else if (self.state.scanning || (hashing && self.state.hashing.active))
+                && last_update.elapsed() < Duration::from_millis(100)
+            {
                 // PERF: Coalesce scan progress instead of waking the
                 // renderer and querying totals for every batch.
                 continue;
             }
-            self.update_snapshot()?;
+            if hashing && !ack {
+                // A digest changes only the marker and hash progress.
+                self.update_copies()?;
+            } else {
+                self.update_snapshot()?;
+            }
             if updates.send((self.state.clone(), ack)).is_err() {
                 break;
             }
@@ -273,6 +376,18 @@ impl Worker {
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token) => self.catalog.reset(token)?,
             Command::DismissError => {}
+            Command::HashPause(paused) => self.pause_hashing(paused)?,
+            Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
+            Command::ReviewCopies(origin) => self.start_copies(origin)?,
+            Command::EndCopies => self.copy_review = None,
+            Command::RevealCopy {
+                origin,
+                token,
+                request,
+            } => match self.reveal_copy(origin, token, &request.path) {
+                Ok(file) => request.start(Some(file)),
+                Err(error) => request.reject(error),
+            },
             Command::External {
                 page,
                 token,
@@ -319,6 +434,13 @@ impl Worker {
 
     fn refresh(&mut self) -> Result<()> {
         let sources = self.catalog.sources()?;
+        self.hashing.cancel();
+        self.state.hashing = HashProgress {
+            paused: self.catalog.hashing_paused()?,
+            ..HashProgress::default()
+        };
+        self.copy_review = None;
+        self.state.copies = None;
         self.revalidate()?;
         self.catalog.begin_scan()?;
         if let Some(item) = &self.state.current {
@@ -389,6 +511,7 @@ impl Worker {
                     self.catalog.finish_scan(&sources)?;
                 }
                 self.revalidate()?;
+                self.restart_hashing()?;
             }
         }
         Ok(())
@@ -403,6 +526,7 @@ impl Worker {
         if self.state.page == Page::Review && self.state.current.is_none() {
             self.advance(false)?;
         }
+        self.update_copies()?;
         let counts = self.catalog.counts()?;
         self.state.remaining = counts.remaining;
         if let Some(limit) = self.pass {
@@ -457,6 +581,9 @@ impl Worker {
     }
 
     fn browse(&mut self, forward: bool) -> Result<()> {
+        if forward && self.advance_copy()? {
+            return Ok(());
+        }
         let mut position = if self.state.current.is_none() {
             self.history.len()
         } else {
@@ -489,6 +616,9 @@ impl Worker {
     }
 
     fn advance(&mut self, unvisited: bool) -> Result<()> {
+        if self.advance_copy()? {
+            return Ok(());
+        }
         while let Some(token) =
             self.catalog
                 .next_candidate(self.state.sort, self.pass, unvisited)?

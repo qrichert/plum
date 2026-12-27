@@ -20,6 +20,8 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
 
 [dependencies]
+# Stream media fingerprints without loading entire videos into RAM.
+blake3 = "=1.8.9"
 # Keep the catalog in the platform's local application data folder.
 dirs = "=7.0.0"
 # Share egui's OpenGL context with the native video renderer.

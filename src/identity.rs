@@ -1,8 +1,8 @@
 //! Observe file revisions and keep filesystem locations lossless.
 
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -59,17 +59,48 @@ pub struct Stamp {
 
 impl Observation {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
-        if is_link(&metadata) || !metadata.is_file() {
-            return Err(io::Error::other("expected a regular file"));
-        }
-        let volume = Volume::read(path)?;
-        // Recheck the name after resolving its volume.
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("expected a regular file"));
-        }
+        let (volume, metadata) = file_location(path)?;
         volume.observe(path, &metadata)
+    }
+
+    pub fn open_verified(&self) -> io::Result<File> {
+        let volume = self.verify_path()?;
+        #[cfg(unix)]
+        let file = File::open(&self.path)?;
+        #[cfg(windows)]
+        let file = windows::open_file(&self.path)?;
+        // SECURITY: Verify the actual handle before reading any bytes.
+        self.require_match(&volume.observe_file(&self.path, &file)?)?;
+        Ok(file)
+    }
+
+    pub fn verify_open(&self, file: &File) -> io::Result<()> {
+        let volume = self.verify_path()?;
+        self.require_match(&volume.observe_file(&self.path, file)?)
+    }
+
+    fn verify_path(&self) -> io::Result<Volume> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| changed_file("expected a file with a parent folder"))?;
+        check_directories(parent)?;
+        let (volume, metadata) = file_location(&self.path)?;
+        if volume.key != self.volume {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "observed volume is unavailable",
+            ));
+        }
+        self.require_match(&volume.observe(&self.path, &metadata)?)?;
+        Ok(volume)
+    }
+
+    fn require_match(&self, current: &Self) -> io::Result<()> {
+        if self != current {
+            return Err(changed_file("file observation changed"));
+        }
+        Ok(())
     }
 }
 
@@ -83,7 +114,7 @@ impl Volume {
         }
         let metadata = fs::symlink_metadata(path)?;
         if is_link(&metadata) {
-            return Err(io::Error::other("cannot resolve a volume through a link"));
+            return Err(changed_file("cannot resolve a volume through a link"));
         }
 
         #[cfg(target_os = "linux")]
@@ -134,29 +165,52 @@ impl Volume {
 
     pub fn observe(&self, path: &Path, metadata: &Metadata) -> io::Result<Observation> {
         if is_link(metadata) || !(metadata.is_file() || metadata.is_dir()) {
-            return Err(io::Error::other("expected a regular file or directory"));
+            return Err(changed_file("expected a regular file or directory"));
         }
-        if !self.contains(path, metadata) {
-            return Err(io::Error::other("path left the observed volume"));
-        }
-        let relative = path.strip_prefix(&self.root).expect("volume contains path");
-        #[cfg(target_os = "linux")]
-        let relative = self.filesystem_root.join(relative);
-        #[cfg(not(target_os = "linux"))]
-        let relative = relative.to_path_buf();
+        self.check_membership(path, metadata)?;
 
         #[cfg(unix)]
         let stamp = unix_stamp(metadata);
         #[cfg(windows)]
         let stamp = windows::observe(path, metadata, self.serial)?;
 
-        Ok(Observation {
+        Ok(self.observation(path, stamp))
+    }
+
+    fn observe_file(&self, path: &Path, file: &File) -> io::Result<Observation> {
+        let metadata = file.metadata()?;
+        require_file(&metadata)?;
+        self.check_membership(path, &metadata)?;
+
+        #[cfg(unix)]
+        let stamp = unix_stamp(&metadata);
+        #[cfg(windows)]
+        let stamp = windows::observe_file(path, file, &metadata, self)?;
+
+        Ok(self.observation(path, stamp))
+    }
+
+    fn check_membership(&self, path: &Path, metadata: &Metadata) -> io::Result<()> {
+        if !self.contains(path, metadata) {
+            return Err(changed_file("path left the observed volume"));
+        }
+        Ok(())
+    }
+
+    fn observation(&self, path: &Path, stamp: Stamp) -> Observation {
+        let relative = path.strip_prefix(&self.root).expect("volume contains path");
+        #[cfg(target_os = "linux")]
+        let relative = self.filesystem_root.join(relative);
+        #[cfg(not(target_os = "linux"))]
+        let relative = relative.to_path_buf();
+
+        Observation {
             path: path.to_path_buf(),
             relative,
             volume: self.key.clone(),
             reliable: self.reliable && stamp.object.is_some(),
             stamp,
-        })
+        }
     }
 
     #[cfg(unix)]
@@ -246,6 +300,55 @@ pub fn is_link(metadata: &Metadata) -> bool {
     }
 }
 
+pub fn check_directories(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an absolute folder path",
+        ));
+    }
+    // SECURITY: Check ancestors before accessing their children.
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        #[cfg(windows)]
+        if matches!(ancestor.components().next(), Some(Component::Prefix(_)))
+            && ancestor.components().count() == 1
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if is_link(&metadata) || !metadata.is_dir() {
+            return Err(changed_file(
+                "folder path contains a link or a non-directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn file_location(path: &Path) -> io::Result<(Volume, Metadata)> {
+    require_file(&fs::symlink_metadata(path)?)?;
+    let volume = Volume::read(path)?;
+    // Recheck the name after resolving its volume.
+    let metadata = fs::symlink_metadata(path)?;
+    require_file(&metadata)?;
+    Ok((volume, metadata))
+}
+
+fn require_file(metadata: &Metadata) -> io::Result<()> {
+    if is_link(metadata) || !metadata.is_file() {
+        return Err(changed_file("expected a regular file"));
+    }
+    Ok(())
+}
+
+fn changed_file(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 fn uncertain_key(root: &Path, device: u64) -> String {
     use std::fmt::Write as _;
 
@@ -284,6 +387,7 @@ fn unix_time(seconds: i64, nanoseconds: i64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Fixture;
 
     fn stamp() -> Stamp {
         Stamp {
@@ -396,6 +500,34 @@ mod tests {
         assert_eq!(observation.path, path);
         assert!(observation.relative.ends_with(path.file_name().unwrap()));
         assert_eq!(observation.stamp.size, 11);
+    }
+
+    #[test]
+    fn a_valid_name_does_not_verify_a_different_open_handle() {
+        let folder = Fixture::new();
+        let expected = folder.0.join("expected.jpg");
+        let other = folder.0.join("other.jpg");
+        fs::write(&expected, b"photo").unwrap();
+        fs::write(&other, b"photo").unwrap();
+        let observed = Observation::read(&expected).unwrap();
+        let error = observed
+            .verify_open(&File::open(other).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_rejected_even_when_it_names_the_expected_file() {
+        let folder = Fixture::new();
+        let path = folder.0.join("photo.jpg");
+        let new_name = folder.0.join("renamed.jpg");
+        fs::write(&path, b"photo").unwrap();
+        let observed = Observation::read(&path).unwrap();
+        fs::rename(&path, &new_name).unwrap();
+        std::os::unix::fs::symlink(&new_name, &path).unwrap();
+        let error = observed.open_verified().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

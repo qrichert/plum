@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::fs::{self, Metadata, ReadDir};
 use std::io;
 use std::mem;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::identity::{Observation, Volume, is_link};
+use crate::identity::{Observation, Volume, check_directories, is_link};
 
 const BATCH_SIZE: usize = 64;
 const BATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -81,6 +81,34 @@ pub fn selected(path: &Path, sources: &[Source]) -> bool {
         && !excluded(path, sources)
 }
 
+/// Find the saved root covering an indexed path without checking disk.
+pub fn known_source<'a>(file: &Observation, sources: &'a [Source]) -> Option<&'a Source> {
+    if excluded(&file.path, sources) {
+        return None;
+    }
+    sources
+        .iter()
+        .filter(|source| !source.exclude && file.path.starts_with(&source.path))
+        .max_by_key(|source| (source.path.as_os_str().len(), source.volume == file.volume))
+}
+
+/// Check the saved root and the known file's path to it without
+/// walking the tree. The file's own observation needs a separate
+/// check at the point of use.
+pub fn known_status(file: &Observation, sources: &[Source]) -> Status {
+    let Some(source) = known_source(file, sources) else {
+        return Status::Excluded;
+    };
+    let available = source.known_root_status();
+    if !matches!(available, Status::Online | Status::Uncertain) {
+        return available;
+    }
+    let Some(parent) = file.path.parent() else {
+        return Status::Replaced;
+    };
+    known_file_status(file, parent, available)
+}
+
 /// A pinned preview bypasses the walk, so verify its most specific
 /// included root just as the walker does before entering it.
 pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
@@ -102,6 +130,13 @@ pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
 }
 
 impl Source {
+    pub fn known_root_status(&self) -> Status {
+        match read_root(&self.path) {
+            Ok((_, root)) => self.status(&root),
+            Err(error) => known_error_status(&error),
+        }
+    }
+
     fn status(&self, root: &Observation) -> Status {
         if self.volume != root.volume || self.relative != root.relative {
             Status::WrongVolume
@@ -324,37 +359,19 @@ fn excluded(path: &Path, sources: &[Source]) -> bool {
 
 fn read_root(path: &Path) -> io::Result<(Rc<Volume>, Observation)> {
     let volume = read_volume(path)?;
-    let root = volume.observe(path, &fs::symlink_metadata(path)?)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Folder path contains a link or a non-directory",
+        ));
+    }
+    let root = volume.observe(path, &metadata)?;
     Ok((Rc::new(volume), root))
 }
 
 fn read_volume(path: &Path) -> io::Result<Volume> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| component == Component::ParentDir)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected an absolute folder path",
-        ));
-    }
-    // Check an ancestor before using it to access its children.
-    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        #[cfg(windows)]
-        if matches!(ancestor.components().next(), Some(Component::Prefix(_)))
-            && ancestor.components().count() == 1
-        {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(ancestor)?;
-        if is_link(&metadata) || !metadata.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Folder path contains a link or a non-directory",
-            ));
-        }
-    }
+    check_directories(path)?;
     Volume::read(path)
 }
 
@@ -375,6 +392,33 @@ fn recheck_volume(path: &Path, volume: &Volume, is_directory: bool) -> io::Resul
         return Ok(false);
     }
     Ok(current.observe(path, &metadata)?.relative == volume.observe(path, &metadata)?.relative)
+}
+
+fn known_file_status(file: &Observation, parent: &Path, available: Status) -> Status {
+    if let Err(error) = check_directories(parent) {
+        return known_error_status(&error);
+    }
+
+    // A saved root can cover children on a nested mount. Compare the
+    // file's own volume so another drive at that path cannot invalidate
+    // its offline evidence.
+    let volume = match Volume::read(&file.path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Volume::read(parent),
+        volume => volume,
+    };
+    match volume {
+        Ok(volume) if volume.key == file.volume => available,
+        Ok(_) => Status::WrongVolume,
+        Err(error) => known_error_status(&error),
+    }
+}
+
+fn known_error_status(error: &io::Error) -> Status {
+    if error.kind() == io::ErrorKind::InvalidData {
+        Status::Replaced
+    } else {
+        error_status(error)
+    }
 }
 
 fn error_status(error: &io::Error) -> Status {
@@ -565,6 +609,79 @@ mod tests {
             batches.as_slice(),
             [Batch::Status(1, Status::Excluded), Batch::Finished]
         ));
+    }
+
+    #[test]
+    fn known_file_under_an_unchecked_root_remains_available() {
+        let folder = Fixture::new();
+        let photo = Observation::read(&file(&folder.0, "photo.png")).unwrap();
+        let mut source = source(1, &folder.0);
+        source.enabled = false;
+        let sources = [source];
+
+        assert!(!selected(&photo.path, &sources));
+        assert_eq!(known_source(&photo, &sources).unwrap().id, 1);
+        assert!(matches!(
+            known_status(&photo, &sources),
+            Status::Online | Status::Uncertain
+        ));
+    }
+
+    #[test]
+    fn known_file_lookup_honors_exclusion_before_choosing_an_include() {
+        let folder = Fixture::new();
+        let trip = directory(&folder.0, "trip");
+        let photo = Observation::read(&file(&trip, "photo.png")).unwrap();
+        let mut sources = [source(1, &folder.0), source(2, &trip)];
+        sources[1].exclude = true;
+
+        assert!(known_source(&photo, &sources).is_none());
+        assert_eq!(known_status(&photo, &sources), Status::Excluded);
+        sources[1].enabled = false;
+        assert_eq!(known_source(&photo, &sources).unwrap().id, 1);
+    }
+
+    #[test]
+    fn known_file_availability_requires_the_saved_volume() {
+        let folder = Fixture::new();
+        let photo = Observation::read(&file(&folder.0, "photo.png")).unwrap();
+        let mut sources = [source(1, &folder.0), source(2, &folder.0)];
+        sources[0].volume.push_str("-other-volume");
+        let offline_photo = Observation {
+            volume: sources[0].volume.clone(),
+            ..photo.clone()
+        };
+
+        assert_eq!(known_status(&photo, &sources[..1]), Status::WrongVolume);
+        assert_eq!(known_status(&offline_photo, &sources), Status::WrongVolume);
+        assert!(matches!(
+            known_status(&photo, &sources),
+            Status::Online | Status::Uncertain
+        ));
+    }
+
+    #[test]
+    fn known_file_availability_requires_the_saved_directory_object() {
+        let folder = Fixture::new();
+        let photo = Observation::read(&file(&folder.0, "photo.png")).unwrap();
+        let mut source = source(1, &folder.0);
+        source.object = Some(vec![1]);
+
+        assert_eq!(known_status(&photo, &[source]), Status::Replaced);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_file_check_refuses_an_ancestor_replaced_by_a_link() {
+        let folder = Fixture::new();
+        let trip = directory(&folder.0, "trip");
+        let photo = Observation::read(&file(&trip, "photo.png")).unwrap();
+        let source = source(1, &folder.0);
+        let other = folder.0.join("renamed");
+        fs::rename(&trip, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &trip).unwrap();
+
+        assert_eq!(known_status(&photo, &[source]), Status::Replaced);
     }
 
     fn scan(sources: &[Source]) -> Vec<Batch> {

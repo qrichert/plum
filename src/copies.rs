@@ -1,0 +1,567 @@
+//! Compare identical files without leaving the review.
+
+use eframe::egui::{
+    self, Align2, Button, Color32, FontId, Key, Popup, PopupCloseBehavior, Rect, RichText, Ui,
+    UiBuilder, pos2, vec2,
+};
+
+use crate::FileAction;
+use crate::catalog::Token;
+use crate::external::Launcher;
+use crate::library::{Command, CopyDirection, CopyMarker, CopyRow, Snapshot};
+use crate::review::Decision;
+use crate::scan::Status;
+
+pub fn is_open(ctx: &egui::Context) -> bool {
+    Popup::is_id_open(ctx, popup_id())
+}
+
+pub fn close(ctx: &egui::Context) {
+    Popup::close_id(ctx, popup_id());
+}
+
+/// Show the file details and open a bounded, scrollable page of peers.
+pub fn show(
+    ui: &mut Ui,
+    viewport: Rect,
+    state: &Snapshot,
+    busy: bool,
+    launcher: &mut Launcher,
+) -> Option<Command> {
+    let item = state.current.as_ref()?;
+    let details_origin = viewport.left_bottom() + vec2(20.0, 10.0);
+    let (label, width) = if state.copy_marker == CopyMarker::Reviewing {
+        ("Reviewing copies ▾", 126.0)
+    } else {
+        ("Copies ▾", 74.0)
+    };
+    let rect = Rect::from_min_size(
+        pos2(viewport.right() - 20.0 - width, details_origin.y - 3.0),
+        vec2(width, 20.0),
+    );
+    let has_marker = state.copy_marker != CopyMarker::None;
+    let mut details_clip = ui.clip_rect();
+    if has_marker {
+        details_clip.max.x = details_clip.max.x.min(rect.left() - 8.0);
+    }
+    ui.painter().with_clip_rect(details_clip).text(
+        details_origin,
+        Align2::LEFT_TOP,
+        &item.details,
+        FontId::proportional(12.0),
+        Color32::from_gray(190),
+    );
+    if !has_marker {
+        close(ui.ctx());
+        return None;
+    }
+
+    let mut slot = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("copies marker", item.token.id, item.token.revision))
+            .max_rect(rect),
+    );
+    let was_open = is_open(ui.ctx());
+    if busy && !was_open {
+        slot.disable();
+    }
+    let marker = slot.place(rect, Button::new(label));
+    if was_open && ui.input(|input| input.key_pressed(Key::Escape)) {
+        close(ui.ctx());
+        marker.request_focus();
+        return None;
+    }
+    let opening = marker.clicked() && !was_open;
+    let response = Popup::from_toggle_button_response(&marker)
+        .id(popup_id())
+        .accessible_name("Identical copies")
+        .align(egui::RectAlign::TOP_END)
+        .gap(4.0)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width((viewport.width() - 64.0).min(440.0));
+            ui.push_id((item.token.id, item.token.revision), |ui| {
+                copy_list(ui, state, item.token, opening, busy, launcher)
+            })
+            .inner
+        });
+    if opening {
+        Some(Command::Copies(item.token, CopyDirection::First))
+    } else {
+        let command = response.and_then(|popup| popup.inner);
+        if matches!(command, Some(Command::ReviewCopies(_) | Command::EndCopies)) {
+            marker.request_focus();
+        }
+        command
+    }
+}
+
+fn copy_list(
+    ui: &mut Ui,
+    state: &Snapshot,
+    origin: Token,
+    opening: bool,
+    busy: bool,
+    launcher: &mut Launcher,
+) -> Option<Command> {
+    let page = state
+        .copies
+        .as_ref()
+        .filter(|page| !opening && page.origin == origin);
+    let mut command = None;
+    let reviewable = page.is_some_and(|page| {
+        page.next
+            || page.previous
+            || page.rows.iter().any(|row| {
+                matches!(row.status, Status::Online | Status::Uncertain)
+                    && matches!(row.token.decision(), None | Some(Decision::Skip))
+            })
+    });
+    ui.horizontal(|ui| {
+        if state.copy_marker == CopyMarker::Reviewing {
+            if ui
+                .add_enabled(!busy, Button::new("End copies review"))
+                .clicked()
+            {
+                command = Some(Command::EndCopies);
+                ui.close();
+            }
+        } else if ui
+            .add_enabled(!busy && reviewable, Button::new("Review copies next"))
+            .on_disabled_hover_text("Review requires an available, undecided copy.")
+            .clicked()
+        {
+            command = Some(Command::ReviewCopies(origin));
+            ui.close();
+        }
+    });
+
+    let Some(page) = page else {
+        ui.label("Loading copies…");
+        return command;
+    };
+    if page.previous || page.next {
+        ui.horizontal(|ui| {
+            for (enabled, label, direction) in [
+                (page.previous, "Previous page", CopyDirection::Previous),
+                (page.next, "Next page", CopyDirection::Next),
+            ] {
+                if ui
+                    .add_enabled(!busy && enabled, Button::new(label))
+                    .clicked()
+                {
+                    command = Some(Command::Copies(origin, direction));
+                }
+            }
+        });
+    }
+    if page.rows.is_empty() {
+        ui.label("No other copies on this page.");
+        return command;
+    }
+
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt(page.rows.first().map(|row| row.token.id))
+        .max_height((ui.ctx().content_rect().height() * 0.43).min(320.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, row) in page.rows.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                // A late release must still refer to the displayed
+                // file revision, even if a scan updates this page.
+                ui.push_id((row.token.id, row.token.revision, &row.path), |ui| {
+                    if let Some(selected) = copy_row(ui, row, origin, busy, launcher) {
+                        command = Some(selected);
+                    }
+                });
+            }
+        });
+    command
+}
+
+fn copy_row(
+    ui: &mut Ui,
+    row: &CopyRow,
+    origin: Token,
+    busy: bool,
+    launcher: &mut Launcher,
+) -> Option<Command> {
+    let path = row.path.display().to_string();
+    ui.add(egui::Label::new(path.as_str()).wrap());
+    let decision = match row.token.decision() {
+        Some(Decision::Keep) => "Kept",
+        Some(Decision::Delete) => "Rejected",
+        Some(Decision::Skip) => "Skipped",
+        None => "Undecided",
+    };
+    let availability = match row.status {
+        Status::Online => "Available",
+        Status::Uncertain => "Available · No stable file IDs",
+        Status::Offline => "Offline · Last seen",
+        Status::Unreadable => "Unreadable · Last seen",
+        Status::Replaced => "File or folder changed · Last seen",
+        Status::WrongVolume => "Different drive here · Last seen",
+        Status::Excluded => "Outside current folder rules · Last seen",
+    };
+    let link = if row.hard_link { " · Hard link" } else { "" };
+    ui.add(
+        egui::Label::new(RichText::new(format!("{decision} · {availability}{link}")).weak()).wrap(),
+    );
+    if matches!(row.status, Status::Online | Status::Uncertain) {
+        let reveal = ui
+            .add_enabled(
+                !busy && !launcher.pending(),
+                Button::new(FileAction::Reveal.label()),
+            )
+            .accessible_name(format!("{} · {path}", FileAction::Reveal.label()));
+        if reveal.gained_focus() {
+            reveal.scroll_to_me(None);
+        }
+        if reveal.clicked() {
+            let request = launcher.request(ui.ctx(), FileAction::Reveal, &row.path)?;
+            return Some(Command::RevealCopy {
+                origin,
+                token: row.token,
+                request,
+            });
+        }
+    }
+    None
+}
+
+fn popup_id() -> egui::Id {
+    egui::Id::unique("review copies")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::catalog::{Catalog, Sort};
+    use crate::identity::Observation;
+    use crate::library::{CopyPage, Item, Page};
+    use crate::test_support::{Fixture, click_widgets};
+
+    #[test]
+    fn marker_loads_the_current_revision_without_hiding_file_controls() {
+        let mut state = snapshot();
+        let origin = state.current.as_ref().unwrap();
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            let mut launcher = Launcher::new();
+            let command = click_widgets(size, &["Copies ▾"], |ui| {
+                let viewport = preview(ui, origin);
+                let mut failed = ui.new_child(UiBuilder::new().max_rect(viewport));
+                assert!(crate::failed_preview(&mut failed, "Damaged media", true).is_none());
+                show(ui, viewport, &state, false, &mut launcher)
+            });
+            assert!(matches!(
+                command,
+                Some(Command::Copies(token, CopyDirection::First)) if token == origin.token
+            ));
+
+            let frame = egui::Context::default().run_ui(input(size, vec![]), |ui| {
+                let viewport = preview(ui, origin);
+                show(ui, viewport, &state, false, &mut launcher);
+            });
+            let label = |text| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| {
+                        if let egui::Shape::Text(shape) = &clipped.shape
+                            && shape.galley.text() == text
+                        {
+                            return Some(Rect::from_min_size(shape.pos, shape.galley.size()));
+                        }
+                        None
+                    })
+                    .unwrap()
+            };
+            let marker = label("Copies ▾");
+            let details = label(&origin.details);
+            let path = label(origin.path.to_str().unwrap());
+            let file = label("File ▾");
+            assert!(details.right() < marker.left());
+            assert!(marker.bottom() < path.top());
+            assert!(path.right() < file.left());
+            frame.drop_without_applying_deltas();
+        }
+        state.copy_marker = CopyMarker::Reviewing;
+        let origin = state.current.as_mut().unwrap();
+        origin.details = "9223372.0 TB   ·   Modified 2262-04-11 23:47".into();
+        let frame = egui::Context::default().run_ui(input(vec2(430.0, 360.0), vec![]), |ui| {
+            let viewport = preview(ui, state.current.as_ref().unwrap());
+            show(ui, viewport, &state, false, &mut Launcher::new());
+        });
+        let details = frame
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.text() == state.current.as_ref().unwrap().details
+                {
+                    return Some((text.pos.x + text.galley.size().x, clipped.clip_rect.right()));
+                }
+                None
+            })
+            .unwrap();
+        assert!(
+            details.0 <= details.1,
+            "The size and date must fit: {details:?}"
+        );
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn copy_page_commands_use_the_displayed_origin() {
+        let mut state = snapshot();
+        let origin = state.copies.as_ref().unwrap().origin;
+        let command = click_in_popup(&state, false, "Next page");
+        assert!(matches!(
+            command,
+            Some(Command::Copies(token, CopyDirection::Next)) if token == origin
+        ));
+        let command = click_in_popup(&state, false, "Review copies next");
+        assert!(matches!(command, Some(Command::ReviewCopies(token)) if token == origin));
+
+        state.copy_marker = CopyMarker::Reviewing;
+        assert!(matches!(
+            click_in_popup(&state, false, "End copies review"),
+            Some(Command::EndCopies)
+        ));
+    }
+
+    #[test]
+    fn decided_or_offline_copies_cannot_start_an_empty_review() {
+        let mut state = snapshot();
+        state.copies.as_mut().unwrap().next = false;
+        assert!(click_in_popup(&state, false, "Review copies next").is_none());
+    }
+
+    #[test]
+    fn reveal_uses_the_clicked_path_and_revision() {
+        let state = snapshot();
+        let page = state.copies.as_ref().unwrap();
+        let row = &page.rows[1];
+        let label = format!("{} · {}", FileAction::Reveal.label(), row.path.display());
+        assert!(matches!(
+            click_in_popup(&state, false, &label),
+            Some(Command::RevealCopy { origin, token, request })
+                if origin == page.origin && token == row.token && request.path == row.path
+        ));
+        assert!(click_in_popup(&state, true, &label).is_none());
+    }
+
+    #[test]
+    fn offline_copies_keep_their_path_and_decision_but_lose_reveal() {
+        let state = snapshot();
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut launcher = Launcher::new();
+        Popup::open_id(&context, popup_id());
+        for _ in 0..2 {
+            let output = context.run_ui(input(vec2(430.0, 360.0), vec![]), |ui| {
+                let viewport = preview(ui, state.current.as_ref().unwrap());
+                show(ui, viewport, &state, false, &mut launcher);
+            });
+            if let Some(tree) = &output.platform_output.accesskit_update {
+                let labels = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .collect::<Vec<_>>();
+                assert!(!labels.iter().any(|label| {
+                    label.starts_with(FileAction::Reveal.label()) && label.ends_with("Archive.jpg")
+                }));
+            }
+            let historical_status = output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text)
+                        if text.galley.text() == "Kept · Offline · Last seen"
+                )
+            });
+            output.drop_without_applying_deltas();
+            if historical_status {
+                return;
+            }
+        }
+        panic!("The offline copy's historical decision and status are missing");
+    }
+
+    #[test]
+    fn escape_closes_the_popup_without_reviewing_or_leaving_fullscreen() {
+        let state = snapshot();
+        let context = egui::Context::default();
+        let mut launcher = Launcher::new();
+        Popup::open_id(&context, popup_id());
+        let size = vec2(430.0, 360.0);
+        for key in [Key::D, Key::N, Key::Escape] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            context
+                .run_ui(input(size, vec![event]), |ui| {
+                    assert!(crate::review_shortcut(ui, true, false, false).is_none());
+                    let viewport = preview(ui, state.current.as_ref().unwrap());
+                    assert!(show(ui, viewport, &state, false, &mut launcher).is_none());
+                })
+                .drop_without_applying_deltas();
+            assert_eq!(is_open(&context), key != Key::Escape);
+        }
+    }
+
+    #[test]
+    fn a_reveal_pressed_before_a_revision_change_cannot_target_the_new_file() {
+        for changed in [false, true] {
+            let mut state = snapshot();
+            let context = egui::Context::default();
+            let mut launcher = Launcher::new();
+            Popup::open_id(&context, popup_id());
+            let size = vec2(430.0, 360.0);
+            let mut draw = |ui: &mut Ui, state: &Snapshot| {
+                let viewport = preview(ui, state.current.as_ref().unwrap());
+                show(ui, viewport, state, false, &mut launcher)
+            };
+            context
+                .run_ui(input(size, vec![]), |ui| {
+                    assert!(draw(ui, &state).is_none());
+                })
+                .drop_without_applying_deltas();
+            let output = context.run_ui(input(size, vec![]), |ui| {
+                assert!(draw(ui, &state).is_none());
+            });
+            let pointer = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.text() == FileAction::Reveal.label()
+                        && shape.clip_rect.contains(text.pos)
+                    {
+                        return Some(text.pos + text.galley.size() * 0.5);
+                    }
+                    None
+                })
+                .unwrap();
+            output.drop_without_applying_deltas();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            context
+                .run_ui(
+                    input(size, vec![egui::Event::PointerMoved(pointer), button(true)]),
+                    |ui| assert!(draw(ui, &state).is_none()),
+                )
+                .drop_without_applying_deltas();
+            if changed {
+                state.copies.as_mut().unwrap().rows[1].token.revision += 1;
+            }
+            context
+                .run_ui(input(size, vec![button(false)]), |ui| {
+                    assert_eq!(
+                        matches!(draw(ui, &state), Some(Command::RevealCopy { .. })),
+                        !changed
+                    );
+                })
+                .drop_without_applying_deltas();
+        }
+    }
+
+    fn click_in_popup(state: &Snapshot, busy: bool, label: &str) -> Option<Command> {
+        let mut launcher = Launcher::new();
+        let mut opened = false;
+        let marker = if state.copy_marker == CopyMarker::Reviewing {
+            "Reviewing copies ▾"
+        } else {
+            "Copies ▾"
+        };
+        click_widgets(vec2(430.0, 360.0), &[marker, label], |ui| {
+            let viewport = preview(ui, state.current.as_ref().unwrap());
+            match show(ui, viewport, state, opened && busy, &mut launcher) {
+                Some(Command::Copies(_, CopyDirection::First)) => {
+                    opened = true;
+                    None
+                }
+                command => command,
+            }
+        })
+    }
+
+    fn preview(ui: &mut Ui, origin: &Item) -> Rect {
+        let (mut viewport, _) = crate::show_path(
+            ui,
+            ui.max_rect(),
+            &origin.path,
+            Some((origin.token.id, origin.token.revision)),
+            true,
+        );
+        viewport.max.y -= crate::DETAILS_HEIGHT;
+        viewport
+    }
+
+    fn snapshot() -> Snapshot {
+        let fixture = Fixture::new();
+        let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        let [archive, copy, origin] = ["Archive.jpg", "Copy.jpg", "Original.jpg"].map(|name| {
+            let path = fixture.0.join(name);
+            fs::write(&path, []).unwrap();
+            catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+            let candidate = catalog
+                .next_candidate(Sort::Path, None, false)
+                .unwrap()
+                .unwrap();
+            catalog.decide(candidate, Decision::Keep).unwrap();
+            Item {
+                token: catalog.current(candidate.id).unwrap().unwrap(),
+                path,
+                details: "1.5 GB   ·   Modified 2026-12-27 14:29".into(),
+            }
+        });
+        let origin_token = origin.token;
+        Snapshot {
+            page: Page::Review,
+            copy_marker: CopyMarker::Available,
+            current: Some(origin),
+            copies: Some(CopyPage {
+                origin: origin_token,
+                previous: false,
+                next: true,
+                rows: vec![
+                    CopyRow {
+                        token: archive.token,
+                        path: archive.path,
+                        status: Status::Offline,
+                        hard_link: false,
+                    },
+                    CopyRow {
+                        token: copy.token,
+                        path: copy.path,
+                        status: Status::Uncertain,
+                        hard_link: true,
+                    },
+                ],
+            }),
+            ..Snapshot::default()
+        }
+    }
+
+    fn input(size: egui::Vec2, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+}

@@ -106,6 +106,10 @@ impl<'a> Player<'a> {
         }
     }
 
+    pub const fn loading_or_seeking(&self) -> bool {
+        self.state.loading_or_seeking(self.seeking)
+    }
+
     pub fn control(&mut self, action: Playback) -> libmpv2::Result<()> {
         match action {
             Playback::Toggle => self.mpv.command("cycle", &["pause"]),
@@ -196,7 +200,7 @@ impl<'a> Player<'a> {
         }
         // PERF: Stop polling when paused. While loading, mpv may need
         // the first frame drawn before it signals playback restart.
-        if self.state.loading() || self.seeking {
+        if self.loading_or_seeking() {
             ui.ctx().request_repaint_after(Duration::from_millis(10));
         } else if matches!(self.state, State::Video) && !self.paused() {
             ui.ctx().request_repaint();
@@ -218,6 +222,10 @@ impl<'a> Player<'a> {
 impl State {
     pub const fn loading(&self) -> bool {
         matches!(self, Self::WaitingForStart | Self::Loading)
+    }
+
+    const fn loading_or_seeking(&self, seeking: bool) -> bool {
+        self.loading() || (seeking && matches!(self, Self::Video))
     }
 
     fn playing(&self, mpv: &Mpv) -> Option<bool> {
@@ -380,6 +388,17 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_reads_yield_for_loads_and_video_seeks() {
+        assert!(State::WaitingForStart.loading_or_seeking(false));
+        assert!(State::Loading.loading_or_seeking(false));
+        assert!(State::Video.loading_or_seeking(true));
+        assert!(!State::Video.loading_or_seeking(false));
+        assert!(!State::Idle.loading_or_seeking(false));
+        assert!(!State::Image.loading_or_seeking(false));
+        assert!(!State::Failed("Seek failed".into()).loading_or_seeking(true));
+    }
 
     #[test]
     fn only_a_video_updates_playback_when_switching_files() {

@@ -574,3 +574,396 @@ fn act(worker: &mut Worker, action: Action) {
     worker.handle(Command::Review(action, target)).unwrap();
     worker.update_snapshot().unwrap();
 }
+
+#[test]
+fn unchecked_copies_are_hashed_without_discovering_more_files() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    fs::write(dir.0.join("other/unseen.jpg"), [0; 4]).unwrap();
+    let origin = worker.state.current.as_ref().unwrap().token;
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.total, 3);
+    assert_eq!(worker.state.hashing.completed, 3);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, origin);
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    let page = worker.state.copies.as_ref().unwrap();
+    assert_eq!(page.rows.len(), 1);
+    let row = page.rows[0].clone();
+    assert_eq!(row.path, dir.0.join("other/copy.jpg"));
+    assert_eq!(
+        worker
+            .reveal_copy(origin, row.token, &row.path)
+            .unwrap()
+            .path,
+        row.path
+    );
+    assert!(worker.catalog.current(row.token.id).unwrap().is_none());
+    assert!(worker.state.undo.is_none());
+}
+
+#[test]
+fn a_copy_detour_preserves_the_queue_and_allows_undo_and_correction() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.clone().unwrap();
+    worker.handle(Command::ReviewCopies(origin.token)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert_eq!(path(&worker), origin.path);
+    decide(&mut worker, Decision::Keep);
+    let copy = dir.0.join("other/copy.jpg");
+    assert_eq!(path(&worker), copy);
+    assert_eq!(worker.state.remaining, 1);
+    decide(&mut worker, Decision::Delete);
+    assert_ne!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert_eq!(path(&worker), dir.0.join("main/next.jpg"));
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(worker.state.kept, 1);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), copy);
+    act(&mut worker, Action::Next);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), copy);
+    assert_eq!(worker.state.rejected, 0);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.kept, 2);
+    assert_eq!(path(&worker), dir.0.join("main/next.jpg"));
+    let rules = worker.catalog.sources().unwrap();
+    assert!(
+        !rules
+            .iter()
+            .find(|source| source.path.ends_with("other"))
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(fs::read(copy).unwrap(), [0; 4]);
+}
+
+#[test]
+fn forward_navigation_through_copies_does_not_decide_or_reorder_files() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.clone().unwrap();
+    worker.handle(Command::ReviewCopies(origin.token)).unwrap();
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("copy.jpg"));
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("next.jpg"));
+    assert_eq!(worker.state.remaining, 2);
+    assert!(worker.state.undo.is_none());
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), origin.path);
+}
+
+#[test]
+fn ending_copy_review_before_a_decision_preserves_normal_order() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    worker.handle(Command::EndCopies).unwrap();
+    decide(&mut worker, Decision::Keep);
+    assert!(path(&worker).ends_with("next.jpg"));
+    assert!(worker.handle(Command::ReviewCopies(origin)).is_err());
+}
+
+#[test]
+fn a_skipped_copy_is_not_repeated_in_the_same_pass() {
+    let dir = Fixture::new();
+    media(&dir, "first.jpg", 4);
+    media(&dir, "second.jpg", 4);
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let second = worker.state.current.as_ref().unwrap().token;
+    worker.handle(Command::ReviewCopies(second)).unwrap();
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), first);
+    decide(&mut worker, Decision::Skip);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.skipped, 1);
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(path(&worker), first);
+}
+
+#[test]
+fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.join("other")],
+            exclude: true,
+        })
+        .unwrap();
+    finish(&mut worker);
+    finish_hashing(&mut worker);
+    assert_ne!(worker.state.copy_marker, CopyMarker::Reviewing);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    let row = worker.state.copies.as_ref().unwrap().rows[0].clone();
+    assert_eq!(row.status, Status::Excluded);
+    assert!(worker.reveal_copy(origin, row.token, &row.path).is_err());
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    decide(&mut worker, Decision::Keep);
+    assert!(path(&worker).ends_with("next.jpg"));
+}
+
+#[test]
+fn offline_evidence_does_not_grant_review_access() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    fs::rename(dir.0.join("other"), dir.0.join("offline")).unwrap();
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    let row = worker.state.copies.as_ref().unwrap().rows[0].clone();
+    assert_eq!(row.status, Status::Offline);
+    assert!(worker.reveal_copy(origin, row.token, &row.path).is_err());
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    decide(&mut worker, Decision::Keep);
+    assert!(path(&worker).ends_with("next.jpg"));
+    assert_eq!(worker.catalog.hash_counts().unwrap(), (3, 3));
+}
+
+#[test]
+fn replacement_after_opening_the_popup_cannot_be_revealed() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    let row = worker.state.copies.as_ref().unwrap().rows[0].clone();
+    fs::write(&row.path, b"replaced").unwrap();
+    assert!(worker.reveal_copy(origin, row.token, &row.path).is_err());
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.copy_marker, CopyMarker::None);
+    assert_eq!(worker.state.hashing.completed, 2);
+}
+
+#[test]
+fn a_pause_while_playback_has_priority_survives_restart() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    worker.hashing.playback_busy.store(true, Ordering::Relaxed);
+    worker.hash_step().unwrap();
+    worker.handle(Command::HashPause(true)).unwrap();
+    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 3));
+    drop(worker);
+    let mut worker = open(&dir);
+    assert!(worker.state.hashing.paused && !worker.state.hashing.active);
+    worker.handle(Command::HashPause(false)).unwrap();
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.completed, 3);
+}
+
+#[test]
+fn a_cancelled_read_cannot_publish_after_an_exclusion() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    worker.hashing.playback_busy.store(true, Ordering::Relaxed);
+    worker.hash_step().unwrap();
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.join("main")],
+            exclude: true,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.hashing.playback_busy.store(false, Ordering::Relaxed);
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.completed, 1);
+    assert_eq!(worker.state.hashing.waiting, 2);
+    assert!(worker.state.current.is_none());
+}
+
+#[test]
+fn hash_updates_cannot_acknowledge_commands_or_restart_the_preview() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    let (commands, requests) = mpsc::channel();
+    let (updates, results) = mpsc::sync_channel(2);
+    let thread = thread::spawn(move || {
+        worker
+            .run(&requests, &updates, &egui::Context::default())
+            .unwrap();
+    });
+    let timeout = Duration::from_secs(10);
+    let (initial, ready) = results.recv_timeout(timeout).unwrap();
+    assert!(ready);
+    loop {
+        let (state, ack) = results.recv_timeout(timeout).unwrap();
+        assert!(!ack);
+        assert_eq!(initial.preview(), state.preview());
+        if !state.hashing.active {
+            assert_eq!(state.copy_marker, CopyMarker::Available);
+            break;
+        }
+    }
+    drop(commands);
+    thread.join().unwrap();
+}
+
+fn with_unchecked_copy(dir: &Fixture) -> Worker {
+    let main = dir.0.join("main");
+    let other = dir.0.join("other");
+    fs::create_dir(&main).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(main.join("origin.jpg"), [0; 4]).unwrap();
+    fs::write(main.join("next.jpg"), [0; 3]).unwrap();
+    fs::write(other.join("copy.jpg"), [0; 4]).unwrap();
+    let mut worker = open(dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![main, other.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    let id = worker
+        .catalog
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.path == other)
+        .unwrap()
+        .id;
+    worker.handle(Command::Toggle(id, false)).unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+}
+
+fn finish_hashing(worker: &mut Worker) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker.state.hashing.active {
+        assert!(
+            Instant::now() < deadline,
+            "Background hashing failed to settle"
+        );
+        worker.hash_step().unwrap();
+    }
+    worker.update_snapshot().unwrap();
+}
+
+#[test]
+fn copy_pages_have_no_gaps_and_only_visible_rows_can_be_revealed() {
+    let dir = Fixture::new();
+    for index in 0..PAGE_SIZE + 2 {
+        media(&dir, &format!("{index}.jpg"), 8);
+    }
+    let mut worker = start_review(&dir);
+    let mut reader = crate::fingerprint::Reader::new();
+    for id in worker.catalog.pending(0).unwrap() {
+        let item = worker.catalog.pending_file(id).unwrap().unwrap();
+        let fingerprint = reader
+            .read(&item.file, crate::fingerprint::Mode::Full, |_| Ok(()))
+            .unwrap();
+        worker
+            .catalog
+            .record_fingerprint(&item, &fingerprint)
+            .unwrap();
+    }
+    worker.update_snapshot().unwrap();
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.show_copies(origin, CopyDirection::First).unwrap();
+    let first = worker.state.copies.clone().unwrap();
+    assert!(first.next && !first.previous);
+    assert_eq!(first.rows.len(), PAGE_SIZE);
+    worker.show_copies(origin, CopyDirection::Next).unwrap();
+    let last = worker.state.copies.as_ref().unwrap();
+    assert!(last.previous && !last.next);
+    assert_eq!(last.rows.len(), 1);
+    assert!(
+        first
+            .rows
+            .iter()
+            .all(|row| row.token.id < last.rows[0].token.id)
+    );
+    let row = &first.rows[0];
+    assert!(worker.reveal_copy(origin, row.token, &row.path).is_err());
+    worker.show_copies(origin, CopyDirection::Previous).unwrap();
+    let previous = worker.state.copies.as_ref().unwrap();
+    assert!(
+        previous
+            .rows
+            .iter()
+            .map(|row| row.token)
+            .eq(first.rows.iter().map(|row| row.token))
+    );
+}
+
+#[test]
+fn a_missing_subdirectory_does_not_block_hashing_its_siblings() {
+    let dir = Fixture::new();
+    let folder = dir.0.join("album");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("missing.jpg"), [0; 8]).unwrap();
+    media(&dir, "surviving.jpg", 8);
+    let mut worker = start_review(&dir);
+    fs::rename(&folder, dir.0.join("renamed")).unwrap();
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.waiting, 1);
+    assert_eq!(worker.state.hashing.completed, 1);
+}
+
+#[test]
+fn sampling_prioritizes_likely_duplicates_then_finishes_unmatched_files() {
+    let dir = Fixture::new();
+    for name in ["a.jpg", "b.jpg"] {
+        media(&dir, name, 100_000);
+    }
+    fs::write(dir.0.join("c.jpg"), vec![1; 100_000]).unwrap();
+    media(&dir, "singleton.jpg", 100_001);
+    let mut worker = start_review(&dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker.state.hashing.completed < 2 {
+        assert!(Instant::now() < deadline && worker.state.hashing.active);
+        worker.hash_step().unwrap();
+    }
+    let pending = worker
+        .catalog
+        .pending(0)
+        .unwrap()
+        .into_iter()
+        .map(|id| worker.catalog.pending_file(id).unwrap().unwrap().file.path)
+        .collect::<Vec<_>>();
+    assert!(pending.contains(&dir.0.join("c.jpg")));
+    assert!(pending.contains(&dir.0.join("singleton.jpg")));
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.completed, 4);
+}
+
+#[test]
+fn hard_links_are_identified_without_combining_decisions() {
+    let dir = Fixture::new();
+    let original = media(&dir, "original.jpg", 32);
+    fs::hard_link(original.path, dir.0.join("linked.jpg")).unwrap();
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.show_copies(origin, CopyDirection::First).unwrap();
+    let row = &worker.state.copies.as_ref().unwrap().rows[0];
+    assert_eq!(row.hard_link, original.stamp.object.is_some());
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.remaining, 1);
+    assert_ne!(worker.state.current.as_ref().unwrap().token.id, origin.id);
+}

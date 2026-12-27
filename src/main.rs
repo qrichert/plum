@@ -2,7 +2,9 @@
 
 mod catalog;
 mod controls;
+mod copies;
 mod external;
+mod fingerprint;
 mod folders;
 mod identity;
 mod library;
@@ -142,9 +144,13 @@ impl eframe::App for PlayerApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.launcher.poll();
         let popup = egui::Popup::is_any_open(ui.ctx());
+        let mut copies_open = copies::is_open(ui.ctx());
         let Some((bounds, busy)) = self.review_area(ui) else {
             if !popup && ui.input(|input| input.key_pressed(Key::Escape)) {
                 self.requested_fullscreen = Some(false);
+            }
+            if let Session::Library(library) = &self.review {
+                library.set_playback_busy(false);
             }
             self.update_fullscreen(ui.ctx());
             return;
@@ -160,8 +166,9 @@ impl eframe::App for PlayerApp<'_> {
         } else {
             review_shortcut(ui, fullscreen, loading, busy)
         };
+        let mut copy_command = None;
         if let Some(path) = self.review.current() {
-            let enabled = !busy && !self.launcher.pending();
+            let enabled = !busy && !self.launcher.pending() && !copies_open;
             let revision = match &self.review {
                 Session::Library(library) => library
                     .state
@@ -176,17 +183,13 @@ impl eframe::App for PlayerApp<'_> {
             } else if egui::Popup::is_any_open(ui.ctx()) {
                 action = None;
             }
-            if let Session::Library(library) = &self.review
-                && let Some(item) = &library.state.current
-            {
+            if let Session::Library(library) = &self.review {
                 viewport.max.y -= DETAILS_HEIGHT;
-                ui.painter().text(
-                    viewport.left_bottom() + vec2(20.0, 10.0),
-                    Align2::LEFT_TOP,
-                    &item.details,
-                    FontId::proportional(12.0),
-                    Color32::from_gray(190),
-                );
+                copy_command = copies::show(ui, viewport, &library.state, busy, &mut self.launcher);
+                copies_open |= copies::is_open(ui.ctx());
+                if copies_open || copy_command.is_some() {
+                    action = None;
+                }
             }
             ui.painter().rect_filled(viewport, 0, Color32::BLACK);
             self.player.draw(ui, frame, viewport);
@@ -199,7 +202,7 @@ impl eframe::App for PlayerApp<'_> {
                         fullscreen,
                         &mut self.last_interaction,
                     );
-                    if !waiting {
+                    if !waiting && !copies_open {
                         action = controls.or(action);
                     }
                 }
@@ -209,7 +212,9 @@ impl eframe::App for PlayerApp<'_> {
                             .id_salt(("failed", path, revision))
                             .max_rect(viewport),
                     );
-                    if let Some(selected) = failed_preview(&mut failure, reason, enabled) {
+                    if let Some(selected) =
+                        failed_preview(&mut failure, reason, enabled && !copies_open)
+                    {
                         action = Some(Action::External(selected));
                     }
                 }
@@ -220,12 +225,22 @@ impl eframe::App for PlayerApp<'_> {
             self.finished(ui, bounds, &mut action);
         }
 
-        ui.add_enabled_ui(!waiting, |ui| self.actions(ui, bounds, &mut action));
+        ui.add_enabled_ui(!waiting && !copies_open, |ui| {
+            self.actions(ui, bounds, &mut action);
+        });
         if loading && !self.player.state.loading() {
             ui.ctx().request_repaint();
         }
+        if let Some(command) = copy_command
+            && let Session::Library(library) = &mut self.review
+        {
+            library.send(command);
+        }
         if let Some(action) = action {
             self.apply(ui.ctx(), action);
+        }
+        if let Session::Library(library) = &self.review {
+            library.set_playback_busy(self.player.loading_or_seeking());
         }
         self.update_fullscreen(ui.ctx());
     }
@@ -247,12 +262,14 @@ impl PlayerApp<'_> {
             return Some((bounds, false));
         };
         if library.poll() {
+            copies::close(ui.ctx());
             let state = &library.state;
             let path = if state.page == Page::Review {
                 state.current.as_ref().map(|item| item.path.as_path())
             } else {
                 None
             };
+            library.set_playback_busy(path.is_some());
             self.player.open(path);
         }
         if library.failed {
@@ -280,10 +297,15 @@ impl PlayerApp<'_> {
     fn apply(&mut self, context: &egui::Context, action: Action) {
         let changed = match action {
             Action::Playback(command) => {
-                if matches!(self.player.state, State::Video)
-                    && let Err(error) = self.player.control(command)
-                {
-                    eprintln!("Could not change playback: {error}");
+                if matches!(self.player.state, State::Video) {
+                    if matches!(command, Playback::Seek(_) | Playback::Jump(_))
+                        && let Session::Library(library) = &self.review
+                    {
+                        library.set_playback_busy(true);
+                    }
+                    if let Err(error) = self.player.control(command) {
+                        eprintln!("Could not change playback: {error}");
+                    }
                 }
                 false
             }

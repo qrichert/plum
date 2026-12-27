@@ -1,0 +1,221 @@
+//! Browse matching paths separately from the ordinary selection.
+
+use std::path::Path;
+
+use super::{CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, Worker};
+use crate::catalog::{CopyGroup, IndexedFile, Result, Token};
+use crate::identity::Observation;
+use crate::review::Decision;
+use crate::scan::{self, Source, Status};
+
+pub(super) struct CopyReview {
+    group: CopyGroup,
+    after: i64,
+    through: i64,
+}
+
+impl Worker {
+    pub(super) fn update_copies(&mut self) -> Result<()> {
+        let current = self.state.current.as_ref().map(|item| item.token);
+        let group = match current {
+            Some(token) if self.state.page == Page::Review => self.catalog.copy_group(token)?,
+            _ => None,
+        };
+        // Going back or undoing can leave the group. Forward navigation
+        // must then follow the file the reviewer can actually see.
+        if self.state.page == Page::Review
+            && let Some(review) = &self.copy_review
+            && group.is_none_or(|current| !review.group.contains_same_content(current))
+        {
+            self.copy_review = None;
+        }
+        self.state.copy_marker = if self.copy_review.is_some() {
+            CopyMarker::Reviewing
+        } else if group.is_some() {
+            CopyMarker::Available
+        } else {
+            CopyMarker::None
+        };
+        if group.is_none()
+            || self
+                .state
+                .copies
+                .as_ref()
+                .is_some_and(|page| Some(page.origin) != current)
+        {
+            self.state.copies = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_copies(&mut self, origin: Token, direction: CopyDirection) -> Result<()> {
+        let group = self.visible_group(origin)?;
+        let current = self.catalog.lookup(origin)?.ok_or("The preview changed.")?;
+        let (after, through) = match direction {
+            CopyDirection::First => (0, i64::MAX),
+            CopyDirection::Next | CopyDirection::Previous => {
+                let page = self
+                    .state
+                    .copies
+                    .as_ref()
+                    .filter(|page| page.origin == origin)
+                    .ok_or("The list of copies changed.")?;
+                if direction == CopyDirection::Next && page.next {
+                    (
+                        page.rows.last().ok_or("No more copies.")?.token.id,
+                        i64::MAX,
+                    )
+                } else if direction == CopyDirection::Previous && page.previous {
+                    (
+                        0,
+                        page.rows.first().ok_or("No earlier copies.")?.token.id - 1,
+                    )
+                } else {
+                    return Err("The list of copies changed.".into());
+                }
+            }
+        };
+        let backwards = direction == CopyDirection::Previous;
+        let mut files = self
+            .catalog
+            .peers(group, after, through, PAGE_SIZE + 1, backwards)?;
+        let more = files.len() > PAGE_SIZE;
+        files.truncate(PAGE_SIZE);
+        if backwards {
+            files.reverse();
+        }
+        let sources = self.catalog.sources()?;
+        let mut rows = Vec::with_capacity(files.len());
+        for item in files {
+            let status = self.copy_status(&item, &sources)?;
+            let hard_link = item.file.volume == current.volume
+                && current.stamp.object.is_some()
+                && item.file.stamp.object == current.stamp.object;
+            rows.push(CopyRow {
+                token: item.token,
+                path: item.file.path,
+                status,
+                hard_link,
+            });
+        }
+        self.state.copies = Some(CopyPage {
+            origin,
+            rows,
+            previous: if backwards { more } else { after > 0 },
+            next: backwards || more,
+        });
+        Ok(())
+    }
+
+    pub(super) fn reveal_copy(
+        &mut self,
+        origin: Token,
+        token: Token,
+        path: &Path,
+    ) -> Result<Observation> {
+        let group = self.visible_group(origin)?;
+        let visible = self.state.copies.as_ref().is_some_and(|page| {
+            page.origin == origin
+                && page.rows.iter().any(|row| {
+                    row.token == token
+                        && row.path == path
+                        && matches!(row.status, Status::Online | Status::Uncertain)
+                })
+        });
+        if visible
+            && let Some(item) = self
+                .catalog
+                .peers(group, token.id - 1, token.id, 1, false)?
+                .pop()
+            && item.token == token
+            && item.file.path == path
+            && matches!(
+                self.copy_status(&item, &self.catalog.sources()?)?,
+                Status::Online | Status::Uncertain
+            )
+        {
+            return Ok(item.file);
+        }
+        Err("Copy changed or unavailable. Refresh to try again.".into())
+    }
+
+    pub(super) fn start_copies(&mut self, origin: Token) -> Result<()> {
+        let group = self.visible_group(origin)?;
+        self.copy_review = Some(CopyReview {
+            group,
+            after: 0,
+            through: self.catalog.last_peer(group)?,
+        });
+        Ok(())
+    }
+
+    /// Keep a cursor over the original group even after the reviewer
+    /// marks its first item. The next normal candidate stays untouched.
+    pub(super) fn advance_copy(&mut self) -> Result<bool> {
+        let Some(mut review) = self.copy_review.take() else {
+            return Ok(false);
+        };
+        let sources = self.catalog.sources()?;
+        while review.after < review.through {
+            let peers =
+                self.catalog
+                    .peers(review.group, review.after, review.through, PAGE_SIZE, false)?;
+            if peers.is_empty() {
+                break;
+            }
+            for item in peers {
+                review.after = item.token.id;
+                if matches!(
+                    item.token.decision(),
+                    Some(Decision::Keep | Decision::Delete)
+                ) {
+                    continue;
+                }
+                if !matches!(
+                    self.copy_status(&item, &sources)?,
+                    Status::Online | Status::Uncertain
+                ) {
+                    continue;
+                }
+                self.catalog.admit_copy(item.token)?;
+                self.present(item.token, &item.file)?;
+                self.copy_review = Some(review);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn visible_group(&self, origin: Token) -> Result<CopyGroup> {
+        if self.state.page == Page::Review
+            && let Some(item) = &self.state.current
+            && item.token == origin
+            && let Some(file) = self.catalog.lookup(origin)?
+            && file.path == item.path
+            && let Some(group) = self.catalog.copy_group(origin)?
+        {
+            return Ok(group);
+        }
+        Err("The current file or its copies changed. Refresh to try again.".into())
+    }
+
+    fn copy_status(&mut self, item: &IndexedFile, sources: &[Source]) -> Result<Status> {
+        let status = scan::known_status(&item.file, sources);
+        if !matches!(status, Status::Online | Status::Uncertain) {
+            return Ok(status);
+        }
+        match Observation::read(&item.file.path) {
+            Ok(now) if now == item.file => Ok(status),
+            Ok(now) if now.volume != item.file.volume => Ok(Status::WrongVolume),
+            Ok(_) => {
+                self.catalog.invalidate_fingerprint(item.token)?;
+                self.state.hashing.completed = self.state.hashing.completed.saturating_sub(1);
+                self.catalog.block_hash(item.token.id)?;
+                self.state.hashing.errors += 1;
+                Ok(Status::Replaced)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Status::Offline),
+            Err(_) => Ok(Status::Unreadable),
+        }
+    }
+}

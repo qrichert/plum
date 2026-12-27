@@ -190,8 +190,7 @@ impl Catalog {
         Ok(self
             .db
             .query_row(
-                "SELECT f.id,f.revision,f.mark FROM files f
-                JOIN eligible e ON e.id=f.id WHERE f.id=?1",
+                "SELECT f.id,f.revision,f.mark FROM actionable f WHERE f.id=?1",
                 [id],
                 token,
             )
@@ -253,8 +252,8 @@ impl Catalog {
             .db
             .query_row(
                 "SELECT f.id,f.revision,f.mark FROM actions a
-                JOIN files f ON f.id=a.file AND f.revision=a.revision AND f.mark=a.after_mark
-                JOIN eligible e ON e.id=f.id ORDER BY a.id DESC LIMIT 1",
+                JOIN actionable f ON f.id=a.file AND f.revision=a.revision
+                AND f.mark=a.after_mark ORDER BY a.id DESC LIMIT 1",
                 [],
                 token,
             )
@@ -337,7 +336,7 @@ impl Mark {
         }
     }
 
-    fn read(value: i64) -> rusqlite::Result<Self> {
+    pub(super) fn read(value: i64) -> rusqlite::Result<Self> {
         match value {
             0 => Ok(Self::Fresh),
             -1 => Ok(Self::Kept),
