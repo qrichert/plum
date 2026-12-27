@@ -5,6 +5,141 @@ use crate::review::Decision;
 use crate::test_support::Fixture;
 
 #[test]
+fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut nested = observation(3);
+    nested.path = nested.path.parent().unwrap().join("day/3.mp4");
+    let mut other = observation(1);
+    other.volume = "drive B".into();
+    reject_files(
+        &mut catalog,
+        &[observation(1), observation(2), nested, other],
+    );
+    catalog.begin_rejections().unwrap();
+    let first = catalog.rejections(0, 1, false).unwrap().remove(0);
+    let folder = Selection::Folder(first.token, first.path);
+    catalog.select_rejections(&folder, true).unwrap();
+    let rows = catalog.rejections(1, 3, false).unwrap();
+    let second = rows[0].rejection.as_ref().unwrap();
+    assert!(second.selected);
+    assert_eq!(second.folder.count, 2);
+    assert_eq!(second.folder.bytes, 3);
+    assert_eq!(second.drive.bytes, 6);
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|row| !row.rejection.as_ref().unwrap().selected)
+    );
+    assert_eq!(catalog.rejection_totals().unwrap().selected_bytes, 3);
+    catalog.select_rejections(&folder, false).unwrap();
+    assert_eq!(catalog.rejection_totals().unwrap().selected, 0);
+}
+
+#[test]
+fn select_all_omits_weak_identity_and_explicitly_visited_unchecked_copies() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut weak = observation(2);
+    weak.reliable = false;
+    reject_files(&mut catalog, &[observation(1), weak, observation(3)]);
+    let unchecked = catalog.current(3).unwrap().unwrap();
+    catalog
+        .db
+        .execute("DELETE FROM eligible WHERE id=3", [])
+        .unwrap();
+    catalog.admit_copy(unchecked).unwrap();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let totals = catalog.rejection_totals().unwrap();
+    assert_eq!(
+        (totals.count, totals.selectable, totals.selected_bytes),
+        (3, 1, 1)
+    );
+    drop(catalog);
+    let reopened = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(reopened.counts().unwrap().rejected, 3);
+    assert_eq!(reopened.rejection_totals().unwrap().selected, 0);
+}
+
+#[test]
+fn inspection_cannot_follow_a_changed_mark_revision_or_same_revision_rename() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(
+        &mut catalog,
+        &[observation(1), observation(2), observation(3)],
+    );
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let first = catalog.rejections(0, 1, false).unwrap().remove(0);
+    catalog
+        .db
+        .execute_batch(
+            "UPDATE files SET path=x'2f62' WHERE id=1;
+         UPDATE files SET revision=revision+1 WHERE id=2;
+         UPDATE files SET mark=-1 WHERE id=3;",
+        )
+        .unwrap();
+    assert!(catalog.inspection_batch(0, 3).unwrap().is_empty());
+    assert!(catalog.reset(first.token, &first.path).is_err());
+}
+
+#[test]
+fn inspection_counts_full_matches_across_the_whole_live_index() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files: Vec<_> = (1..=7).map(observation).collect();
+    for file in &mut files {
+        file.stamp.size = 5;
+    }
+    files[4].stamp.object = files[3].stamp.object.clone();
+    reject_files(&mut catalog, &files);
+    for (id, digest) in [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3)] {
+        let job = catalog.pending_file(id).unwrap().unwrap();
+        catalog
+            .record_fingerprint(
+                &job,
+                &Fingerprint {
+                    sample: [42; 16],
+                    digest: Some([digest; 32]),
+                },
+            )
+            .unwrap();
+    }
+    catalog
+        .db
+        .execute_batch(
+            "UPDATE files SET missing=1 WHERE id=3;
+         UPDATE files SET mark=-1 WHERE id=5;
+         DELETE FROM eligible WHERE id IN (3,5);",
+        )
+        .unwrap();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let warnings = catalog.inspect_copies().unwrap();
+    assert_eq!(warnings.all_selected, 1);
+    assert_eq!(warnings.unhashed, 1);
+    let rows = catalog.rejections(0, 10, true).unwrap();
+    let evidence = |index: usize| rows[index].rejection.as_ref().unwrap().copies;
+    let group = evidence(0).unwrap();
+    assert_eq!((group.selected, group.known), (2, 2));
+    let link = evidence(2).unwrap();
+    assert_eq!((link.selected, link.known, link.outside), (1, 2, 1));
+    assert!(link.linked);
+    assert_eq!(evidence(3).unwrap().known, 1);
+    assert!(evidence(4).is_none());
+}
+
+fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
+    catalog.merge(files).unwrap();
+    for id in 1..=i64::try_from(files.len()).unwrap() {
+        let token = catalog.current(id).unwrap().unwrap();
+        catalog.change(token, Some(Decision::Delete)).unwrap();
+    }
+}
+
+#[test]
 fn version_one_preserves_actions_when_enabling_fingerprints() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
@@ -439,6 +574,36 @@ fn large_index_uses_ordered_lookups() {
         println!("{plan:?}");
         assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")));
     }
+    catalog
+        .db
+        .execute("UPDATE files SET mark=-2 WHERE id<=50001", [])
+        .unwrap();
+    let start = Instant::now();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let last = catalog.rejections(50_000, 32, false).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].rejection.as_ref().unwrap().folder.selected, 50_001);
+    let warnings = catalog.inspect_copies().unwrap();
+    assert_eq!((warnings.all_selected, warnings.unhashed), (1, 1));
+    println!(
+        "Select and count matches for 50,001 paths in {:?}",
+        start.elapsed()
+    );
+    let plan = catalog
+        .db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", trash::COUNT_COPIES))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    println!("{plan:?}");
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH f USING INDEX by_digest"))
+    );
+    assert!(!plan.iter().any(|step| step.starts_with("SCAN f ")));
 }
 
 fn observation(index: u64) -> Observation {

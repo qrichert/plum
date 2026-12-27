@@ -1,11 +1,11 @@
 //! Update decisions, undo history and the current queue atomically.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Catalog, Result};
-use crate::identity::decode;
+use super::{Catalog, Rejection, Result};
+use crate::identity::{decode, encode};
 use crate::review::Decision;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub struct Saved {
     pub token: Token,
     pub path: PathBuf,
     pub available: bool,
+    pub rejection: Option<Rejection>,
 }
 
 pub struct Counts {
@@ -89,17 +90,7 @@ impl Catalog {
             [item.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let amount = if size < 1000 {
-            format!("{size} B")
-        } else {
-            let (unit, label) = match size {
-                0..1_000_000 => (1_000, "KB"),
-                1_000_000..1_000_000_000 => (1_000_000, "MB"),
-                1_000_000_000..1_000_000_000_000 => (1_000_000_000, "GB"),
-                _ => (1_000_000_000_000, "TB"),
-            };
-            format!("{}.{} {label}", size / unit, (size % unit) / (unit / 10))
-        };
+        let amount = format_size(size);
         Ok(match modified {
             Some(date) => format!("{amount}   ·   Modified {date}"),
             None => amount,
@@ -138,6 +129,7 @@ impl Catalog {
                 token: token(row)?,
                 path: decode(row.get(3)?),
                 available: row.get(4)?,
+                rejection: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -216,8 +208,17 @@ impl Catalog {
         self.change(item, Some(decision))
     }
 
-    /// Reset only the recorded revision, even if its drive is offline.
-    pub fn reset(&mut self, item: Token) -> Result<()> {
+    /// A scan can rename a file without changing its revision. Check
+    /// the saved path as well, even when the drive is offline.
+    pub fn reset(&mut self, item: Token, path: &Path) -> Result<()> {
+        let matches: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND path=?2)",
+            params![item.id, encode(path)],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Err("The saved path changed. Refresh to try again.".into());
+        }
         self.change(item, None)
     }
 
@@ -243,6 +244,9 @@ impl Catalog {
             params![mark.value(), sequence],
         )?;
         write_mark(&tx, item, mark)?;
+        if item.mark == Mark::Rejected && decision.is_none() {
+            tx.execute("DELETE FROM rejections WHERE id=?1", [item.id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -281,6 +285,19 @@ impl Catalog {
             ..item
         })
     }
+}
+
+pub fn format_size(size: u64) -> String {
+    if size < 1000 {
+        return format!("{size} B");
+    }
+    let (unit, label) = match size {
+        0..1_000_000 => (1_000, "KB"),
+        1_000_000..1_000_000_000 => (1_000_000, "MB"),
+        1_000_000_000..1_000_000_000_000 => (1_000_000_000, "GB"),
+        _ => (1_000_000_000_000, "TB"),
+    };
+    format!("{}.{} {label}", size / unit, (size % unit) / (unit / 10))
 }
 
 impl Sort {

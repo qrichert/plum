@@ -1,0 +1,324 @@
+//! Keep selected paths until the reviewer leaves Rejected.
+
+use std::path::PathBuf;
+
+use rusqlite::{Row, params};
+
+use super::{Catalog, IndexedFile, Result, Saved, Token, copies::indexed_file, review::Mark};
+use crate::identity::{decode, encode};
+use crate::scan;
+
+pub enum Selection {
+    All,
+    File(Token, PathBuf),
+    Folder(Token, PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckFailure {
+    Folder,
+    Unavailable,
+    Changed,
+    Unreadable,
+}
+
+#[derive(Clone, Debug)]
+pub struct Rejection {
+    pub volume: String,
+    pub mount: Option<PathBuf>,
+    pub drive: Totals,
+    pub folder: Totals,
+    pub size: u64,
+    pub selected: bool,
+    pub issue: Option<String>,
+    pub copies: Option<CopyCounts>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Totals {
+    pub count: usize,
+    pub bytes: u64,
+    pub selectable: usize,
+    pub selected: usize,
+    pub selected_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CopyCounts {
+    pub group: usize,
+    pub selected: usize,
+    pub known: usize,
+    pub outside: usize,
+    pub linked: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Warnings {
+    pub all_selected: usize,
+    pub unhashed: usize,
+    pub excluded: usize,
+}
+
+impl Catalog {
+    /// Group by native parent paths so a folder excludes nested albums.
+    /// Only the current scan can supply selectable files.
+    pub fn begin_rejections(&mut self) -> Result<()> {
+        let sources = self.sources()?;
+        let tx = self.db.transaction()?;
+        tx.execute_batch("DELETE FROM rejections; DELETE FROM rejection_copies;")?;
+        {
+            let mut query = tx.prepare(
+                "SELECT f.id,f.revision,f.path,f.volume,f.size,e.id IS NOT NULL,
+                 f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
+                 AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
+                 FROM files f LEFT JOIN eligible e ON e.id=f.id
+                 WHERE f.missing=0 AND f.mark<0 AND f.mark=-2",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO rejections(id,revision,path,volume,parent,size,available,issue)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let path = decode(row.get(2)?);
+                let parent = path.parent().ok_or("Rejected file has no parent folder.")?;
+                let available = row.get::<_, bool>(5)?;
+                let issue = if !available {
+                    Some(if scan::selected(&path, &sources) {
+                        "Offline or unavailable · Refresh to check again"
+                    } else {
+                        "Outside checked folders or excluded"
+                    })
+                } else if !row.get::<_, bool>(6)? {
+                    Some("File identity is uncertain")
+                } else {
+                    None
+                };
+                insert.execute(params![
+                    row.get_ref(0)?,
+                    row.get_ref(1)?,
+                    row.get_ref(2)?,
+                    row.get_ref(3)?,
+                    encode(parent),
+                    row.get_ref(4)?,
+                    available,
+                    issue,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_rejections(&self) -> Result<()> {
+        self.db
+            .execute_batch("DELETE FROM rejections; DELETE FROM rejection_copies;")?;
+        Ok(())
+    }
+
+    pub fn select_rejections(&self, target: &Selection, selected: bool) -> Result<()> {
+        let (token, path) = match target {
+            Selection::All => {
+                self.db.execute(
+                    "UPDATE rejections SET selected=?1 WHERE issue IS NULL",
+                    [selected],
+                )?;
+                return Ok(());
+            }
+            Selection::File(token, path) | Selection::Folder(token, path) => (token, path),
+        };
+        let condition = match target {
+            Selection::Folder(..) => {
+                "(volume,parent) IN
+                (SELECT volume,parent FROM rejections WHERE id=?2 AND revision=?3 AND path=?4)"
+            }
+            _ => "id=?2 AND revision=?3 AND path=?4",
+        };
+        let changed = self.db.execute(
+            &format!("UPDATE rejections SET selected=?1 WHERE issue IS NULL AND {condition}"),
+            params![selected, token.id, token.revision, encode(path)],
+        )?;
+        if changed == 0 {
+            return Err("Selection unavailable. Refresh to check the folder.".into());
+        }
+        Ok(())
+    }
+
+    pub fn rejection_totals(&self) -> Result<Totals> {
+        Ok(self.db.query_row(TOTALS, [], totals)?)
+    }
+
+    pub fn rejections(&self, offset: usize, limit: usize, inspecting: bool) -> Result<Vec<Saved>> {
+        let filter = if inspecting { "WHERE r.selected=1" } else { "" };
+        let mut query = self.db.prepare(&format!(
+            "SELECT r.id,r.revision,r.path,r.volume,r.parent,r.size,r.available,r.issue,r.selected,
+             c.selected,c.known,c.outside,c.linked,c.rowid,f.relative FROM rejections r
+             JOIN files f ON f.id=r.id
+             LEFT JOIN rejection_copies c ON c.size=r.size AND c.digest=f.digest
+             {filter} ORDER BY r.volume,r.parent,r.path,r.id LIMIT ?1 OFFSET ?2"
+        ))?;
+        let mut rows = query.query(params![limit, offset])?;
+        let mut result = Vec::new();
+        // PERF: Count a group once per visible page, including its
+        // members on other pages. The folder index covers both scopes.
+        let chosen = if inspecting { "AND selected=1" } else { "" };
+        let mut drive_query = self
+            .db
+            .prepare(&format!("{TOTALS} WHERE volume=?1 {chosen}"))?;
+        let mut folder_query = self
+            .db
+            .prepare(&format!("{TOTALS} WHERE volume=?1 AND parent=?2 {chosen}"))?;
+        let mut previous = None;
+        let mut drive = Totals::default();
+        let mut folder = Totals::default();
+        while let Some(row) = rows.next()? {
+            let volume = row.get::<_, String>(3)?;
+            let parent = row.get::<_, Vec<u8>>(4)?;
+            let key = (volume.clone(), parent);
+            if previous.as_ref().is_none_or(|(last, _)| *last != volume) {
+                drive = drive_query.query_row([&volume], totals)?;
+            }
+            if previous.as_ref() != Some(&key) {
+                folder = folder_query.query_row(params![volume, key.1], totals)?;
+                previous = Some(key);
+            }
+            let issue: Option<String> = row.get(7)?;
+            let copies = if let Some(selected) = row.get(9)? {
+                Some(CopyCounts {
+                    group: row.get(13)?,
+                    selected,
+                    known: row.get(10)?,
+                    outside: row.get(11)?,
+                    linked: row.get(12)?,
+                })
+            } else {
+                None
+            };
+            let path = decode(row.get(2)?);
+            let relative = decode(row.get(14)?);
+            // A Linux bind mount can hide part of the relative path.
+            let mount = path
+                .ancestors()
+                .nth(relative.components().count())
+                .filter(|root| root.join(&relative) == path)
+                .map(std::path::Path::to_path_buf);
+            result.push(Saved {
+                token: Token {
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    mark: Mark::Rejected,
+                },
+                path,
+                available: row.get(6)?,
+                rejection: Some(Rejection {
+                    volume,
+                    mount,
+                    drive,
+                    folder,
+                    size: row.get(5)?,
+                    selected: issue.is_none() && row.get(8)?,
+                    issue,
+                    copies,
+                }),
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn inspection_batch(&self, after: i64, limit: usize) -> Result<Vec<IndexedFile>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
+             f.created,f.changed,f.links,f.id,f.revision,f.mark
+             FROM rejections r CROSS JOIN files f ON f.id=r.id
+             WHERE r.selected=1 AND r.issue IS NULL AND r.id>?1
+             AND f.path=r.path AND f.revision=r.revision AND f.mark=-2 AND f.missing=0
+             AND EXISTS (SELECT 1 FROM eligible WHERE id=r.id)
+             ORDER BY r.id LIMIT ?2",
+            )?
+            .query_map(params![after, limit], indexed_file)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn exclude_rejection(&self, id: i64, failure: CheckFailure) -> Result<()> {
+        let issue = match failure {
+            CheckFailure::Folder => "Folder changed or offline",
+            CheckFailure::Unavailable => "File or drive unavailable",
+            CheckFailure::Changed => "File changed · Refresh to review",
+            CheckFailure::Unreadable => "Cannot verify file",
+        };
+        self.db.execute(
+            "UPDATE rejections SET issue=?2,available=0,changed=?3 WHERE id=?1 AND selected=1",
+            params![id, issue, failure == CheckFailure::Changed],
+        )?;
+        Ok(())
+    }
+
+    pub fn inspect_copies(&self) -> Result<Warnings> {
+        self.db.execute(COUNT_COPIES, [])?;
+        Ok(self.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM rejection_copies WHERE known>1 AND known=selected),
+             COUNT(*) FILTER (WHERE r.issue IS NULL AND f.digest IS NULL),
+             COUNT(r.issue) FROM rejections r CROSS JOIN files f ON r.id=f.id WHERE r.selected=1",
+            [],
+            |row| {
+                Ok(Warnings {
+                    all_selected: row.get(0)?,
+                    unhashed: row.get(1)?,
+                    excluded: row.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn close_inspection(&self) -> Result<()> {
+        self.db.execute_batch(
+            "DELETE FROM rejection_copies;
+             UPDATE rejections SET selected=0 WHERE selected=1 AND issue IS NOT NULL;",
+        )?;
+        Ok(())
+    }
+}
+
+const TOTALS: &str = "SELECT COUNT(*),COALESCE(SUM(size),0),
+    COUNT(*) FILTER (WHERE issue IS NULL),
+    COUNT(*) FILTER (WHERE selected=1 AND issue IS NULL),
+    COALESCE(SUM(size) FILTER (WHERE selected=1 AND issue IS NULL),0)
+    FROM rejections";
+
+fn totals(row: &Row<'_>) -> rusqlite::Result<Totals> {
+    Ok(Totals {
+        count: row.get(0)?,
+        bytes: row.get(1)?,
+        selectable: row.get(2)?,
+        selected: row.get(3)?,
+        selected_bytes: row.get(4)?,
+    })
+}
+
+// PERF: Drive both joins from the selection. Probe the digest index
+// once per group, even when thousands of selected paths are identical.
+// Only reliable object IDs on the same volume establish a hard link.
+// Offline observations still count. A verified change disproves the
+// cached match even if the catalog has yet to be refreshed.
+// Insert duplicates first so their temporary row IDs number the
+// groups from one across all pages of this inspection.
+pub(super) const COUNT_COPIES: &str =
+    "INSERT INTO rejection_copies(size,digest,selected,known,outside,linked)
+     WITH chosen AS (
+        SELECT f.size,f.digest,COUNT(*) AS selected
+        FROM rejections r CROSS JOIN files f ON f.id=r.id
+        WHERE r.selected=1 AND r.issue IS NULL AND f.digest IS NOT NULL
+        GROUP BY f.size,f.digest
+     ), objects AS (
+        SELECT g.size,g.digest,g.selected,COUNT(*) AS names,
+               COUNT(*) FILTER (WHERE e.id IS NULL OR r.issue IS NOT NULL) AS outside
+        FROM chosen g CROSS JOIN files f ON f.size=g.size AND f.digest=g.digest
+        LEFT JOIN eligible e ON e.id=f.id LEFT JOIN rejections r ON r.id=f.id
+        WHERE f.missing=0 AND f.digest IS NOT NULL AND r.changed IS NOT TRUE
+        GROUP BY g.size,g.digest,f.volume,f.object,
+                 CASE WHEN f.reliable=0 OR f.object IS NULL THEN f.id END
+     )
+     SELECT size,digest,selected,SUM(names),SUM(outside),MAX(names)>1
+     FROM objects GROUP BY size,digest ORDER BY SUM(names)>1 DESC,size,digest";

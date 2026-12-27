@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::Action;
-use crate::catalog::{Catalog, Result, Saved, Sort, Token};
+use crate::catalog::{Catalog, Result, Saved, Selection, Sort, Token, Totals, Warnings};
 use crate::external;
 use crate::identity::Observation;
 use crate::scan::{self, Batch, Source, Status};
@@ -22,9 +22,11 @@ mod copies;
 mod hashing;
 #[cfg(test)]
 mod tests;
+mod trash;
 
 use copies::CopyReview;
 use hashing::Hashing;
+use trash::{Check, Verifier};
 
 pub const PAGE_SIZE: usize = 32;
 
@@ -61,6 +63,8 @@ pub struct Snapshot {
     pub kept: usize,
     pub rejected: usize,
     pub rows: Vec<Saved>,
+    pub selection: Totals,
+    pub inspection: Option<Inspection>,
     pub offset: usize,
     pub has_more: bool,
     pub current: Option<Item>,
@@ -68,6 +72,12 @@ pub struct Snapshot {
     pub copy_marker: CopyMarker,
     pub copies: Option<CopyPage>,
     pub hashing: HashProgress,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Inspection {
+    Checking { checked: usize, total: usize },
+    Ready(Warnings),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,7 +139,10 @@ pub enum Command {
     Toggle(i64, bool),
     Remove(i64),
     Offset(usize),
-    Reset(Token),
+    Reset(Token, PathBuf),
+    Select(Selection, bool),
+    Inspect,
+    CloseInspection,
     DismissError,
     HashPause(bool),
     Copies(Token, CopyDirection),
@@ -224,6 +237,9 @@ struct Worker {
     pass: Option<i64>,
     hashing: Hashing,
     copy_review: Option<CopyReview>,
+    check: Option<Check>,
+    verifier: Option<SyncSender<Verifier>>,
+    return_offset: usize,
 }
 
 impl Worker {
@@ -249,6 +265,9 @@ impl Worker {
             pass: None,
             hashing: Hashing::new(),
             copy_review: None,
+            check: None,
+            verifier: None,
+            return_offset: 0,
         };
         worker.refresh()?;
         if worker
@@ -274,8 +293,23 @@ impl Worker {
         let mut last_update = Instant::now();
         let mut pending = false;
         loop {
-            let hashing = self.state.hashing.active && self.scan.is_none();
-            let request = if hashing {
+            // Freeze evidence during inspection. A pending hash result
+            // can wait without changing the saved pause preference.
+            let hashing =
+                self.state.hashing.active && self.scan.is_none() && self.state.inspection.is_none();
+            let request = if self.check.is_some() {
+                match commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        pending |= self.check_step()?;
+                        if !pending {
+                            continue;
+                        }
+                        None
+                    }
+                }
+            } else if hashing {
                 // PERF: A page of singletons needs no disk reads.
                 // Yield between pages to bound catalog CPU use too.
                 let wait = if self.hashing.between_pages() {
@@ -324,7 +358,9 @@ impl Worker {
                 if let Err(error) = self.handle(command) {
                     self.state.error = Some(error.to_string());
                 }
-            } else if (self.state.scanning || (hashing && self.state.hashing.active))
+            } else if (self.check.is_some()
+                || self.state.scanning
+                || (hashing && self.state.hashing.active))
                 && last_update.elapsed() < Duration::from_millis(100)
             {
                 // PERF: Coalesce scan progress instead of waking the
@@ -350,6 +386,12 @@ impl Worker {
     fn handle(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Show(page) => {
+                if self.state.page == Page::Rejected {
+                    self.leave_rejections()?;
+                }
+                if page == Page::Rejected && self.scan.is_none() {
+                    self.catalog.begin_rejections()?;
+                }
                 self.state.page = page;
                 self.state.offset = 0;
                 if page == Page::Review {
@@ -374,7 +416,10 @@ impl Worker {
                 self.state.sort = sort;
             }
             Command::Offset(offset) => self.state.offset = offset,
-            Command::Reset(token) => self.catalog.reset(token)?,
+            Command::Reset(token, path) => self.return_to_review(token, &path)?,
+            Command::Select(target, selected) => self.select(&target, selected)?,
+            Command::Inspect => self.inspect()?,
+            Command::CloseInspection => self.close_inspection()?,
             Command::DismissError => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
@@ -433,6 +478,9 @@ impl Worker {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        if self.state.page == Page::Rejected {
+            self.leave_rejections()?;
+        }
         let sources = self.catalog.sources()?;
         self.hashing.cancel();
         self.state.hashing = HashProgress {
@@ -511,6 +559,9 @@ impl Worker {
                     self.catalog.finish_scan(&sources)?;
                 }
                 self.revalidate()?;
+                if self.state.page == Page::Rejected {
+                    self.catalog.begin_rejections()?;
+                }
                 self.restart_hashing()?;
             }
         }
@@ -536,7 +587,9 @@ impl Worker {
         self.state.kept = counts.kept;
         self.state.rejected = counts.rejected;
         self.state.undo = self.catalog.undo_target()?;
-        if matches!(self.state.page, Page::Kept | Page::Rejected) {
+        if self.state.page == Page::Rejected && !self.state.scanning {
+            self.update_rejections()?;
+        } else if matches!(self.state.page, Page::Kept | Page::Rejected) {
             let kept = self.state.page == Page::Kept;
             let total = if kept { counts.kept } else { counts.rejected };
             self.state.offset = self

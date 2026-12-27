@@ -218,7 +218,7 @@ impl Catalog {
     }
 }
 
-fn indexed_file(row: &Row<'_>) -> rusqlite::Result<IndexedFile> {
+pub(super) fn indexed_file(row: &Row<'_>) -> rusqlite::Result<IndexedFile> {
     Ok(IndexedFile {
         token: Token {
             id: row.get(10)?,

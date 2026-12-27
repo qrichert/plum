@@ -6,6 +6,226 @@ use crate::review::Decision;
 use crate::test_support::Fixture;
 
 #[test]
+fn rejected_selection_is_local_to_the_page_and_current_scan() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Delete);
+    assert!(
+        worker
+            .handle(Command::Select(Selection::All, true))
+            .is_err()
+    );
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = worker.state.rows[0].clone();
+    let stale = Selection::File(row.token, dir.0.join("other.jpg"));
+    assert!(worker.handle(Command::Select(stale, true)).is_err());
+    if !Observation::read(&row.path).unwrap().reliable {
+        assert_eq!(worker.state.selection.selectable, 0);
+        return;
+    }
+    worker
+        .handle(Command::Select(Selection::File(row.token, row.path), true))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.selection.selected, 1);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.selection.selected, 0);
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    assert!(
+        worker
+            .handle(Command::Select(Selection::All, true))
+            .is_err()
+    );
+    finish(&mut worker);
+    assert_eq!(worker.state.selection.selected, 0);
+    assert_eq!(worker.state.rejected, 1);
+}
+
+#[test]
+fn inspection_leaves_out_changed_files_without_touching_either_file() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    let second = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    if !Observation::read(&first).unwrap().reliable {
+        return;
+    }
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    fs::write(&first, b"changed").unwrap();
+    worker.handle(Command::Inspect).unwrap();
+    finish_inspection(&mut worker);
+    assert_eq!(worker.state.selection.selected, 1);
+    assert_eq!(worker.state.selection.selected_bytes, 1);
+    let row = worker
+        .state
+        .rows
+        .iter()
+        .find(|row| row.path == first)
+        .unwrap();
+    assert!(row.rejection.as_ref().unwrap().issue.is_some());
+    assert_eq!(fs::read(first).unwrap(), b"changed");
+    assert_eq!(fs::read(second).unwrap(), [0]);
+    worker.handle(Command::CloseInspection).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.selection.selected, 1);
+    assert_eq!(worker.state.rejected, 2);
+}
+
+#[test]
+fn inspection_drops_a_disproved_copy_but_keeps_offline_evidence() {
+    let dir = Fixture::new();
+    if !media(&dir, "one.jpg", 5).reliable {
+        return;
+    }
+    let changed = media(&dir, "two.jpg", 5);
+    let offline = media(&dir, "three.jpg", 5);
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    for _ in 0..3 {
+        decide(&mut worker, Decision::Delete);
+    }
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    fs::write(changed.path, b"different contents").unwrap();
+    fs::rename(offline.path, dir.0.join("away")).unwrap();
+    worker.handle(Command::Inspect).unwrap();
+    finish_inspection(&mut worker);
+    let selected = worker
+        .state
+        .rows
+        .iter()
+        .find_map(|row| row.rejection.as_ref().filter(|r| r.selected))
+        .unwrap();
+    let copies = selected.copies.unwrap();
+    assert_eq!((copies.known, copies.selected, copies.outside), (2, 1, 1));
+}
+
+#[test]
+fn inspection_holds_fingerprint_results_until_returning_to_the_list() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable {
+        return;
+    }
+    decide(&mut worker, Decision::Delete);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.handle(Command::Inspect).unwrap();
+    let (commands, requests) = mpsc::channel();
+    let (updates, results) = mpsc::sync_channel(2);
+    let thread = thread::spawn(move || {
+        worker
+            .run(&requests, &updates, &egui::Context::default())
+            .unwrap();
+    });
+    let timeout = Duration::from_secs(10);
+    loop {
+        let (state, ack) = results.recv_timeout(timeout).unwrap();
+        assert_eq!(state.hashing.completed, 0);
+        if let Some(Inspection::Ready(warnings)) = state.inspection {
+            assert!(!ack);
+            assert_eq!(warnings.unhashed, 1);
+            break;
+        }
+    }
+    commands.send(Command::CloseInspection).unwrap();
+    let (state, ack) = results.recv_timeout(timeout).unwrap();
+    assert!(ack && state.inspection.is_none() && !state.hashing.paused);
+    loop {
+        let (state, ack) = results.recv_timeout(timeout).unwrap();
+        assert!(!ack);
+        if !state.hashing.active {
+            assert_eq!(state.hashing.completed, 2);
+            break;
+        }
+    }
+    drop(commands);
+    thread.join().unwrap();
+}
+
+#[test]
+fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
+    let dir = Fixture::new();
+    if !media(&dir, "first.jpg", 1).reliable {
+        return;
+    }
+    for index in 0..PAGE_SIZE {
+        media(&dir, &format!("rest-{index}.jpg"), 1);
+    }
+    let mut worker = start_review(&dir);
+    worker.handle(Command::HashPause(true)).unwrap();
+    for _ in 0..=PAGE_SIZE {
+        decide(&mut worker, Decision::Delete);
+    }
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker.update_snapshot().unwrap();
+    let last = worker.state.rows[0].clone();
+    worker.handle(Command::Inspect).unwrap();
+    worker.handle(Command::CloseInspection).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.offset, PAGE_SIZE);
+    worker.handle(Command::Inspect).unwrap();
+    finish_inspection(&mut worker);
+    assert_eq!(worker.state.offset, 0);
+    assert_eq!(worker.state.selection.selected, PAGE_SIZE + 1);
+    assert!(
+        matches!(worker.state.inspection, Some(Inspection::Ready(w)) if w.unhashed == PAGE_SIZE + 1)
+    );
+    assert!(
+        worker
+            .handle(Command::Select(Selection::All, false))
+            .is_err()
+    );
+    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+        .handle(Command::Reset(last.token, last.path))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.inspection.is_none());
+    assert_eq!(worker.state.selection.selected, PAGE_SIZE);
+    assert_eq!(worker.state.remaining, 1);
+    assert!(worker.catalog.hashing_paused().unwrap());
+}
+
+fn finish_inspection(worker: &mut Worker) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker.check.is_some() {
+        assert!(Instant::now() < deadline);
+        worker.check_step().unwrap();
+    }
+    worker.update_snapshot().unwrap();
+    assert!(matches!(
+        worker.state.inspection,
+        Some(Inspection::Ready(_))
+    ));
+}
+
+#[test]
 fn first_launch_waits_for_explicit_sources() {
     let dir = Fixture::new();
     let worker = open(&dir);
@@ -266,7 +486,9 @@ fn saved_reset_is_durable_and_undoable() {
     worker.update_snapshot().unwrap();
     let saved = &worker.state.rows[0];
     assert_eq!(saved.path, kept);
-    worker.handle(Command::Reset(saved.token)).unwrap();
+    worker
+        .handle(Command::Reset(saved.token, saved.path.clone()))
+        .unwrap();
     worker.update_snapshot().unwrap();
     assert!(worker.state.rows.is_empty());
     assert_eq!(worker.state.remaining, 2);

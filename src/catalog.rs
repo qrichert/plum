@@ -4,6 +4,7 @@ mod copies;
 mod review;
 #[cfg(test)]
 mod tests;
+mod trash;
 
 use std::fs::{self, File};
 use std::io;
@@ -15,7 +16,8 @@ use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encod
 use crate::scan::{Source, selected};
 
 pub use copies::{CopyGroup, IndexedFile};
-pub use review::{Saved, Sort, Token};
+pub use review::{Saved, Sort, Token, format_size};
+pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
