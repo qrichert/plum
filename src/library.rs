@@ -1,7 +1,7 @@
 //! Run library commands and background discovery without blocking egui.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,6 +10,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{Catalog, Result, Saved, Sort, Token};
+use crate::external;
+use crate::identity::Observation;
 use crate::scan::{self, Batch, Source, Status};
 
 #[cfg(test)]
@@ -66,13 +68,21 @@ pub enum Command {
     Show(Page),
     Refresh,
     Sort(Sort),
-    Add { paths: Vec<PathBuf>, exclude: bool },
+    Add {
+        paths: Vec<PathBuf>,
+        exclude: bool,
+    },
     Toggle(i64, bool),
     Remove(i64),
     Offset(usize),
     Reset(Token),
     DismissError,
     Review(Action, Option<Token>),
+    External {
+        page: Page,
+        token: Token,
+        request: external::Request,
+    },
 }
 
 impl Library {
@@ -263,6 +273,14 @@ impl Worker {
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token) => self.catalog.reset(token)?,
             Command::DismissError => {}
+            Command::External {
+                page,
+                token,
+                request,
+            } => match self.external_file(page, token, &request.path) {
+                Ok(file) => request.start(Some(file)),
+                Err(error) => request.reject(error),
+            },
             Command::Review(action, target) => {
                 if let Err(error) = self.review(action, target) {
                     self.withdraw_offline_sources()?;
@@ -271,6 +289,32 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    fn external_file(&self, page: Page, token: Token, path: &Path) -> Result<Observation> {
+        // A refresh can change a path without changing its revision.
+        // Bind the request to the exact row or preview that was shown.
+        let visible = match page {
+            Page::Review => self
+                .state
+                .current
+                .as_ref()
+                .is_some_and(|item| item.token == token && item.path == path),
+            Page::Kept | Page::Rejected => self
+                .state
+                .rows
+                .iter()
+                .any(|row| row.available && row.token == token && row.path == path),
+            Page::Folders => false,
+        };
+        if self.state.page == page
+            && visible
+            && let Some(file) = self.catalog.lookup(token)?
+            && file.path == path
+        {
+            return Ok(file);
+        }
+        Err("File changed or unavailable. Refresh to try again.".into())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -461,7 +505,7 @@ impl Worker {
         Ok(())
     }
 
-    fn present(&mut self, token: Token, file: &crate::identity::Observation) -> Result<()> {
+    fn present(&mut self, token: Token, file: &Observation) -> Result<()> {
         self.catalog.visit(token)?;
         let details = self.catalog.details(token)?;
         self.position = if let Some(index) = self

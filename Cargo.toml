@@ -36,5 +36,5 @@ rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue", "NSAutoreleasePool"] }
 
 [target."cfg(windows)".dependencies]
-# Read volume and file IDs from native metadata handles.
-windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+# Read file IDs and use the Windows shell to open or reveal files.
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

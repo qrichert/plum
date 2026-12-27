@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::catalog::{Saved, Sort};
+use crate::external::Launcher;
 use crate::library::{Command, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
 
@@ -14,7 +15,12 @@ const SECONDARY: Color32 = Color32::from_rgb(187, 187, 197);
 const WARNING: Color32 = Color32::from_rgb(244, 191, 131);
 
 /// Show the library controls and return the space below them on Review.
-pub fn show(ui: &mut Ui, state: &Snapshot, busy: bool) -> (Option<Rect>, Option<Command>) {
+pub fn show(
+    ui: &mut Ui,
+    state: &Snapshot,
+    busy: bool,
+    launcher: &mut Launcher,
+) -> (Option<Rect>, Option<Command>) {
     let bounds = ui.max_rect();
     ui.painter().rect_filled(bounds, 0, CANVAS);
     let mut library = ui.new_child(
@@ -31,7 +37,13 @@ pub fn show(ui: &mut Ui, state: &Snapshot, busy: bool) -> (Option<Rect>, Option<
             ui.set_width(ui.available_width());
             navigation(ui, state, busy, &mut command);
             if let Some(error) = &state.error {
-                show_error(ui, error, busy, &mut command);
+                if show_error(ui, error, busy) {
+                    command = Some(Command::DismissError);
+                }
+            } else if let Some(error) = &launcher.error
+                && show_error(ui, error, false)
+            {
+                launcher.error = None;
             }
         });
     let content = Rect::from_min_max(
@@ -58,7 +70,7 @@ pub fn show(ui: &mut Ui, state: &Snapshot, busy: bool) -> (Option<Rect>, Option<
     panel.spacing_mut().item_spacing.y = 7.0;
     match state.page {
         Page::Folders => folders(&mut panel, state, busy, &mut command),
-        Page::Kept | Page::Rejected => saved_files(&mut panel, state, busy, &mut command),
+        Page::Kept | Page::Rejected => saved_files(&mut panel, state, busy, launcher, &mut command),
         Page::Review => unreachable!(),
     }
     (None, command)
@@ -137,11 +149,9 @@ fn sort_order(ui: &mut Ui, current: Sort, command: &mut Option<Command>) {
         .accessible_name(format!("Review order · {label}"));
 }
 
-fn show_error(ui: &mut Ui, error: &str, busy: bool, command: &mut Option<Command>) {
+pub fn show_error(ui: &mut Ui, error: &str, busy: bool) -> bool {
     ui.horizontal_top(|ui| {
-        if ui.add_enabled(!busy, Button::new("Dismiss")).clicked() {
-            *command = Some(Command::DismissError);
-        }
+        let dismiss = ui.add_enabled(!busy, Button::new("Dismiss")).clicked();
         ScrollArea::vertical()
             .id_salt("library error")
             // Keep space for preview when the error needs a scrollbar.
@@ -150,7 +160,9 @@ fn show_error(ui: &mut Ui, error: &str, busy: bool, command: &mut Option<Command
             .show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(error).color(WARNING)).wrap());
             });
-    });
+        dismiss
+    })
+    .inner
 }
 
 fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
@@ -293,7 +305,13 @@ fn source_status(status: Option<Status>) -> (&'static str, Color32) {
     }
 }
 
-fn saved_files(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+fn saved_files(
+    ui: &mut Ui,
+    state: &Snapshot,
+    busy: bool,
+    launcher: &mut Launcher,
+    command: &mut Option<Command>,
+) {
     let rejected = state.page == Page::Rejected;
     ui.heading(if rejected {
         "Rejected files"
@@ -347,20 +365,27 @@ fn saved_files(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<C
             for row in &state.rows {
                 // Bind a press and release to the same decision even
                 // when a scan reorders the visible rows.
-                ui.push_id((row.token.id, row.token.revision), |ui| {
+                ui.push_id((row.token.id, row.token.revision, &row.path), |ui| {
                     Frame::new()
                         .fill(SURFACE)
                         .corner_radius(6)
                         .inner_margin(10)
                         .show(ui, |ui| {
-                            saved_row(ui, row, busy, command);
+                            saved_row(ui, row, state.page, busy, launcher, command);
                         });
                 });
             }
         });
 }
 
-fn saved_row(ui: &mut Ui, row: &Saved, busy: bool, command: &mut Option<Command>) {
+fn saved_row(
+    ui: &mut Ui,
+    row: &Saved,
+    page: Page,
+    busy: bool,
+    launcher: &mut Launcher,
+    command: &mut Option<Command>,
+) {
     ui.horizontal_top(|ui| {
         let width = ui.available_width() - 125.0;
         let path = row.path.display().to_string();
@@ -374,15 +399,33 @@ fn saved_row(ui: &mut Ui, row: &Saved, busy: bool, command: &mut Option<Command>
             };
             ui.label(RichText::new(text).size(12.0).color(color));
         });
-        let reset = ui
-            .add_enabled(!busy, Button::new("Return to review"))
-            .accessible_name(format!("Return {path} to review"));
-        if reset.clicked() {
-            *command = Some(Command::Reset(row.token));
-        }
-        if reset.gained_focus() {
-            reset.scroll_to_me(None);
-        }
+        ui.vertical(|ui| {
+            let reset = ui
+                .add_enabled(!busy, Button::new("Return to review"))
+                .accessible_name(format!("Return {path} to review"));
+            if reset.clicked() {
+                *command = Some(Command::Reset(row.token));
+            }
+            if reset.gained_focus() {
+                reset.scroll_to_me(None);
+            }
+            if row.available {
+                let (menu, action) = crate::file_menu(ui, !busy && !launcher.pending(), false);
+                if menu.gained_focus() {
+                    menu.scroll_to_me(None);
+                }
+                menu.accessible_name(format!("File actions for {path}"));
+                if let Some(action) = action
+                    && let Some(request) = launcher.request(ui.ctx(), action, &row.path)
+                {
+                    *command = Some(Command::External {
+                        page,
+                        token: row.token,
+                        request,
+                    });
+                }
+            }
+        });
     });
 }
 
@@ -394,8 +437,7 @@ mod tests {
     use crate::catalog::Catalog;
     use crate::identity::Observation;
     use crate::review::Decision;
-    use crate::test_support::Fixture;
-    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use crate::test_support::{Fixture, click_widgets};
 
     #[test]
     fn folders_can_open_review_while_scanning() {
@@ -440,6 +482,39 @@ mod tests {
     }
 
     #[test]
+    fn saved_file_actions_target_the_clicked_row() {
+        let fixture = Fixture::new();
+        let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        for name in ["Album.jpg", "Trip.jpg"] {
+            let path = fixture.0.join(name);
+            fs::write(&path, []).unwrap();
+            catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+            let item = catalog
+                .next_candidate(Sort::Path, None, false)
+                .unwrap()
+                .unwrap();
+            catalog.decide(item, Decision::Keep).unwrap();
+        }
+        let state = Snapshot {
+            page: Page::Kept,
+            rows: catalog.saved(true, 0, PAGE_SIZE).unwrap(),
+            ..Snapshot::default()
+        };
+        let second = &state.rows[1];
+        let menu = format!("File actions for {}", second.path.display());
+        for action in [crate::FileAction::Open, crate::FileAction::Reveal] {
+            let mut launcher = Launcher::new();
+            let command = click_widgets(vec2(430.0, 360.0), &[&menu, action.label()], |ui| {
+                show(ui, &state, false, &mut launcher).1
+            });
+            assert!(matches!(command,
+                Some(Command::External { page: Page::Kept, token, request })
+                if token == second.token && request.path == second.path
+            ));
+        }
+    }
+
+    #[test]
     fn returning_an_unavailable_rejection_targets_its_saved_revision() {
         let fixture = Fixture::new();
         let path = fixture.0.join("Camera roll.mp4");
@@ -458,6 +533,17 @@ mod tests {
             ..Snapshot::default()
         };
         let target = state.rows[0].token;
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let frame = context.run_ui(input(Vec::new()), |ui| {
+            show(ui, &state, false, &mut Launcher::new());
+        });
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(!tree.nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("File actions"))
+        }));
+        frame.drop_without_applying_deltas();
         assert!(matches!(
             click(&state, false, &format!("Return {} to review", path.display())),
             Some(Command::Reset(token)) if token == target
@@ -478,7 +564,10 @@ mod tests {
         let mut layout = None;
         egui::Context::default()
             .run_ui(input(Vec::new()), |ui| {
-                layout = Some((ui.max_rect(), show(ui, &state, false).0));
+                layout = Some((
+                    ui.max_rect(),
+                    show(ui, &state, false, &mut Launcher::new()).0,
+                ));
             })
             .drop_without_applying_deltas();
         let (window, viewport) = layout.unwrap();
@@ -488,38 +577,10 @@ mod tests {
     }
 
     fn click(state: &Snapshot, busy: bool, label: &str) -> Option<Command> {
-        let context = egui::Context::default();
-        context.enable_accesskit();
-        let initial = context.run_ui(input(Vec::new()), |ui| {
-            show(ui, state, busy);
-        });
-        let target_node = initial
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .and_then(|update| {
-                update
-                    .nodes
-                    .iter()
-                    .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
-            });
-        initial.drop_without_applying_deltas();
-        let request = ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: target_node.unwrap_or_else(|| panic!("Widget {label:?} is missing")),
-            data: None,
-        };
-        let mut command = None;
-        context
-            .run_ui(
-                input(vec![egui::Event::AccessKitActionRequest(request)]),
-                |ui| {
-                    command = show(ui, state, busy).1;
-                },
-            )
-            .drop_without_applying_deltas();
-        command
+        let mut launcher = Launcher::new();
+        click_widgets(vec2(430.0, 360.0), &[label], |ui| {
+            show(ui, state, busy, &mut launcher).1
+        })
     }
 
     fn input(events: Vec<egui::Event>) -> egui::RawInput {

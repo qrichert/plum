@@ -2,6 +2,7 @@
 
 mod catalog;
 mod controls;
+mod external;
 mod folders;
 mod identity;
 mod library;
@@ -18,6 +19,7 @@ use eframe::egui::{
     self, Align2, Button, Color32, FontId, Key, Rect, RichText, ViewportCommand, pos2, vec2,
 };
 
+use external::{Action as FileAction, Launcher};
 use library::{Command, Library, Page};
 use player::{Playback, Player, State};
 use review::{Decision, Review};
@@ -55,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(PlayerApp {
                 review,
                 player,
+                launcher: Launcher::new(),
                 last_interaction: 0.0,
                 requested_fullscreen: None,
                 fullscreen_ready_at: 0.0,
@@ -67,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct PlayerApp<'a> {
     review: Session,
     player: Player<'a>,
+    launcher: Launcher,
     last_interaction: f64,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
@@ -130,13 +134,16 @@ enum Action {
     Undo,
     ReviewSkipped,
     Playback(Playback),
+    External(FileAction),
     Fullscreen(bool),
 }
 
 impl eframe::App for PlayerApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.launcher.poll();
+        let popup = egui::Popup::is_any_open(ui.ctx());
         let Some((bounds, busy)) = self.review_area(ui) else {
-            if ui.input(|input| input.key_pressed(Key::Escape)) {
+            if !popup && ui.input(|input| input.key_pressed(Key::Escape)) {
                 self.requested_fullscreen = Some(false);
             }
             self.update_fullscreen(ui.ctx());
@@ -147,16 +154,28 @@ impl eframe::App for PlayerApp<'_> {
         let fullscreen = self
             .requested_fullscreen
             .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
-        let mut action = ui.input(|input| keyboard_action(&input.events, fullscreen, waiting));
-        if matches!(self.review, Session::Library(_))
-            && (egui::Popup::is_any_open(ui.ctx())
-                || (ui.ctx().egui_wants_keyboard_input()
-                    && matches!(action, Some(Action::Playback(_)))))
-        {
-            action = None;
-        }
+        // A key that dismisses a menu must not also act on the preview.
+        let mut action = if popup {
+            None
+        } else {
+            review_shortcut(ui, fullscreen, loading, busy)
+        };
         if let Some(path) = self.review.current() {
-            let mut viewport = show_path(ui, bounds, path);
+            let enabled = !busy && !self.launcher.pending();
+            let revision = match &self.review {
+                Session::Library(library) => library
+                    .state
+                    .current
+                    .as_ref()
+                    .map(|item| (item.token.id, item.token.revision)),
+                Session::Files(_) => None,
+            };
+            let (mut viewport, file_action) = show_path(ui, bounds, path, revision, enabled);
+            if let Some(selected) = file_action {
+                action = Some(Action::External(selected));
+            } else if egui::Popup::is_any_open(ui.ctx()) {
+                action = None;
+            }
             if let Session::Library(library) = &self.review
                 && let Some(item) = &library.state.current
             {
@@ -185,11 +204,14 @@ impl eframe::App for PlayerApp<'_> {
                     }
                 }
                 State::Failed(reason) => {
-                    message(
-                        ui,
-                        viewport,
-                        &format!("Cannot preview this file · {reason}"),
+                    let mut failure = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("failed", path, revision))
+                            .max_rect(viewport),
                     );
+                    if let Some(selected) = failed_preview(&mut failure, reason, enabled) {
+                        action = Some(Action::External(selected));
+                    }
                 }
                 State::WaitingForStart | State::Loading => message(ui, viewport, "Loading…"),
                 _ => {}
@@ -211,10 +233,17 @@ impl eframe::App for PlayerApp<'_> {
 
 impl PlayerApp<'_> {
     fn review_area(&mut self, ui: &mut egui::Ui) -> Option<(Rect, bool)> {
-        let bounds = ui.max_rect();
+        let mut bounds = ui.max_rect();
         ui.painter()
             .rect_filled(bounds, 0, Color32::from_rgb(25, 25, 29));
         let Session::Library(library) = &mut self.review else {
+            if let Some(error) = &self.launcher.error {
+                let mut header = ui.new_child(egui::UiBuilder::new().max_rect(bounds.shrink(12.0)));
+                if folders::show_error(&mut header, error, false) {
+                    self.launcher.error = None;
+                }
+                bounds.min.y = header.min_rect().bottom() + 12.0;
+            }
             return Some((bounds, false));
         };
         if library.poll() {
@@ -235,11 +264,13 @@ impl PlayerApp<'_> {
                     .unwrap_or("Cannot open the library."),
             );
             if ui.button("Retry").clicked() {
+                // A failed worker may still have owned a file request.
+                self.launcher = Launcher::new();
                 **library = Library::start(ui.ctx().clone());
             }
             return None;
         }
-        let (area, command) = folders::show(ui, &library.state, library.busy);
+        let (area, command) = folders::show(ui, &library.state, library.busy, &mut self.launcher);
         if let Some(command) = command {
             library.send(command);
         }
@@ -260,12 +291,46 @@ impl PlayerApp<'_> {
                 self.requested_fullscreen = Some(fullscreen);
                 false
             }
+            Action::External(action) => {
+                self.external_action(context, action);
+                false
+            }
             _ => self.review.apply(action),
         };
         if changed {
             self.player.open(self.review.current());
         }
         context.request_repaint();
+    }
+
+    fn external_action(&mut self, context: &egui::Context, action: FileAction) {
+        let Some(path) = self.review.current() else {
+            return;
+        };
+        let Some(request) = self.launcher.request(context, action, path) else {
+            return;
+        };
+        if action == FileAction::Open
+            && let Err(error) = self.player.pause_for_external()
+        {
+            request.reject(error);
+            return;
+        }
+        match &mut self.review {
+            Session::Files(_) => request.start(None),
+            Session::Library(library) => {
+                let item = library
+                    .state
+                    .current
+                    .as_ref()
+                    .expect("The preview has a path");
+                library.send(Command::External {
+                    page: Page::Review,
+                    token: item.token,
+                    request,
+                });
+            }
+        }
     }
 
     fn update_fullscreen(&mut self, context: &egui::Context) {
@@ -398,12 +463,31 @@ impl PlayerApp<'_> {
 }
 
 /// Show the path above the actions and return the space for media.
-fn show_path(ui: &mut egui::Ui, bounds: Rect, path: &Path) -> Rect {
+fn show_path(
+    ui: &mut egui::Ui,
+    bounds: Rect,
+    path: &Path,
+    revision: Option<(i64, i64)>,
+    enabled: bool,
+) -> (Rect, Option<FileAction>) {
+    // Anchor the menu to the last line even when the path scrolls.
+    let menu_rect = Rect::from_min_max(
+        pos2(bounds.left() + 20.0, bounds.bottom() - 94.0),
+        pos2(bounds.right() - 20.0, bounds.bottom() - 70.0),
+    );
+    let mut menu = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("file", path, revision))
+            .max_rect(menu_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let (button, action) = file_menu(&mut menu, enabled, true);
+    let width = button.rect.left() - menu_rect.left() - 8.0;
     let text = ui.painter().layout(
         path.display().to_string(),
         FontId::proportional(15.0),
         Color32::WHITE,
-        bounds.width() - 40.0,
+        width,
     );
     // Reserve room for the actions and limit deep paths to a quarter
     // of the window so the video and its controls stay visible.
@@ -419,7 +503,7 @@ fn show_path(ui: &mut egui::Ui, bounds: Rect, path: &Path) -> Rect {
     viewport.max.y -= 86.0 + height;
     let origin = viewport.left_bottom() + vec2(20.0, 13.0);
     if height < text.size().y {
-        let rect = Rect::from_min_size(origin, vec2(bounds.width() - 40.0, height));
+        let rect = Rect::from_min_size(origin, vec2(width, height));
         let mut area = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         egui::ScrollArea::vertical()
             .id_salt(path)
@@ -429,7 +513,73 @@ fn show_path(ui: &mut egui::Ui, bounds: Rect, path: &Path) -> Rect {
     } else {
         ui.painter().galley(origin, text, Color32::WHITE);
     }
-    viewport
+    (viewport, action)
+}
+
+fn file_menu(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    shortcuts: bool,
+) -> (egui::Response, Option<FileAction>) {
+    let menu = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.menu_button("File ▾", |ui| {
+                // The popup has its own layer. An outstanding request
+                // can disable the parent while this menu is open.
+                if !enabled {
+                    ui.disable();
+                }
+                for action in [FileAction::Open, FileAction::Reveal] {
+                    if ui.add(file_button(ui, action, shortcuts)).clicked() {
+                        ui.close();
+                        return Some(action);
+                    }
+                }
+                None
+            })
+        })
+        .inner;
+    (menu.response, menu.inner.flatten())
+}
+
+fn failed_preview(ui: &mut egui::Ui, reason: &str, enabled: bool) -> Option<FileAction> {
+    let center = ui.max_rect().center();
+    let text = ui.painter().layout(
+        format!("Cannot preview this file · {reason}"),
+        FontId::proportional(15.0),
+        Color32::WHITE,
+        ui.max_rect().width() - 32.0,
+    );
+    ui.painter().galley(
+        center - vec2(text.size().x / 2.0, text.size().y + 4.0),
+        text,
+        Color32::WHITE,
+    );
+    if !enabled {
+        ui.disable();
+    }
+    for (offset, action) in [(-76.0, FileAction::Open), (76.0, FileAction::Reveal)] {
+        let rect = Rect::from_center_size(center + vec2(offset, 23.0), vec2(144.0, 30.0));
+        if ui.place(rect, file_button(ui, action, false)).clicked() {
+            return Some(action);
+        }
+    }
+    None
+}
+
+fn file_button(ui: &egui::Ui, action: FileAction, shortcuts: bool) -> Button<'static> {
+    let button = Button::new(action.label());
+    if !shortcuts {
+        return button;
+    }
+    let (modifiers, key) = match action {
+        FileAction::Open => (egui::Modifiers::COMMAND, Key::O),
+        FileAction::Reveal => (egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::R),
+    };
+    button.shortcut_text(
+        ui.ctx()
+            .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key)),
+    )
 }
 
 fn message(ui: &egui::Ui, bounds: Rect, text: &str) {
@@ -440,6 +590,18 @@ fn message(ui: &egui::Ui, bounds: Rect, text: &str) {
         FontId::proportional(16.0),
         Color32::WHITE,
     );
+}
+
+fn review_shortcut(ui: &egui::Ui, fullscreen: bool, loading: bool, busy: bool) -> Option<Action> {
+    if egui::Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
+    let action = ui.input(|input| keyboard_action(&input.events, fullscreen, loading || busy))?;
+    match action {
+        Action::Playback(_) if ui.ctx().egui_wants_keyboard_input() => None,
+        Action::External(_) if busy => None,
+        _ => Some(action),
+    }
 }
 
 fn keyboard_action(events: &[egui::Event], mut fullscreen: bool, loading: bool) -> Option<Action> {
@@ -453,7 +615,7 @@ fn keyboard_action(events: &[egui::Event], mut fullscreen: bool, loading: bool) 
         if let Action::Fullscreen(requested) = command {
             fullscreen = requested;
             action = Some(command);
-        } else if !loading && action.is_none() {
+        } else if (!loading || matches!(command, Action::External(_))) && action.is_none() {
             action = Some(command);
         }
     }
@@ -475,7 +637,12 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
         return None;
     }
     if modifiers.command || modifiers.ctrl || modifiers.mac_cmd {
-        return (*key == Key::Z && !modifiers.shift).then_some(Action::Undo);
+        return match (*key, modifiers.shift) {
+            (Key::Z, false) => Some(Action::Undo),
+            (Key::O, false) => Some(Action::External(FileAction::Open)),
+            (Key::R, true) => Some(Action::External(FileAction::Reveal)),
+            _ => None,
+        };
     }
     let step = if modifiers.shift { 30 } else { 5 };
     Some(match key {
@@ -500,7 +667,113 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::click_widgets;
     use egui::{Event, Modifiers};
+
+    #[test]
+    fn file_menu_offers_both_actions_at_minimum_and_default_widths() {
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            for (action, modifiers, key) in [
+                (FileAction::Open, Modifiers::COMMAND, Key::O),
+                (
+                    FileAction::Reveal,
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::R,
+                ),
+            ] {
+                let shortcut = egui::Context::default()
+                    .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
+                let label = format!("{} {shortcut}", action.label());
+                let selected = click_widgets(size, &["File ▾", &label], |ui| {
+                    show_path(ui, ui.max_rect(), Path::new("Album/clip.mp4"), None, true).1
+                });
+                assert_eq!(selected, Some(action));
+            }
+        }
+    }
+
+    #[test]
+    fn file_menu_leaves_the_full_path_readable_in_a_narrow_window() {
+        let path = Path::new("/Photos d'été/Trip/Day one/Camera/-Long filename (1).jpg");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 360.0))),
+            ..egui::RawInput::default()
+        };
+        let frame = egui::Context::default().run_ui(input, |ui| {
+            show_path(ui, ui.max_rect(), path, None, true);
+        });
+        let text_bounds = |label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == label
+                    {
+                        return Some(Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                    None
+                })
+                .unwrap()
+        };
+        let file = text_bounds(path.to_str().unwrap());
+        let menu = text_bounds("File ▾");
+        assert!(file.right() < menu.left());
+        assert!(menu.right() <= 430.0);
+        assert!(file.bottom() < 360.0 - 65.0);
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_failed_preview_offers_both_actions_directly() {
+        for action in [FileAction::Open, FileAction::Reveal] {
+            let selected = click_widgets(vec2(430.0, 108.0), &[action.label()], |ui| {
+                failed_preview(ui, "Unsupported or damaged media", true)
+            });
+            assert_eq!(selected, Some(action));
+        }
+    }
+
+    #[test]
+    fn file_shortcuts_work_during_loading_and_ignore_repeats() {
+        for command in [Modifiers::COMMAND, Modifiers::CTRL, Modifiers::MAC_CMD] {
+            for (key, modifiers, expected) in [
+                (Key::O, command, FileAction::Open),
+                (Key::R, command | Modifiers::SHIFT, FileAction::Reveal),
+            ] {
+                let mut event = press(key, modifiers);
+                assert!(matches!(
+                    keyboard_action(std::slice::from_ref(&event), false, true),
+                    Some(Action::External(action)) if action == expected
+                ));
+                if let Event::Key { repeat, .. } = &mut event {
+                    *repeat = true;
+                }
+                assert!(shortcut(&event, false).is_none());
+            }
+            assert!(shortcut(&press(Key::R, command), false).is_none());
+            assert!(shortcut(&press(Key::O, command | Modifiers::SHIFT), false).is_none());
+        }
+    }
+
+    #[test]
+    fn a_popup_or_pending_write_owns_the_open_shortcut() {
+        let input = egui::RawInput {
+            events: vec![press(Key::O, Modifiers::COMMAND)],
+            ..egui::RawInput::default()
+        };
+        egui::Context::default()
+            .run_ui(input, |ui| {
+                assert!(matches!(
+                    review_shortcut(ui, false, false, false),
+                    Some(Action::External(FileAction::Open))
+                ));
+                assert!(review_shortcut(ui, false, false, true).is_none());
+                egui::Popup::open_id(ui.ctx(), egui::Id::unique("menu"));
+                assert!(review_shortcut(ui, false, false, false).is_none());
+            })
+            .drop_without_applying_deltas();
+    }
 
     #[test]
     fn shift_reverses_navigation() {
@@ -557,7 +830,7 @@ mod tests {
         egui::__run_test_ui(|ui| {
             let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 360.0));
             let path = PathBuf::from("Camera roll backup/".repeat(48)).join("Cliffside.mp4");
-            let viewport = show_path(ui, bounds, &path);
+            let (viewport, _) = show_path(ui, bounds, &path, None, true);
             assert!(bounds.contains_rect(viewport));
             assert!(viewport.height() >= bounds.height() / 2.0);
         });
@@ -570,7 +843,7 @@ mod tests {
             // 230 points for the rest of the review at minimum size.
             let bounds = Rect::from_min_size(pos2(0.0, 130.0), vec2(430.0, 230.0));
             let path = PathBuf::from("Camera roll backup/".repeat(48)).join("Cliffside.mp4");
-            let viewport = show_path(ui, bounds, &path);
+            let (viewport, _) = show_path(ui, bounds, &path, Some((1, 1)), true);
             assert!(viewport.height() - DETAILS_HEIGHT >= 108.0);
         });
     }

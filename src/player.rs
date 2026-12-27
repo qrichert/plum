@@ -124,6 +124,17 @@ impl<'a> Player<'a> {
         self.state.playing(self.mpv) != Some(true)
     }
 
+    pub fn pause_for_external(&mut self) -> libmpv2::Result<()> {
+        if self.state.loading() {
+            // Opening during loading must also suppress auto-resume.
+            self.resume_video = false;
+        } else if matches!(self.state, State::Video) {
+            // A toggle could restart a video that just reached its end.
+            self.mpv.set_property("pause", true)?;
+        }
+        Ok(())
+    }
+
     pub fn muted(&self) -> bool {
         self.mpv.get_property::<String>("mute").as_deref() == Ok("yes")
     }

@@ -55,6 +55,86 @@ fn replacing_a_preview_invalidates_its_delete() {
 }
 
 #[test]
+fn an_external_request_cannot_follow_navigation_to_a_different_file() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = worker.state.current.clone().unwrap();
+    act(&mut worker, Action::Next);
+    let current = path(&worker).to_path_buf();
+    assert!(
+        worker
+            .external_file(Page::Review, first.token, &first.path)
+            .is_err()
+    );
+    assert_eq!(path(&worker), current);
+    assert_eq!(worker.state.remaining, 2);
+    assert!(worker.catalog.undo_target().unwrap().is_none());
+}
+
+#[test]
+fn an_external_request_does_not_follow_a_rename_with_the_same_token() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let old = worker.state.current.clone().unwrap();
+    let new = dir.0.join("renamed.jpg");
+    fs::rename(&old.path, &new).unwrap();
+    let file = Observation::read(&new).unwrap();
+    let confirmed_move =
+        file.reliable && file.stamp.created.is_some() && file.stamp.links == Some(1);
+    worker.catalog.merge(&[file]).unwrap();
+    if confirmed_move {
+        assert_eq!(worker.catalog.lookup(old.token).unwrap().unwrap().path, new);
+        assert!(
+            worker
+                .external_file(Page::Review, old.token, &old.path)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn external_actions_on_saved_files_leave_decisions_and_order_intact() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_path_buf();
+    decide(&mut worker, Decision::Delete);
+    let next = path(&worker).to_path_buf();
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    let token = worker.state.rows[0].token;
+    let file = worker.external_file(Page::Rejected, token, &first).unwrap();
+    assert_eq!(file, Observation::read(&first).unwrap());
+    assert!(worker.external_file(Page::Kept, token, &first).is_err());
+    assert_eq!(worker.catalog.undo_target().unwrap(), Some(token));
+    assert_eq!(worker.catalog.counts().unwrap().rejected, 1);
+    assert_eq!(fs::read(first).unwrap(), [0; 2]);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), next);
+}
+
+#[test]
+fn a_stale_saved_row_cannot_open_an_offline_file() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Keep);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = worker.state.rows[0].clone();
+    let source = worker.state.sources[0].0.id;
+    worker
+        .receive(Batch::Status(source, Status::Offline))
+        .unwrap();
+    assert!(
+        worker
+            .external_file(Page::Kept, row.token, &row.path)
+            .is_err()
+    );
+    assert_eq!(worker.catalog.counts().unwrap().kept, 1);
+    assert!(worker.catalog.current(row.token.id).unwrap().is_none());
+}
+
+#[test]
 fn browsing_corrects_a_prior_rejection_and_undo_restores_it() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
