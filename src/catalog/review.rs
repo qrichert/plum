@@ -1,0 +1,349 @@
+//! Update decisions, undo history and the current queue atomically.
+
+use std::path::PathBuf;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::{Catalog, Result};
+use crate::identity::decode;
+use crate::review::Decision;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Largest,
+    Newest,
+    Path,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub id: i64,
+    pub revision: i64,
+    pub(super) mark: Mark,
+}
+
+impl Token {
+    pub const fn decision(self) -> Option<Decision> {
+        match self.mark {
+            Mark::Fresh => None,
+            Mark::Kept => Some(Decision::Keep),
+            Mark::Rejected => Some(Decision::Delete),
+            Mark::Skipped(_) => Some(Decision::Skip),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    Fresh,
+    Kept,
+    Rejected,
+    Skipped(i64),
+}
+
+#[derive(Clone, Debug)]
+pub struct Saved {
+    pub token: Token,
+    pub path: PathBuf,
+    pub available: bool,
+}
+
+pub struct Counts {
+    pub remaining: usize,
+    pub skipped: usize,
+    pub kept: usize,
+    pub rejected: usize,
+}
+
+impl Catalog {
+    pub fn sort(&self) -> Result<Sort> {
+        let ordering: String =
+            self.db
+                .query_row("SELECT ordering FROM settings WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        match ordering.as_str() {
+            "largest" => Ok(Sort::Largest),
+            "newest" => Ok(Sort::Newest),
+            "path" => Ok(Sort::Path),
+            _ => Err("Unknown sort order".into()),
+        }
+    }
+
+    pub fn set_sort(&self, sort: Sort) -> Result<()> {
+        let ordering = match sort {
+            Sort::Largest => "largest",
+            Sort::Newest => "newest",
+            Sort::Path => "path",
+        };
+        self.db
+            .execute("UPDATE settings SET ordering=?1 WHERE id=1", [ordering])?;
+        Ok(())
+    }
+
+    pub fn details(&self, item: Token) -> Result<String> {
+        let (size, modified): (u64, Option<String>) = self.db.query_row(
+            "SELECT size,strftime('%Y-%m-%d %H:%M',modified/1000000000.0,'unixepoch','localtime')
+            FROM files WHERE id=?1",
+            [item.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let amount = if size < 1000 {
+            format!("{size} B")
+        } else {
+            let (unit, label) = match size {
+                0..1_000_000 => (1_000, "KB"),
+                1_000_000..1_000_000_000 => (1_000_000, "MB"),
+                1_000_000_000..1_000_000_000_000 => (1_000_000_000, "GB"),
+                _ => (1_000_000_000_000, "TB"),
+            };
+            format!("{}.{} {label}", size / unit, (size % unit) / (unit / 10))
+        };
+        Ok(match modified {
+            Some(date) => format!("{amount}   ·   Modified {date}"),
+            None => amount,
+        })
+    }
+
+    pub fn counts(&self) -> Result<Counts> {
+        // PERF: Include the partial index predicate for saved marks.
+        Ok(self.db.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM eligible WHERE mark=0),
+                (SELECT COUNT(*) FROM eligible WHERE mark>0),
+                (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-1 AND mark<0),
+                (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-2 AND mark<0)",
+            [],
+            |row| {
+                Ok(Counts {
+                    remaining: row.get(0)?,
+                    skipped: row.get(1)?,
+                    kept: row.get(2)?,
+                    rejected: row.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn saved(&self, kept: bool, offset: usize, limit: usize) -> Result<Vec<Saved>> {
+        let mut query = self.db.prepare(
+            "SELECT f.id,f.revision,f.mark,f.path,e.id IS NOT NULL
+            FROM files f LEFT JOIN eligible e ON e.id=f.id
+            WHERE f.missing=0 AND f.mark<0 AND f.mark=?1 ORDER BY f.path,f.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let mark = if kept { Mark::Kept } else { Mark::Rejected };
+        let rows = query.query_map(params![mark.value(), limit, offset], |row| {
+            Ok(Saved {
+                token: token(row)?,
+                path: decode(row.get(3)?),
+                available: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The upper bound keeps new skips out of the pass in progress.
+    pub fn skip_limit(&self) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row("SELECT MAX(mark) FROM eligible WHERE mark>0", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn pass_remaining(&self, limit: i64) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM eligible WHERE mark>0 AND mark<=?1",
+            [limit],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn next_candidate(
+        &self,
+        sort: Sort,
+        pass: Option<i64>,
+        unvisited: bool,
+    ) -> Result<Option<Token>> {
+        // PERF: Separate queries keep each order on its partial index.
+        let mut id = self
+            .db
+            .prepare_cached(&sort.next_fresh())?
+            .query_row([unvisited], |row| row.get(0))
+            .optional()?;
+        if id.is_none()
+            && let Some(limit) = pass
+        {
+            id = self
+                .db
+                .query_row(NEXT_SKIPPED, params![limit, unvisited], |row| row.get(0))
+                .optional()?;
+        }
+        match id {
+            Some(id) => self.current(id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn current(&self, id: i64) -> Result<Option<Token>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT f.id,f.revision,f.mark FROM files f
+                JOIN eligible e ON e.id=f.id WHERE f.id=?1",
+                [id],
+                token,
+            )
+            .optional()?)
+    }
+
+    pub fn visit(&self, item: Token) -> Result<()> {
+        self.db
+            .execute("UPDATE eligible SET visited=1 WHERE id=?1", [item.id])?;
+        Ok(())
+    }
+
+    pub fn begin_pass(&self) -> Result<()> {
+        self.db
+            .execute("UPDATE eligible SET visited=0 WHERE mark>0", [])?;
+        Ok(())
+    }
+
+    pub fn decide(&mut self, item: Token, decision: Decision) -> Result<()> {
+        if self.verify(item)?.is_none() {
+            return Err("File changed or unavailable. Refresh to review it again.".into());
+        }
+        self.change(item, Some(decision))
+    }
+
+    /// Reset only the recorded revision, even if its drive is offline.
+    pub fn reset(&mut self, item: Token) -> Result<()> {
+        self.change(item, None)
+    }
+
+    pub(super) fn change(&mut self, item: Token, decision: Option<Decision>) -> Result<()> {
+        if item.decision() == decision && decision != Some(Decision::Skip) {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO actions(file,revision,before_mark,after_mark)
+            VALUES(?1,?2,?3,0)",
+            params![item.id, item.revision, item.mark.value()],
+        )?;
+        let sequence = tx.last_insert_rowid();
+        let mark = match decision {
+            Some(Decision::Keep) => Mark::Kept,
+            Some(Decision::Delete) => Mark::Rejected,
+            Some(Decision::Skip) => Mark::Skipped(sequence),
+            None => Mark::Fresh,
+        };
+        tx.execute(
+            "UPDATE actions SET after_mark=?1 WHERE id=?2",
+            params![mark.value(), sequence],
+        )?;
+        write_mark(&tx, item, mark)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn undo_target(&self) -> Result<Option<Token>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT f.id,f.revision,f.mark FROM actions a
+                JOIN files f ON f.id=a.file AND f.revision=a.revision AND f.mark=a.after_mark
+                JOIN eligible e ON e.id=f.id ORDER BY a.id DESC LIMIT 1",
+                [],
+                token,
+            )
+            .optional()?)
+    }
+
+    pub fn undo(&mut self, item: Token) -> Result<Token> {
+        if self.undo_target()? != Some(item) || self.verify(item)?.is_none() {
+            return Err(
+                "The last reviewed file changed or is unavailable. Refresh to continue.".into(),
+            );
+        }
+        let tx = self.db.transaction()?;
+        let (id, previous) = tx.query_row(
+            "SELECT id,before_mark FROM actions
+            WHERE file=?1 AND revision=?2 AND after_mark=?3 ORDER BY id DESC LIMIT 1",
+            params![item.id, item.revision, item.mark.value()],
+            |row| Ok((row.get::<_, i64>(0)?, Mark::read(row.get(1)?)?)),
+        )?;
+        write_mark(&tx, item, previous)?;
+        tx.execute("DELETE FROM actions WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(Token {
+            mark: previous,
+            ..item
+        })
+    }
+}
+
+impl Sort {
+    pub(super) fn next_fresh(self) -> String {
+        let order = match self {
+            Self::Largest => "size DESC,id",
+            Self::Newest => "modified DESC,id",
+            Self::Path => "path,id",
+        };
+        format!(
+            "SELECT id FROM eligible WHERE mark=0 AND (NOT ?1 OR visited=0)
+            ORDER BY {order} LIMIT 1"
+        )
+    }
+}
+
+pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM eligible WHERE mark>0 AND mark<=?1
+    AND (NOT ?2 OR visited=0) ORDER BY mark LIMIT 1";
+
+fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {
+    let updated = db.execute(
+        "UPDATE files SET mark=?1 WHERE id=?2 AND revision=?3
+        AND mark=?4 AND missing=0",
+        params![mark.value(), item.id, item.revision, item.mark.value()],
+    )?;
+    if updated != 1 {
+        return Err("This entry changed. Refresh before deciding.".into());
+    }
+    db.execute(
+        "UPDATE eligible SET mark=?1,visited=0 WHERE id=?2",
+        params![mark.value(), item.id],
+    )?;
+    Ok(())
+}
+
+fn token(row: &Row<'_>) -> rusqlite::Result<Token> {
+    Ok(Token {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        mark: Mark::read(row.get(2)?)?,
+    })
+}
+
+impl Mark {
+    // Positive values are action IDs. A single column makes a skip
+    // and a final decision mutually exclusive.
+    pub(super) const fn value(self) -> i64 {
+        match self {
+            Self::Fresh => 0,
+            Self::Kept => -1,
+            Self::Rejected => -2,
+            Self::Skipped(id) => id,
+        }
+    }
+
+    fn read(value: i64) -> rusqlite::Result<Self> {
+        match value {
+            0 => Ok(Self::Fresh),
+            -1 => Ok(Self::Kept),
+            -2 => Ok(Self::Rejected),
+            1.. => Ok(Self::Skipped(value)),
+            _ => Err(rusqlite::Error::IntegralValueOutOfRange(2, value)),
+        }
+    }
+}

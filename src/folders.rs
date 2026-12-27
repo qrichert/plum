@@ -1,0 +1,532 @@
+use eframe::egui::{
+    self, Align, Button, Color32, Frame, Layout, Margin, Rect, RichText, ScrollArea, Stroke,
+    TextWrapMode, Ui, UiBuilder, vec2,
+};
+
+use crate::catalog::{Saved, Sort};
+use crate::library::{Command, PAGE_SIZE, Page, Snapshot};
+use crate::scan::{Source, Status};
+
+const CANVAS: Color32 = Color32::from_rgb(25, 25, 29);
+const SURFACE: Color32 = Color32::from_rgb(34, 34, 40);
+const BORDER: Color32 = Color32::from_rgb(57, 57, 64);
+const SECONDARY: Color32 = Color32::from_rgb(187, 187, 197);
+const WARNING: Color32 = Color32::from_rgb(244, 191, 131);
+
+/// Show the library controls and return the space below them on Review.
+pub fn show(ui: &mut Ui, state: &Snapshot, busy: bool) -> (Option<Rect>, Option<Command>) {
+    let bounds = ui.max_rect();
+    ui.painter().rect_filled(bounds, 0, CANVAS);
+    let mut library = ui.new_child(
+        UiBuilder::new()
+            .id_salt("library")
+            .max_rect(bounds)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let mut command = None;
+    let header = Frame::new()
+        .fill(SURFACE)
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(&mut library, |ui| {
+            ui.set_width(ui.available_width());
+            navigation(ui, state, busy, &mut command);
+            if let Some(error) = &state.error {
+                show_error(ui, error, busy, &mut command);
+            }
+        });
+    let content = Rect::from_min_max(
+        egui::pos2(bounds.left(), header.response.rect.bottom() + 1.0),
+        bounds.max,
+    );
+    ui.painter().hline(
+        bounds.x_range(),
+        content.top() - 0.5,
+        Stroke::new(1.0, BORDER),
+    );
+    if state.page == Page::Review {
+        return (Some(content), command);
+    }
+
+    let body = content.shrink2(vec2(16.0, 14.0));
+    let mut panel = library.new_child(
+        UiBuilder::new()
+            .id_salt("library body")
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    panel.set_clip_rect(panel.clip_rect().intersect(content));
+    panel.spacing_mut().item_spacing.y = 7.0;
+    match state.page {
+        Page::Folders => folders(&mut panel, state, busy, &mut command),
+        Page::Kept | Page::Rejected => saved_files(&mut panel, state, busy, &mut command),
+        Page::Review => unreachable!(),
+    }
+    (None, command)
+}
+
+fn navigation(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 27.0;
+        for (page, label) in [
+            (Page::Review, "Review"),
+            (Page::Folders, "Folders"),
+            (Page::Kept, "Kept"),
+            (Page::Rejected, "Rejected"),
+        ] {
+            let selected = state.page == page;
+            let button = Button::new(label)
+                .selected(selected)
+                .frame_when_inactive(selected)
+                .corner_radius(6);
+            if ui.add_enabled(!busy, button).clicked() && !selected {
+                *command = Some(Command::Show(page));
+            }
+        }
+        if ui
+            .add_enabled(!busy, Button::new("Refresh").corner_radius(6))
+            .clicked()
+        {
+            *command = Some(Command::Refresh);
+        }
+
+        if state.page == Page::Review {
+            ui.add_enabled_ui(!busy, |ui| sort_order(ui, state.sort, command));
+        }
+        if state.scanning || state.found > 0 || state.problems > 0 {
+            let prefix = if state.scanning { "Scanning… " } else { "" };
+            ui.label(
+                RichText::new(format!(
+                    "{prefix}{} found · {} unreadable",
+                    state.found, state.problems
+                ))
+                .size(12.0)
+                .color(if state.problems > 0 {
+                    WARNING
+                } else {
+                    SECONDARY
+                }),
+            );
+        }
+    });
+}
+
+fn sort_order(ui: &mut Ui, current: Sort, command: &mut Option<Command>) {
+    let order_label = |sort| match sort {
+        Sort::Largest => "Largest first",
+        Sort::Newest => "Newest modified",
+        Sort::Path => "Path order",
+    };
+    let label = order_label(current);
+    let order = egui::ComboBox::from_id_salt("review order")
+        .width(130.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
+                if ui
+                    .selectable_label(current == sort, order_label(sort))
+                    .clicked()
+                    && sort != current
+                {
+                    *command = Some(Command::Sort(sort));
+                }
+            }
+        });
+    order
+        .response
+        .accessible_name(format!("Review order · {label}"));
+}
+
+fn show_error(ui: &mut Ui, error: &str, busy: bool, command: &mut Option<Command>) {
+    ui.horizontal_top(|ui| {
+        if ui.add_enabled(!busy, Button::new("Dismiss")).clicked() {
+            *command = Some(Command::DismissError);
+        }
+        ScrollArea::vertical()
+            .id_salt("library error")
+            // Keep space for preview when the error needs a scrollbar.
+            .min_scrolled_height(0.0)
+            .max_height(40.0)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(error).color(WARNING)).wrap());
+            });
+    });
+}
+
+fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    ScrollArea::vertical()
+        .id_salt("sources")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for exclude in [false, true] {
+                source_group(ui, state, exclude, busy, command);
+                ui.add_space(6.0);
+            }
+            if let Some(problem) = &state.last_problem {
+                ui.collapsing("Last scan problem", |ui| {
+                    ui.add(egui::Label::new(problem).wrap());
+                });
+            }
+        });
+}
+
+fn source_group(
+    ui: &mut Ui,
+    state: &Snapshot,
+    exclude: bool,
+    busy: bool,
+    command: &mut Option<Command>,
+) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (title, description) = if exclude {
+                (
+                    "Exclude",
+                    "Checked exclusions take priority over included folders.",
+                )
+            } else {
+                ("Include", "Review images and videos in checked folders.")
+            };
+            ui.push_id(title, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let picker_title = if exclude {
+                            "Choose folders to exclude"
+                        } else {
+                            "Choose folders to include"
+                        };
+                        if ui
+                            .add_enabled(!busy, Button::new("Add folders…"))
+                            .accessible_name(picker_title)
+                            .clicked()
+                            && let Some(paths) = rfd::FileDialog::new()
+                                .set_title(picker_title)
+                                .pick_folders()
+                            && !paths.is_empty()
+                        {
+                            *command = Some(Command::Add { paths, exclude });
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(description).color(SECONDARY)).wrap());
+                for (source, status) in state
+                    .sources
+                    .iter()
+                    .filter(|(source, _)| source.exclude == exclude)
+                {
+                    ui.separator();
+                    ui.push_id(source.id, |ui| {
+                        source_row(ui, source, *status, busy, command);
+                    });
+                }
+            });
+        });
+}
+
+fn source_row(
+    ui: &mut Ui,
+    source: &Source,
+    status: Option<Status>,
+    busy: bool,
+    command: &mut Option<Command>,
+) {
+    ui.horizontal_top(|ui| {
+        let path = source.path.display().to_string();
+        let width = ui.available_width() - 72.0;
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+            let mut enabled = source.enabled;
+            let checkbox = ui.add_enabled(!busy, egui::Checkbox::new(&mut enabled, path.as_str()));
+            if checkbox.changed() {
+                *command = Some(Command::Toggle(source.id, enabled));
+            }
+            if checkbox.gained_focus() {
+                checkbox.scroll_to_me(None);
+            }
+            let (description, color) = if !source.enabled {
+                ("Unchecked", SECONDARY)
+            } else if source.exclude {
+                ("Excluded", SECONDARY)
+            } else {
+                source_status(status)
+            };
+            ui.add(egui::Label::new(RichText::new(description).size(12.0).color(color)).wrap());
+        });
+        let remove = ui
+            .add_enabled(!busy, Button::new("Remove"))
+            .accessible_name(format!("Remove {path}"));
+        if remove.clicked() {
+            *command = Some(Command::Remove(source.id));
+        }
+        if remove.gained_focus() {
+            remove.scroll_to_me(None);
+        }
+    });
+}
+
+fn source_status(status: Option<Status>) -> (&'static str, Color32) {
+    match status {
+        Some(Status::Online) => ("Online", SECONDARY),
+        Some(Status::Uncertain) => (
+            "No stable file IDs · Some files may need a fresh review.",
+            WARNING,
+        ),
+        Some(Status::Offline) => ("Offline", WARNING),
+        Some(Status::Unreadable) => ("Unreadable", WARNING),
+        Some(Status::Replaced) => (
+            "Folder replaced · Add it again to review this folder.",
+            WARNING,
+        ),
+        Some(Status::WrongVolume) => (
+            "Different drive here · Add it as a new folder to review its files.",
+            WARNING,
+        ),
+        Some(Status::Excluded) => ("Excluded", SECONDARY),
+        None => ("Waiting to scan", SECONDARY),
+    }
+}
+
+fn saved_files(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    let rejected = state.page == Page::Rejected;
+    ui.heading(if rejected {
+        "Rejected files"
+    } else {
+        "Kept files"
+    });
+    if rejected {
+        ui.label(RichText::new("Rejected files are still on disk.").color(SECONDARY));
+    }
+    if state.offset > 0 || state.has_more {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
+                .clicked()
+            {
+                *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
+            }
+            if ui
+                .add_enabled(!busy && state.has_more, Button::new("Next"))
+                .clicked()
+            {
+                *command = Some(Command::Offset(state.offset + PAGE_SIZE));
+            }
+            if !state.rows.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "{}–{}",
+                        state.offset + 1,
+                        state.offset + state.rows.len()
+                    ))
+                    .color(SECONDARY),
+                );
+            }
+        });
+    }
+    if state.rows.is_empty() {
+        let empty = if state.offset > 0 {
+            "No files on this page."
+        } else if rejected {
+            "No rejected files yet."
+        } else {
+            "No kept files yet."
+        };
+        ui.label(RichText::new(empty).color(SECONDARY));
+        return;
+    }
+    ScrollArea::vertical()
+        .id_salt(("saved files", rejected, state.offset))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for row in &state.rows {
+                // Bind a press and release to the same decision even
+                // when a scan reorders the visible rows.
+                ui.push_id((row.token.id, row.token.revision), |ui| {
+                    Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            saved_row(ui, row, busy, command);
+                        });
+                });
+            }
+        });
+}
+
+fn saved_row(ui: &mut Ui, row: &Saved, busy: bool, command: &mut Option<Command>) {
+    ui.horizontal_top(|ui| {
+        let width = ui.available_width() - 125.0;
+        let path = row.path.display().to_string();
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(path.as_str()).wrap());
+            let (text, color) = if row.available {
+                ("Available", SECONDARY)
+            } else {
+                ("Unavailable", WARNING)
+            };
+            ui.label(RichText::new(text).size(12.0).color(color));
+        });
+        let reset = ui
+            .add_enabled(!busy, Button::new("Return to review"))
+            .accessible_name(format!("Return {path} to review"));
+        if reset.clicked() {
+            *command = Some(Command::Reset(row.token));
+        }
+        if reset.gained_focus() {
+            reset.scroll_to_me(None);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::identity::Observation;
+    use crate::review::Decision;
+    use crate::test_support::Fixture;
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    #[test]
+    fn folders_can_open_review_while_scanning() {
+        let state = Snapshot {
+            scanning: true,
+            found: 1,
+            remaining: 1,
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            click(&state, false, "Review"),
+            Some(Command::Show(Page::Review))
+        ));
+    }
+
+    #[test]
+    fn busy_refresh_cannot_issue_a_command() {
+        assert!(click(&Snapshot::default(), true, "Refresh").is_none());
+    }
+
+    #[test]
+    fn folder_checkbox_targets_the_saved_rule() {
+        let state = Snapshot {
+            sources: vec![(
+                Source {
+                    id: 42,
+                    path: "Camera roll".into(),
+                    volume: "volume".into(),
+                    object: None,
+                    relative: "Camera roll".into(),
+                    exclude: false,
+                    enabled: true,
+                },
+                Some(Status::Online),
+            )],
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            click(&state, false, "Camera roll"),
+            Some(Command::Toggle(42, false))
+        ));
+    }
+
+    #[test]
+    fn returning_an_unavailable_rejection_targets_its_saved_revision() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Camera roll.mp4");
+        fs::write(&path, []).unwrap();
+        let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+        let item = catalog
+            .next_candidate(Sort::Largest, None, false)
+            .unwrap()
+            .unwrap();
+        catalog.decide(item, Decision::Delete).unwrap();
+        catalog.begin_scan().unwrap();
+        let state = Snapshot {
+            page: Page::Rejected,
+            rows: catalog.saved(false, 0, PAGE_SIZE).unwrap(),
+            ..Snapshot::default()
+        };
+        let target = state.rows[0].token;
+        assert!(matches!(
+            click(&state, false, &format!("Return {} to review", path.display())),
+            Some(Command::Reset(token)) if token == target
+        ));
+    }
+
+    #[test]
+    fn long_error_leaves_review_space_at_minimum_window_size() {
+        let state = Snapshot {
+            page: Page::Review,
+            sort: Sort::Newest,
+            scanning: true,
+            found: 10_000,
+            problems: 100,
+            error: Some("A very long path in an error message/".repeat(90)),
+            ..Snapshot::default()
+        };
+        let mut layout = None;
+        egui::Context::default()
+            .run_ui(input(Vec::new()), |ui| {
+                layout = Some((ui.max_rect(), show(ui, &state, false).0));
+            })
+            .drop_without_applying_deltas();
+        let (window, viewport) = layout.unwrap();
+        let viewport = viewport.unwrap();
+        assert!(window.contains_rect(viewport));
+        assert!(viewport.height() >= 230.0, "Review bounds are {viewport:?}");
+    }
+
+    fn click(state: &Snapshot, busy: bool, label: &str) -> Option<Command> {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let initial = context.run_ui(input(Vec::new()), |ui| {
+            show(ui, state, busy);
+        });
+        let target_node = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+            });
+        initial.drop_without_applying_deltas();
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: target_node.unwrap_or_else(|| panic!("Widget {label:?} is missing")),
+            data: None,
+        };
+        let mut command = None;
+        context
+            .run_ui(
+                input(vec![egui::Event::AccessKitActionRequest(request)]),
+                |ui| {
+                    command = show(ui, state, busy).1;
+                },
+            )
+            .drop_without_applying_deltas();
+        command
+    }
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 360.0))),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+}

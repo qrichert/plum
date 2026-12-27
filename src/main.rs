@@ -1,9 +1,15 @@
-//! Run `just run a.mp4` to review local media.
-//! All decisions disappear when the window closes.
+//! Run `just run` for the library or pass files for a temporary review.
 
+mod catalog;
 mod controls;
+mod folders;
+mod identity;
+mod library;
 mod player;
 mod review;
+mod scan;
+#[cfg(test)]
+mod test_support;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,17 +18,17 @@ use eframe::egui::{
     self, Align2, Button, Color32, FontId, Key, Rect, RichText, ViewportCommand, pos2, vec2,
 };
 
+use library::{Command, Library, Page};
 use player::{Playback, Player, State};
 use review::{Decision, Review};
+
+const DETAILS_HEIGHT: f32 = 18.0;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paths = std::env::args_os()
         .skip(1)
         .map(std::path::absolute)
         .collect::<Result<Vec<PathBuf>, _>>()?;
-    if paths.is_empty() {
-        return Err("Supply one or more local images or videos as arguments.".into());
-    }
     let engine = player::engine()?;
     let mpv = &engine;
     let options = eframe::NativeOptions {
@@ -39,7 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             creation.egui_ctx.set_theme(egui::Theme::Dark);
-            let review = Review::new(paths);
+            let review = if paths.is_empty() {
+                Session::Library(Box::new(Library::start(creation.egui_ctx.clone())))
+            } else {
+                Session::Files(Review::new(paths))
+            };
             let mut player = Player::new(mpv, creation)?;
             player.open(review.current());
             Ok(Box::new(PlayerApp {
@@ -55,11 +65,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 struct PlayerApp<'a> {
-    review: Review,
+    review: Session,
     player: Player<'a>,
     last_interaction: f64,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
+}
+
+enum Session {
+    Files(Review),
+    Library(Box<Library>),
+}
+
+impl Session {
+    fn current(&self) -> Option<&Path> {
+        match self {
+            Self::Files(review) => review.current(),
+            Self::Library(library) => library
+                .state
+                .current
+                .as_ref()
+                .map(|item| item.path.as_path()),
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        match self {
+            Self::Files(review) => review.can_undo(),
+            Self::Library(library) => library.state.undo.is_some(),
+        }
+    }
+
+    fn apply(&mut self, action: Action) -> bool {
+        match self {
+            Self::Library(library) => {
+                let target = if matches!(action, Action::Undo) {
+                    library.state.undo
+                } else {
+                    library.state.current.as_ref().map(|item| item.token)
+                };
+                library.send(Command::Review(action, target));
+                false
+            }
+            Self::Files(review) => match action {
+                Action::Decide(decision) => review.decide(decision),
+                Action::Next => review.next(),
+                Action::Previous => review.previous(),
+                Action::Undo => review.undo(),
+                Action::ReviewSkipped => {
+                    review.review_skipped();
+                    true
+                }
+                _ => unreachable!("Playback and window commands do not change the review"),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,16 +135,40 @@ enum Action {
 
 impl eframe::App for PlayerApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let bounds = ui.max_rect();
-        ui.painter()
-            .rect_filled(bounds, 0, Color32::from_rgb(25, 25, 29));
-        let waiting = self.player.state.loading();
+        let Some((bounds, busy)) = self.review_area(ui) else {
+            if ui.input(|input| input.key_pressed(Key::Escape)) {
+                self.requested_fullscreen = Some(false);
+            }
+            self.update_fullscreen(ui.ctx());
+            return;
+        };
+        let loading = self.player.state.loading();
+        let waiting = loading || busy;
         let fullscreen = self
             .requested_fullscreen
             .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
         let mut action = ui.input(|input| keyboard_action(&input.events, fullscreen, waiting));
+        if matches!(self.review, Session::Library(_))
+            && (egui::Popup::is_any_open(ui.ctx())
+                || (ui.ctx().egui_wants_keyboard_input()
+                    && matches!(action, Some(Action::Playback(_)))))
+        {
+            action = None;
+        }
         if let Some(path) = self.review.current() {
-            let viewport = show_path(ui, bounds, path);
+            let mut viewport = show_path(ui, bounds, path);
+            if let Session::Library(library) = &self.review
+                && let Some(item) = &library.state.current
+            {
+                viewport.max.y -= DETAILS_HEIGHT;
+                ui.painter().text(
+                    viewport.left_bottom() + vec2(20.0, 10.0),
+                    Align2::LEFT_TOP,
+                    &item.details,
+                    FontId::proportional(12.0),
+                    Color32::from_gray(190),
+                );
+            }
             ui.painter().rect_filled(viewport, 0, Color32::BLACK);
             self.player.draw(ui, frame, viewport);
             match &self.player.state {
@@ -115,7 +199,7 @@ impl eframe::App for PlayerApp<'_> {
         }
 
         ui.add_enabled_ui(!waiting, |ui| self.actions(ui, bounds, &mut action));
-        if waiting && !self.player.state.loading() {
+        if loading && !self.player.state.loading() {
             ui.ctx().request_repaint();
         }
         if let Some(action) = action {
@@ -126,16 +210,44 @@ impl eframe::App for PlayerApp<'_> {
 }
 
 impl PlayerApp<'_> {
+    fn review_area(&mut self, ui: &mut egui::Ui) -> Option<(Rect, bool)> {
+        let bounds = ui.max_rect();
+        ui.painter()
+            .rect_filled(bounds, 0, Color32::from_rgb(25, 25, 29));
+        let Session::Library(library) = &mut self.review else {
+            return Some((bounds, false));
+        };
+        if library.poll() {
+            let state = &library.state;
+            let path = if state.page == Page::Review {
+                state.current.as_ref().map(|item| item.path.as_path())
+            } else {
+                None
+            };
+            self.player.open(path);
+        }
+        if library.failed {
+            ui.label(
+                library
+                    .state
+                    .error
+                    .as_deref()
+                    .unwrap_or("Cannot open the library."),
+            );
+            if ui.button("Retry").clicked() {
+                **library = Library::start(ui.ctx().clone());
+            }
+            return None;
+        }
+        let (area, command) = folders::show(ui, &library.state, library.busy);
+        if let Some(command) = command {
+            library.send(command);
+        }
+        Some((area?, library.busy))
+    }
+
     fn apply(&mut self, context: &egui::Context, action: Action) {
         let changed = match action {
-            Action::Decide(decision) => self.review.decide(decision),
-            Action::Next => self.review.next(),
-            Action::Previous => self.review.previous(),
-            Action::Undo => self.review.undo(),
-            Action::ReviewSkipped => {
-                self.review.review_skipped();
-                true
-            }
             Action::Playback(command) => {
                 if matches!(self.player.state, State::Video)
                     && let Err(error) = self.player.control(command)
@@ -148,6 +260,7 @@ impl PlayerApp<'_> {
                 self.requested_fullscreen = Some(fullscreen);
                 false
             }
+            _ => self.review.apply(action),
         };
         if changed {
             self.player.open(self.review.current());
@@ -222,16 +335,30 @@ impl PlayerApp<'_> {
                 *action = Some(command);
             }
         }
-        let decision = match self.review.current_decision() {
+        let (current, remaining) = match &self.review {
+            Session::Files(review) => (review.current_decision(), review.remaining()),
+            Session::Library(library) => (
+                library
+                    .state
+                    .current
+                    .as_ref()
+                    .and_then(|item| item.token.decision()),
+                library.state.remaining,
+            ),
+        };
+        let decision = match current {
             Some(Decision::Keep) => "Kept",
             Some(Decision::Delete) => "Rejected",
             Some(Decision::Skip) => "Skipped",
+            None if matches!(self.review, Session::Library(_)) => "Files stay on disk",
             None => "No files changed",
         };
-        let status = format!(
-            "Preview only   ·   {decision}   ·   {} remaining",
-            self.review.remaining()
-        );
+        let status = match self.review {
+            Session::Files(_) => {
+                format!("Preview only   ·   {decision}   ·   {remaining} remaining")
+            }
+            Session::Library(_) => format!("{decision}   ·   {remaining} remaining"),
+        };
         ui.painter().text(
             center + vec2(0.0, 32.0),
             Align2::CENTER_CENTER,
@@ -242,17 +369,23 @@ impl PlayerApp<'_> {
     }
 
     fn finished(&self, ui: &mut egui::Ui, bounds: Rect, action: &mut Option<Action>) {
-        message(
-            ui,
-            bounds,
-            &format!(
-                "{} kept   ·   {} rejected   ·   {} skipped",
-                self.review.kept(),
-                self.review.rejected(),
-                self.review.skipped()
+        let (text, show_skips) = match &self.review {
+            Session::Files(review) => (
+                format!(
+                    "{} kept   ·   {} rejected   ·   {} skipped",
+                    review.kept(),
+                    review.rejected(),
+                    review.skipped()
+                ),
+                review.skipped() > 0,
             ),
-        );
-        if self.review.skipped() > 0 {
+            Session::Library(library) => (
+                library.state.summary(),
+                library.state.skipped > 0 && !library.state.scanning && !library.busy,
+            ),
+        };
+        message(ui, bounds, &text);
+        if show_skips {
             let rect = Rect::from_center_size(bounds.center() + vec2(0.0, 44.0), vec2(180.0, 32.0));
             if ui
                 .place(rect, Button::new("Review skipped files"))
@@ -274,7 +407,14 @@ fn show_path(ui: &mut egui::Ui, bounds: Rect, path: &Path) -> Rect {
     );
     // Reserve room for the actions and limit deep paths to a quarter
     // of the window so the video and its controls stay visible.
-    let height = text.size().y.min(bounds.height() * 0.25);
+    // At minimum size a wrapped library header can reduce this
+    // further. Allow 86 points for actions and 108 for the transport.
+    let available = bounds.height() - 86.0 - DETAILS_HEIGHT - 108.0;
+    let height = text
+        .size()
+        .y
+        .min(bounds.height() * 0.25)
+        .min(available.max(18.0));
     let mut viewport = bounds;
     viewport.max.y -= 86.0 + height;
     let origin = viewport.left_bottom() + vec2(20.0, 13.0);
@@ -283,6 +423,7 @@ fn show_path(ui: &mut egui::Ui, bounds: Rect, path: &Path) -> Rect {
         let mut area = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         egui::ScrollArea::vertical()
             .id_salt(path)
+            .min_scrolled_height(0.0)
             .stick_to_bottom(true)
             .show(&mut area, |ui| ui.label(text));
     } else {
@@ -419,6 +560,18 @@ mod tests {
             let viewport = show_path(ui, bounds, &path);
             assert!(bounds.contains_rect(viewport));
             assert!(viewport.height() >= bounds.height() / 2.0);
+        });
+    }
+
+    #[test]
+    fn a_deep_library_path_leaves_the_transport_below_the_header() {
+        egui::__run_test_ui(|ui| {
+            // A wrapped header and a scrollable error can leave only
+            // 230 points for the rest of the review at minimum size.
+            let bounds = Rect::from_min_size(pos2(0.0, 130.0), vec2(430.0, 230.0));
+            let path = PathBuf::from("Camera roll backup/".repeat(48)).join("Cliffside.mp4");
+            let viewport = show_path(ui, bounds, &path);
+            assert!(viewport.height() - DETAILS_HEIGHT >= 108.0);
         });
     }
 

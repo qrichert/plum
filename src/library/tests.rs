@@ -1,0 +1,496 @@
+use std::path::Path;
+
+use super::*;
+use crate::identity::Observation;
+use crate::review::Decision;
+use crate::test_support::Fixture;
+
+#[test]
+fn first_launch_waits_for_explicit_sources() {
+    let dir = Fixture::new();
+    let worker = open(&dir);
+    assert_eq!(worker.state.page, Page::Folders);
+    assert!(worker.state.sources.is_empty());
+    assert!(worker.state.current.is_none());
+}
+
+#[test]
+fn new_batches_never_interrupt_a_preview() {
+    let dir = Fixture::new();
+    let mut worker = open(&dir);
+    let first = media(&dir, "small.jpg", 1);
+    let large = media(&dir, "large.mp4", 9);
+    worker.state.page = Page::Review;
+    worker.state.scanning = true;
+    worker.receive(Batch::Files(vec![first.clone()])).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), first.path);
+    worker.receive(Batch::Files(vec![large.clone()])).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), first.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), large.path);
+    assert!(worker.state.scanning);
+}
+
+#[test]
+fn replacing_a_preview_invalidates_its_delete() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let original = path(&worker).to_owned();
+    let token = worker.state.current.as_ref().unwrap().token;
+    fs::write(&original, b"new contents").unwrap();
+    assert!(
+        worker
+            .handle(Command::Review(
+                Action::Decide(Decision::Delete),
+                Some(token)
+            ))
+            .is_err()
+    );
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rejected, 0);
+    assert_ne!(path(&worker), original);
+    assert!(worker.state.undo.is_none());
+}
+
+#[test]
+fn browsing_corrects_a_prior_rejection_and_undo_restores_it() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), first);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.rejected, 0);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), first);
+    assert_eq!(worker.state.rejected, 1);
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(fs::read(first).unwrap(), [0; 2]);
+}
+
+#[test]
+fn browsing_forward_preserves_bypassed_files() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    act(&mut worker, Action::Next);
+    assert_ne!(path(&worker), first);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), first);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
+fn skipped_pass_stops_after_reskipping_and_new_files_take_priority() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let second = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    assert!(worker.state.current.is_none());
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(path(&worker), first);
+    let new = media(&dir, "new.png", 1);
+    worker.receive(Batch::Files(vec![new.clone()])).unwrap();
+    decide(&mut worker, Decision::Skip);
+    assert_eq!(path(&worker), new.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), second);
+    decide(&mut worker, Decision::Skip);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.skipped, 2);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), second);
+    assert_eq!(
+        worker.state.current.as_ref().unwrap().token.decision(),
+        Some(Decision::Skip)
+    );
+}
+
+#[test]
+fn restart_retains_rejections_skip_order_and_undo() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    let reliable = Observation::read(&first).unwrap().reliable;
+    decide(&mut worker, Decision::Skip);
+    let last = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    drop(worker);
+    let new = media(&dir, "new.jpg", 1);
+    let mut resumed = open(&dir);
+    if !reliable {
+        assert_eq!(resumed.state.remaining, 3);
+        assert!(resumed.state.undo.is_none());
+        return;
+    }
+    assert_eq!(path(&resumed), new.path);
+    assert_eq!(resumed.state.rejected, 1);
+    assert_eq!(resumed.state.skipped, 1);
+    act(&mut resumed, Action::Undo);
+    assert_eq!(path(&resumed), last);
+    act(&mut resumed, Action::Undo);
+    assert_eq!(path(&resumed), first);
+    assert_eq!(resumed.state.remaining, 3);
+}
+
+#[test]
+fn refreshing_respects_new_exclusions_while_preserving_the_other_file() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let hidden = dir.0.join("private");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("x.jpg"), [0; 20]).unwrap();
+    let old = path(&worker).to_owned();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    if worker.state.sources[0].1 == Some(Status::Online) {
+        assert_eq!(path(&worker), old);
+        decide(&mut worker, Decision::Keep);
+    }
+    assert!(path(&worker).starts_with(&hidden));
+    worker
+        .handle(Command::Add {
+            paths: vec![hidden.clone()],
+            exclude: true,
+        })
+        .unwrap();
+    finish(&mut worker);
+    assert!(!path(&worker).starts_with(&hidden));
+    let exclude = worker
+        .state
+        .sources
+        .iter()
+        .find(|(s, _)| s.exclude)
+        .unwrap()
+        .0
+        .id;
+    worker.handle(Command::Toggle(exclude, false)).unwrap();
+    drop(worker);
+    let resumed = open(&dir);
+    assert_eq!(path(&resumed), hidden.join("x.jpg"));
+}
+
+#[test]
+fn saved_reset_is_durable_and_undoable() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let kept = path(&worker).to_owned();
+    decide(&mut worker, Decision::Keep);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    let saved = &worker.state.rows[0];
+    assert_eq!(saved.path, kept);
+    worker.handle(Command::Reset(saved.token)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.rows.is_empty());
+    assert_eq!(worker.state.remaining, 2);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), kept);
+    assert_eq!(worker.state.kept, 1);
+}
+
+#[test]
+fn an_interrupted_scan_does_not_forget_a_missing_entry() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let original = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    fs::remove_file(original).unwrap();
+    worker.catalog.begin_scan().unwrap();
+    worker
+        .receive(Batch::Problem(dir.0.clone(), "unreadable".into()))
+        .unwrap();
+    worker.receive(Batch::Finished).unwrap();
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rejected, 1);
+    assert!(!worker.state.rows[0].available);
+    assert!(worker.state.undo.is_none());
+}
+
+#[test]
+fn late_batches_cannot_repopulate_a_deselected_source() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let source = worker.state.sources[0].0.id;
+    worker.refresh().unwrap();
+    worker.handle(Command::Toggle(source, false)).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.found, 0);
+    assert_eq!(worker.state.remaining, 0);
+    assert!(worker.state.current.is_none());
+}
+
+#[test]
+#[ignore = "Exercises a full evening of disk-backed reviews."]
+fn review_five_hundred_files_and_reopen() {
+    let dir = Fixture::new();
+    for i in 0..500 {
+        media(&dir, &format!("{i}.jpg"), 1);
+    }
+    let mut worker = start_review(&dir);
+    for i in 0..500 {
+        decide(
+            &mut worker,
+            match i % 3 {
+                0 => Decision::Keep,
+                1 => Decision::Delete,
+                _ => Decision::Skip,
+            },
+        );
+    }
+    assert_eq!(worker.state.remaining, 0);
+    drop(worker);
+    let restored = open(&dir);
+    if Observation::read(&dir.0.join("0.jpg")).unwrap().reliable {
+        assert_eq!(
+            (
+                restored.state.kept,
+                restored.state.rejected,
+                restored.state.skipped
+            ),
+            (167, 167, 166)
+        );
+        assert!(restored.state.current.is_none());
+    } else {
+        assert_eq!(restored.state.remaining, 500);
+    }
+    for i in 0..500 {
+        assert_eq!(fs::read(dir.0.join(format!("{i}.jpg"))).unwrap(), [0]);
+    }
+}
+
+#[test]
+fn the_first_batch_is_actionable_while_the_walker_is_blocked() {
+    let dir = Fixture::new();
+    let mut worker = open(&dir);
+    let file = media(&dir, "frame.jpg", 6);
+    let (batches, scan) = mpsc::sync_channel(2);
+    worker.scan = Some(scan);
+    worker.state.page = Page::Review;
+    worker.state.scanning = true;
+    let (commands, requests) = mpsc::channel();
+    let (updates, results) = mpsc::sync_channel(2);
+    let thread = thread::spawn(move || {
+        worker
+            .run(&requests, &updates, &egui::Context::default())
+            .unwrap();
+    });
+    let timeout = Duration::from_secs(3);
+    let (initial, ready) = results.recv_timeout(timeout).unwrap();
+    assert!(ready && initial.scanning);
+    batches.send(Batch::Files(vec![file])).unwrap();
+    let (state, ack) = results.recv_timeout(timeout).unwrap();
+    assert!(!ack && state.scanning);
+    let token = state.current.unwrap().token;
+    commands
+        .send(Command::Review(Action::Decide(Decision::Keep), Some(token)))
+        .unwrap();
+    let (next, ack) = results.recv_timeout(timeout).unwrap();
+    assert!(ack && next.scanning);
+    assert_eq!(next.kept, 1);
+    drop(commands);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_replaced_root_cannot_keep_a_preview_pinned() {
+    let dir = Fixture::new();
+    let source = dir.0.join("Camera");
+    let album = source.join("album");
+    fs::create_dir_all(&album).unwrap();
+    fs::write(album.join("photo.jpg"), [0]).unwrap();
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![source.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    if worker.state.sources[0].1 != Some(Status::Online) {
+        return;
+    }
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), album.join("photo.jpg"));
+
+    // Keep the file itself unchanged while replacing the selected root.
+    let old = dir.0.join("old");
+    fs::rename(&source, &old).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::rename(old.join("album"), &album).unwrap();
+    worker.refresh().unwrap();
+    finish(&mut worker);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.remaining, 0);
+}
+
+#[test]
+fn replacing_a_saved_root_requires_choosing_it_again() {
+    let dir = Fixture::new();
+    let source = dir.0.join("Camera");
+    fs::create_dir(&source).unwrap();
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![source.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    let reliable = worker.state.sources[0].1 == Some(Status::Online);
+    fs::rename(&source, dir.0.join("old")).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("replacement.jpg"), b"new").unwrap();
+    worker.refresh().unwrap();
+    finish(&mut worker);
+    if reliable {
+        assert_eq!(worker.state.found, 0);
+    }
+    worker
+        .handle(Command::Add {
+            paths: vec![source],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.found, 1);
+}
+
+#[test]
+fn disconnecting_after_a_scan_withdraws_the_whole_drive() {
+    let dir = Fixture::new();
+    let drive = dir.0.join("drive");
+    fs::create_dir(&drive).unwrap();
+    for file in ["one.jpg", "two.jpg", "three.jpg"] {
+        fs::write(drive.join(file), [1]).unwrap();
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![drive.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    decide(&mut worker, Decision::Keep);
+    let token = worker.state.current.as_ref().unwrap().token;
+    fs::rename(drive, dir.0.join("offline")).unwrap();
+    assert!(
+        worker
+            .handle(Command::Review(
+                Action::Decide(Decision::Delete),
+                Some(token)
+            ))
+            .is_err()
+    );
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.sources[0].1, Some(Status::Offline));
+    assert_eq!(worker.state.remaining, 0);
+    assert!(worker.state.undo.is_none());
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(worker.state.rejected, 0);
+}
+
+#[test]
+fn an_offline_root_withdraws_files_already_offered_by_the_scan() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Keep);
+    let id = worker.state.sources[0].0.id;
+    worker.receive(Batch::Status(id, Status::Offline)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.remaining, 0);
+    assert_eq!(worker.state.kept, 1);
+    assert!(worker.state.undo.is_none());
+}
+
+#[test]
+fn undo_restores_the_original_position_in_the_deferred_queue() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(worker.state.remaining, 2);
+    decide(&mut worker, Decision::Skip);
+    assert_eq!(worker.state.remaining, 1);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), first);
+    assert_eq!(worker.state.remaining, 2);
+    let top = worker
+        .catalog
+        .next_candidate(Sort::Largest, worker.pass, false)
+        .unwrap();
+    assert_eq!(top, worker.state.current.as_ref().map(|item| item.token));
+}
+
+fn open(dir: &Fixture) -> Worker {
+    let mut worker = Worker::new(Catalog::open(&dir.database()).unwrap()).unwrap();
+    finish(&mut worker);
+    worker
+}
+
+fn media(dir: &Fixture, name: &str, size: usize) -> Observation {
+    let path = dir.0.join(name);
+    fs::write(&path, vec![0; size]).unwrap();
+    Observation::read(&path).unwrap()
+}
+
+fn review(dir: &Fixture) -> Worker {
+    media(dir, "one.jpg", 1);
+    media(dir, "two.jpg", 2);
+    start_review(dir)
+}
+
+fn start_review(dir: &Fixture) -> Worker {
+    let mut worker = open(dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+}
+
+fn finish(worker: &mut Worker) {
+    while let Some(scan) = &worker.scan {
+        let batch = scan.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.receive(batch).unwrap();
+    }
+    worker.update_snapshot().unwrap();
+}
+
+fn path(worker: &Worker) -> &Path {
+    &worker.state.current.as_ref().unwrap().path
+}
+
+fn decide(worker: &mut Worker, decision: Decision) {
+    act(worker, Action::Decide(decision));
+}
+
+fn act(worker: &mut Worker, action: Action) {
+    let target = if matches!(action, Action::Undo) {
+        worker.state.undo
+    } else {
+        worker.state.current.as_ref().map(|item| item.token)
+    };
+    worker.handle(Command::Review(action, target)).unwrap();
+    worker.update_snapshot().unwrap();
+}
