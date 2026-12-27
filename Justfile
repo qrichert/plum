@@ -9,8 +9,9 @@ clean:
 
 alias r := run
 # Build and run program
+[positional-arguments]
 run *args:
-    cargo run --quiet --all-features -- {{ args }}
+    cargo run --quiet --all-features -- "$@"
 
 alias b := build
 # Make optimized release build
