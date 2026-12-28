@@ -500,10 +500,10 @@ impl PlayerApp<'_> {
         let center = pos2(bounds.center().x, bounds.bottom() - 49.0);
         let width = ((bounds.width() - 54.0) / 4.0).min(118.0);
         for (offset, label, command) in [
-            (-1.5, "Undo    U", Action::Undo),
-            (-0.5, "Delete    D", Action::Decide(Decision::Delete)),
-            (0.5, "Skip    S", Action::Decide(Decision::Skip)),
-            (1.5, "Keep    K", Action::Decide(Decision::Keep)),
+            (-1.5, "Keep    K", Action::Decide(Decision::Keep)),
+            (-0.5, "Skip    S", Action::Decide(Decision::Skip)),
+            (0.5, "Delete    D", Action::Decide(Decision::Delete)),
+            (1.5, "Undo    U", Action::Undo),
         ] {
             if self.review.current().is_none() && !matches!(command, Action::Undo) {
                 continue;
