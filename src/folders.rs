@@ -433,36 +433,34 @@ fn saved_files(
     command: &mut Option<Command>,
 ) {
     let paged = state.offset > 0 || state.has_more;
-    if paged || matches!(state.page, Page::Kept | Page::Rejected) {
-        ui.horizontal_wrapped(|ui| {
-            grid.toggle(ui, state.page, busy);
-            if !paged {
-                return;
-            }
-            if ui
-                .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
-                .clicked()
-            {
-                *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
-            }
-            if ui
-                .add_enabled(!busy && state.has_more, Button::new("Next"))
-                .clicked()
-            {
-                *command = Some(Command::Offset(state.offset + PAGE_SIZE));
-            }
-            if !state.rows.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "{}–{}",
-                        state.offset + 1,
-                        state.offset + state.rows.len()
-                    ))
-                    .color(SECONDARY),
-                );
-            }
-        });
-    }
+    ui.horizontal_wrapped(|ui| {
+        grid.toggle(ui, state.page, busy);
+        if !paged {
+            return;
+        }
+        if ui
+            .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
+            .clicked()
+        {
+            *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
+        }
+        if ui
+            .add_enabled(!busy && state.has_more, Button::new("Next"))
+            .clicked()
+        {
+            *command = Some(Command::Offset(state.offset + PAGE_SIZE));
+        }
+        if !state.rows.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "{}–{}",
+                    state.offset + 1,
+                    state.offset + state.rows.len()
+                ))
+                .color(SECONDARY),
+            );
+        }
+    });
     if state.rows.is_empty() {
         let empty = if state.offset > 0 {
             "No files on this page."
@@ -924,6 +922,29 @@ mod tests {
                 _ => panic!("Wrong target for {label}"),
             }
         }
+    }
+
+    #[test]
+    fn skipped_grid_returns_the_chosen_path_to_review() {
+        let dir = Fixture::new();
+        let path = dir.0.join("deferred.jpg");
+        fs::write(&path, []).unwrap();
+        let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+        let token = catalog.current(1).unwrap().unwrap();
+        catalog.decide(token, Decision::Skip).unwrap();
+        let state = Snapshot {
+            page: Page::Skipped,
+            rows: catalog.saved(Decision::Skip, 0, PAGE_SIZE).unwrap(),
+            ..Snapshot::default()
+        };
+        let mut grid = Grid::default();
+        let reset = format!("Return {} to review", path.display());
+        let command = click_widgets(vec2(430.0, 360.0), &["Grid", &reset], |ui| {
+            show(ui, &state, false, &mut Launcher::new(), &mut grid).1
+        });
+        assert!(matches!(command, Some(Command::Reset(target, saved))
+            if target == state.rows[0].token && saved == path));
     }
 
     #[test]

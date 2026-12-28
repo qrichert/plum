@@ -14,6 +14,7 @@ use crate::player::thumbnail::Decoder;
 #[derive(Default)]
 pub struct Grid {
     kept: bool,
+    skipped: bool,
     rejected: bool,
     worker: Option<Worker>,
     previews: HashMap<i64, Preview>,
@@ -39,6 +40,7 @@ impl Grid {
     pub(super) fn toggle(&mut self, ui: &mut Ui, page: Page, busy: bool) {
         let grid = match page {
             Page::Kept => &mut self.kept,
+            Page::Skipped => &mut self.skipped,
             Page::Rejected => &mut self.rejected,
             _ => return,
         };
@@ -51,6 +53,7 @@ impl Grid {
     pub(super) const fn enabled(&self, page: Page) -> bool {
         match page {
             Page::Kept => self.kept,
+            Page::Skipped => self.skipped,
             Page::Rejected => self.rejected,
             _ => false,
         }
