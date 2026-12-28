@@ -298,7 +298,7 @@ impl<'a> Player<'a> {
             return Ok(());
         }
         let was_loading = self.state.loading();
-        self.read_events()?;
+        let restarted = self.read_events()?;
         if self.target.is_none() {
             self.target = Some(Surface::new(frame)?);
         }
@@ -315,7 +315,9 @@ impl<'a> Player<'a> {
             target.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         }
         let updated = self.renderer.update()? & mpv_render_update::Frame != 0;
-        if resized || updated || (was_loading && !self.state.loading()) {
+        // A paused seek can finish after mpv stops advertising the
+        // frame. Redraw it on restart before the UI goes idle.
+        if resized || updated || restarted {
             target.render(&self.renderer)?;
         }
         // A seek also emits `PlaybackRestart`. Only the first frame
@@ -337,7 +339,7 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn read_events(&mut self) -> Result<(), Error> {
+    fn read_events(&mut self) -> Result<bool, Error> {
         let mut restarted = false;
         while let Some(event) = self.mpv.wait_event(0.0) {
             match event {
@@ -359,7 +361,7 @@ impl<'a> Player<'a> {
                 eprintln!("Could not seek: {error}");
             }
         }
-        Ok(())
+        Ok(restarted)
     }
 }
 

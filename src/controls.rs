@@ -314,6 +314,11 @@ fn timeline(
         )
     });
     let on_timeline = response.interact_pointer_pos().is_some();
+    if pressed && down {
+        // Claim the drag now. Waiting for egui's movement threshold
+        // loses the release point if both arrive in the next frame.
+        ui.ctx().set_dragged_id(response.id);
+    }
     if (previewing && !down) || (pressed && on_timeline) {
         return Some(Playback::Jump(percent));
     }
@@ -323,9 +328,9 @@ fn timeline(
     if down {
         return moved.then_some(Playback::Preview(percent));
     }
-    // A click already sought on press. The running clock may have
-    // moved by release, and must not cause another seek to that click.
-    (!released || !on_timeline).then_some(Playback::Jump(percent))
+    // A stationary click already sought on press, even if the clock
+    // advanced. A quick drag can first move on the release frame.
+    (moved || !released || !on_timeline).then_some(Playback::Jump(percent))
 }
 
 fn place_slider(ui: &mut Ui, rect: Rect, slider: Slider<'_>, label: &str) -> egui::Response {
@@ -512,6 +517,30 @@ mod tests {
         assert!((49.0..51.0).contains(&percent));
         assert_eq!(elapsed, clock(100.0 * (percent / 100.0)));
         assert!(timeline_frame(&context, percent, false, vec![]).0.is_none());
+    }
+
+    #[test]
+    fn movement_first_reported_on_release_seeks_to_the_release_point() {
+        let context = egui::Context::default();
+        let press = pos2(170.0, 79.0);
+        let release = pos2(280.0, 79.0);
+        timeline_frame(&context, 0.0, false, vec![]);
+        let (action, _) = timeline_frame(
+            &context,
+            0.0,
+            false,
+            vec![Event::PointerMoved(press), button(press, true)],
+        );
+        let Some(Playback::Jump(start)) = action else {
+            panic!("Pressing the rail must seek immediately");
+        };
+        let (action, _) = timeline_frame(
+            &context,
+            start,
+            false,
+            vec![Event::PointerMoved(release), button(release, false)],
+        );
+        assert!(matches!(action, Some(Playback::Jump(end)) if (49.0..51.0).contains(&end)));
     }
 
     #[test]
