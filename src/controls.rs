@@ -322,7 +322,15 @@ fn timeline(
         pos2(bounds.center().x, y),
         vec2(bounds.shrink(24.0 + edge).width(), 22.0),
     );
-    let response = place_slider(ui, rect, slider, "Playback position");
+    // The rail uses the inactive fill. Only the playhead switches
+    // to the hovered and active fills.
+    let mut track = ui.new_child(egui::UiBuilder::new().id_salt("timeline").max_rect(rect));
+    let widgets = &mut track.visuals_mut().widgets;
+    for handle in [&mut widgets.hovered, &mut widgets.active] {
+        handle.bg_fill = Color32::WHITE;
+        handle.fg_stroke.color = Color32::WHITE;
+    }
+    let response = place_slider(&mut track, rect, slider, "Playback position");
     // The slider senses drags. Also register clicks so egui supplies
     // the pointer position for a press and release in the same frame.
     let _ = response.interact(egui::Sense::click());
@@ -588,6 +596,46 @@ mod tests {
         frame(vec![key(Key::Tab)]);
         assert!(frame(vec![key(Key::ArrowUp)]).top() < initial.top());
         assert_eq!(frame(vec![key(Key::Enter)]), initial);
+    }
+
+    #[test]
+    fn playhead_stays_solid_white_on_hover_and_drag() {
+        let context = egui::Context::default();
+        crate::desktop::configure(&context);
+        let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(520.0, 78.0));
+        let center = bounds.center_bottom() - vec2(0.0, 19.0);
+        let paint = |events| {
+            let frame = context.run_ui(
+                RawInput {
+                    events,
+                    ..RawInput::default()
+                },
+                |ui| {
+                    panel_surface(ui, bounds, None);
+                    timeline(ui, bounds, Some(50.0), Some(100.0), false);
+                },
+            );
+            let colors = frame
+                .shapes
+                .iter()
+                .find_map(|paint| match &paint.shape {
+                    Shape::Rect(handle) if handle.rect.width() < handle.rect.height() => {
+                        Some((handle.fill, handle.stroke.color))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            frame.drop_without_applying_deltas();
+            colors
+        };
+        paint(vec![]);
+        for event in [
+            Event::PointerMoved(center),
+            button(center, true),
+            Event::PointerMoved(center + vec2(40.0, 0.0)),
+        ] {
+            assert_eq!(paint(vec![event]), (Color32::WHITE, Color32::WHITE));
+        }
     }
 
     #[test]
