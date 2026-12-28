@@ -6,6 +6,119 @@ use crate::scan::MediaKind;
 use crate::test_support::Fixture;
 
 #[test]
+fn duplicate_totals_group_full_hashes_by_size_and_count_distinct_objects() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let fingerprints = [
+        (10, Some(1)),
+        (10, Some(1)),
+        (10, Some(1)),
+        (20, Some(1)),
+        (20, Some(1)),
+        (10, Some(2)),
+        (10, Some(2)),
+        (10, None),
+        (10, None),
+        (10, Some(3)),
+        (10, Some(1)),
+    ];
+    let mut files: Vec<_> = (1..=11).map(observation).collect();
+    for (file, (size, _)) in files.iter_mut().zip(fingerprints) {
+        file.stamp.size = size;
+    }
+    files[0].stamp.links = Some(2);
+    files[1].stamp = files[0].stamp.clone();
+    files[2].stamp.object = files[0].stamp.object.clone();
+    files[2].volume = "drive B".into();
+    files[5].reliable = false;
+    files[6].reliable = false;
+    files[6].stamp.object = files[5].stamp.object.clone();
+    catalog.merge(&files).unwrap();
+    for (id, (_, digest)) in (1..).zip(fingerprints) {
+        let item = catalog.pending_file(id).unwrap().unwrap();
+        let fingerprint = Fingerprint {
+            sample: [42; 16],
+            digest: digest.map(|byte| [byte; 32]),
+        };
+        assert!(catalog.record_fingerprint(&item, &fingerprint).unwrap());
+    }
+    catalog
+        .db
+        .execute_batch(
+            "DELETE FROM eligible WHERE id IN (6,7);
+             UPDATE files SET missing=1 WHERE id=11;",
+        )
+        .unwrap();
+
+    assert_eq!(
+        catalog.duplicate_totals(None).unwrap(),
+        DuplicateTotals {
+            extra_files: 4,
+            duplicated: 40,
+            recoverable: 30,
+        }
+    );
+    let token = catalog.current(1).unwrap().unwrap();
+    let group = catalog.copy_group(token).unwrap().unwrap();
+    assert_eq!(
+        catalog.duplicate_totals(Some(group)).unwrap(),
+        DuplicateTotals {
+            extra_files: 2,
+            duplicated: 10,
+            recoverable: 10,
+        }
+    );
+}
+
+#[test]
+fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
+    let dir = Fixture::new();
+    let excluded = dir.0.join("private");
+    let partial = dir.0.join("partly-accessible");
+    let offline = dir.0.join("offline");
+    fs::create_dir(&excluded).unwrap();
+    let mut files: Vec<_> = (1..=6).map(observation).collect();
+    for (file, path) in files.iter_mut().zip([
+        partial.join("first.jpg"),
+        excluded.join("first-link.jpg"),
+        partial.join("second.jpg"),
+        excluded.join("second-link.jpg"),
+        dir.0.join("independent.jpg"),
+        offline.join("copy.jpg"),
+    ]) {
+        file.path = path;
+        file.stamp.size = 10;
+    }
+    files[0].stamp.links = Some(2);
+    files[1].stamp = files[0].stamp.clone();
+    files[2].stamp.links = Some(2);
+    files[3].stamp = files[2].stamp.clone();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.merge(&files).unwrap();
+    catalog
+        .db
+        .execute(
+            "UPDATE files SET sample=zeroblob(16),digest=zeroblob(32)",
+            [],
+        )
+        .unwrap();
+    catalog.withdraw(&offline).unwrap();
+    assert_eq!(catalog.duplicate_totals(None).unwrap().recoverable, 20);
+
+    catalog.add(&[excluded], true).unwrap();
+    assert_eq!(
+        catalog.duplicate_totals(None).unwrap(),
+        DuplicateTotals {
+            extra_files: 3,
+            duplicated: 30,
+            recoverable: 10,
+        }
+    );
+    catalog.withdraw(&partial).unwrap();
+    assert_eq!(catalog.duplicate_totals(None).unwrap().recoverable, 0);
+}
+
+#[test]
 fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -993,6 +1106,7 @@ fn large_index_uses_ordered_lookups() {
         .copy_group(catalog.current(1).unwrap().unwrap())
         .unwrap()
         .unwrap();
+    check_duplicate_totals(&catalog, group);
     for backwards in [false, true] {
         let peers = catalog.peers(group, 25_000, 40_000, 32, backwards).unwrap();
         assert_eq!(peers.len(), 32);
@@ -1052,6 +1166,23 @@ fn large_index_uses_ordered_lookups() {
             .any(|step| step.contains("SEARCH f USING INDEX by_digest"))
     );
     assert!(!plan.iter().any(|step| step.starts_with("SCAN f ")));
+}
+
+fn check_duplicate_totals(catalog: &Catalog, group: CopyGroup) {
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let expected = DuplicateTotals {
+        extra_files: 49_999,
+        duplicated: 49_999,
+        recoverable: 49_999,
+    };
+    assert_eq!(catalog.duplicate_totals(None).unwrap(), expected);
+    assert_eq!(catalog.duplicate_totals(Some(group)).unwrap(), expected);
+    println!(
+        "Global and group storage totals for 50,000 copies in {:?}",
+        start.elapsed()
+    );
 }
 
 fn check_filtered_lookups(catalog: &Catalog) {

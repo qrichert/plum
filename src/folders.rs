@@ -280,6 +280,18 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 )
                 .wrap(),
             );
+            if let Some(totals) = state.duplicate_totals {
+                let files = if totals.extra_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                crate::copies::show_totals(
+                    ui,
+                    totals,
+                    &format!("{} extra {files}", totals.extra_files),
+                );
+            }
             if progress.waiting > 0 {
                 ui.add(
                     egui::Label::new(format!("Files waiting for access · {}", progress.waiting))
@@ -851,6 +863,30 @@ mod tests {
             click(&state, false, "Resume"),
             Some(Command::HashPause(false))
         ));
+    }
+
+    #[test]
+    fn folders_show_known_duplicate_totals_and_the_latest_scan_estimate() {
+        let state = Snapshot {
+            duplicate_totals: Some(crate::catalog::DuplicateTotals {
+                extra_files: 3,
+                duplicated: 2_500_000,
+                recoverable: 1_200_000,
+            }),
+            ..Snapshot::default()
+        };
+        let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(command.is_none());
+        assert!(has_text(
+            &frame,
+            "Includes known files in unchecked folders."
+        ));
+        assert!(has_text(&frame, "3 extra files · 2.5 MB duplicated"));
+        assert!(has_text(
+            &frame,
+            "≈ 1.2 MB recoverable · Available files in checked folders, last scan"
+        ));
+        frame.drop_without_applying_deltas();
     }
 
     #[test]

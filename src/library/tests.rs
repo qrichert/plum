@@ -1519,6 +1519,42 @@ fn act(worker: &mut Worker, action: Action) {
 }
 
 #[test]
+fn folders_count_unchecked_matches_but_require_a_scan_for_recoverable_bytes() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    finish_hashing(&mut worker);
+    let known = DuplicateTotals {
+        extra_files: 1,
+        duplicated: 4,
+        recoverable: 0,
+    };
+    assert_eq!(worker.state.duplicate_totals, Some(known));
+    let unchecked = worker
+        .state
+        .sources
+        .iter()
+        .find(|(source, _)| !source.enabled)
+        .unwrap()
+        .0
+        .id;
+    worker.handle(Command::Toggle(unchecked, true)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.duplicate_totals.is_none());
+    finish(&mut worker);
+    assert_eq!(
+        worker.state.duplicate_totals,
+        Some(DuplicateTotals {
+            recoverable: 4,
+            ..known
+        })
+    );
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.duplicate_totals.is_none());
+}
+
+#[test]
 fn unchecked_copies_are_hashed_without_discovering_more_files() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);
@@ -1993,10 +2029,13 @@ fn copy_pages_have_no_gaps_and_only_visible_rows_can_be_revealed() {
     let first = worker.state.copies.clone().unwrap();
     assert!(first.next && !first.previous);
     assert_eq!(first.rows.len(), PAGE_SIZE);
+    assert_eq!(first.totals.extra_files, PAGE_SIZE + 1);
+    assert_eq!(first.totals.duplicated, (PAGE_SIZE as u64 + 1) * 8);
     worker.show_copies(origin, CopyDirection::Next).unwrap();
     let last = worker.state.copies.as_ref().unwrap();
     assert!(last.previous && !last.next);
     assert_eq!(last.rows.len(), 1);
+    assert_eq!(last.totals, first.totals);
     assert!(
         first
             .rows

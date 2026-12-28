@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encode, is_link};
 use crate::scan::{Source, media_kind, selected};
 
-pub use copies::{CopyGroup, IndexedFile};
+pub use copies::{CopyGroup, DuplicateTotals, IndexedFile};
 pub use review::{ReviewFilters, Saved, Sort, Token, format_size};
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 

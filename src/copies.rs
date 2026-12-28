@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::FileAction;
-use crate::catalog::Token;
+use crate::catalog::{DuplicateTotals, Token, format_size};
 use crate::external::Launcher;
 use crate::library::{Command, CopyDirection, CopyMarker, CopyRow, Snapshot};
 use crate::review::Decision;
@@ -96,6 +96,23 @@ pub fn show(
     }
 }
 
+pub fn show_totals(ui: &mut Ui, totals: DuplicateTotals, count: &str) {
+    ui.add(
+        egui::Label::new(format!(
+            "{count} · {} duplicated",
+            format_size(totals.duplicated)
+        ))
+        .wrap(),
+    );
+    ui.add(
+        egui::Label::new(format!(
+            "≈ {} recoverable · Available files in checked folders, last scan",
+            format_size(totals.recoverable)
+        ))
+        .wrap(),
+    );
+}
+
 fn copy_list(
     ui: &mut Ui,
     state: &Snapshot,
@@ -140,6 +157,11 @@ fn copy_list(
         ui.label("Loading copies…");
         return command;
     };
+    show_totals(
+        ui,
+        page.totals,
+        &format!("{} matching paths", page.totals.extra_files + 1),
+    );
     if page.previous || page.next {
         ui.horizontal(|ui| {
             for (enabled, label, direction) in [
@@ -333,6 +355,36 @@ mod tests {
             click_in_popup(&state, false, "End copies review"),
             Some(Command::EndCopies)
         ));
+    }
+
+    #[test]
+    fn copies_show_totals_for_the_whole_group_at_minimum_width() {
+        let state = snapshot();
+        let context = egui::Context::default();
+        let size = vec2(430.0, 360.0);
+        let mut launcher = Launcher::new();
+        let mut draw = |ui: &mut Ui| {
+            let viewport = preview(ui, state.current.as_ref().unwrap());
+            assert!(show(ui, viewport, &state, false, &mut launcher).is_none());
+        };
+        Popup::open_id(&context, popup_id());
+        context
+            .run_ui(input(size, vec![]), &mut draw)
+            .drop_without_applying_deltas();
+        let frame = context.run_ui(input(size, vec![]), draw);
+        let copied_path = &state.copies.as_ref().unwrap().rows[1].path;
+        for label in [
+            "68 matching paths · 37.0 MB duplicated",
+            "≈ 1.2 MB recoverable · Available files in checked folders, last scan",
+            "Next page",
+            copied_path.to_str().unwrap(),
+        ] {
+            assert!(frame.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == label
+            )));
+        }
+        frame.drop_without_applying_deltas();
     }
 
     #[test]
@@ -538,6 +590,11 @@ mod tests {
                 origin: origin_token,
                 previous: false,
                 next: true,
+                totals: DuplicateTotals {
+                    extra_files: 67,
+                    duplicated: 37_000_000,
+                    recoverable: 1_200_000,
+                },
                 rows: vec![
                     CopyRow {
                         token: archive.token,

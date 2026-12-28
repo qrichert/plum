@@ -1,6 +1,7 @@
 //! Browse matching paths separately from the ordinary selection.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::{CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, VisitKind, Worker};
 use crate::catalog::{CopyGroup, IndexedFile, Result, Token};
@@ -16,6 +17,18 @@ pub(super) struct CopyReview {
 
 impl Worker {
     pub(super) fn update_copies(&mut self) -> Result<()> {
+        // PERF: Aggregate the whole index only while the totals are
+        // visible. Limit recomputation during hashing, then refresh
+        // immediately on pause or completion.
+        if self.state.page != Page::Folders || self.state.scanning {
+            self.state.duplicate_totals = None;
+        } else if self.state.duplicate_totals.is_none()
+            || !self.state.hashing.active
+            || self.last_totals.elapsed() >= Duration::from_secs(3)
+        {
+            self.state.duplicate_totals = Some(self.catalog.duplicate_totals(None)?);
+            self.last_totals = Instant::now();
+        }
         let current = self.state.current.as_ref().map(|item| item.token);
         let group = match current {
             Some(token) if self.state.page == Page::Review => self.catalog.copy_group(token)?,
@@ -99,6 +112,7 @@ impl Worker {
             });
         }
         self.state.copies = Some(CopyPage {
+            totals: self.catalog.duplicate_totals(Some(group))?,
             origin,
             rows,
             previous: if backwards { more } else { after > 0 },

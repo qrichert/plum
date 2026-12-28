@@ -19,6 +19,13 @@ pub struct CopyGroup {
     digest: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DuplicateTotals {
+    pub extra_files: usize,
+    pub duplicated: u64,
+    pub recoverable: u64,
+}
+
 impl CopyGroup {
     pub fn contains_same_content(self, other: Self) -> bool {
         self.size == other.size && self.digest == other.digest
@@ -56,6 +63,50 @@ impl Catalog {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    /// Count all matching names but charge storage once per object.
+    /// Two hard links and a separate copy add two names and one
+    /// file's worth of duplicated bytes.
+    pub fn duplicate_totals(&self, group: Option<CopyGroup>) -> Result<DuplicateTotals> {
+        // PERF: Restrict the popup to one indexed digest before
+        // grouping. Never limit the totals to the visible page.
+        let filter = if group.is_some() {
+            "AND f.size=?1 AND f.digest=?2"
+        } else {
+            ""
+        };
+        // One accessible object must survive. Prefer keeping one
+        // whose other links are outside the verified selection, since
+        // deleting the visible names alone cannot free that space.
+        let mut query = self.db.prepare_cached(&format!(
+            "WITH objects AS (
+                SELECT f.size, f.digest, COUNT(*) AS names, COUNT(e.id) AS available,
+                       MAX(f.links) AS links
+                FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
+                WHERE f.digest IS NOT NULL {filter}
+                GROUP BY f.size,f.digest,f.volume,f.object,
+                         CASE WHEN f.reliable=0 OR f.object IS NULL THEN f.id END
+            ), groups AS (
+                SELECT size, SUM(names)-1 AS extra, COUNT(*)-1 AS duplicated,
+                       MAX(0, MIN(COUNT(*) FILTER (WHERE available>0)-1,
+                           COUNT(*) FILTER (WHERE available=names AND links<=names))) AS recoverable
+                FROM objects GROUP BY size,digest HAVING SUM(names)>1
+            )
+            SELECT COALESCE(SUM(extra),0), COALESCE(SUM(size*duplicated),0),
+                   COALESCE(SUM(size*recoverable),0) FROM groups"
+        ))?;
+        let read = |row: &Row<'_>| {
+            Ok(DuplicateTotals {
+                extra_files: row.get(0)?,
+                duplicated: row.get(1)?,
+                recoverable: row.get(2)?,
+            })
+        };
+        Ok(match group {
+            Some(group) => query.query_row(params![group.size, group.digest], read)?,
+            None => query.query_row([], read)?,
+        })
     }
 
     /// Start with the visible file and a bounded set of its peers.

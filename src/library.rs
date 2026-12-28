@@ -14,7 +14,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, Result, ReviewFilters, Saved, Selection, Sort, Token, Totals, Warnings,
+    Catalog, DuplicateTotals, Result, ReviewFilters, Saved, Selection, Sort, Token, Totals,
+    Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -79,6 +80,7 @@ pub struct Snapshot {
     pub copy_marker: CopyMarker,
     pub copies: Option<CopyPage>,
     pub hashing: HashProgress,
+    pub duplicate_totals: Option<DuplicateTotals>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +127,7 @@ pub struct HashProgress {
 
 #[derive(Clone, Debug)]
 pub struct CopyPage {
+    pub totals: DuplicateTotals,
     pub origin: Token,
     pub rows: Vec<CopyRow>,
     pub previous: bool,
@@ -279,6 +282,7 @@ struct Worker {
     pass: Option<i64>,
     hashing: Hashing,
     new_duplicates: bool,
+    last_totals: Instant,
     copy_review: Option<CopyReview>,
     check: Option<Check>,
     verifier: Option<SyncSender<Verifier>>,
@@ -312,6 +316,7 @@ impl Worker {
             pass: None,
             hashing: Hashing::new(),
             new_duplicates: false,
+            last_totals: Instant::now(),
             copy_review: None,
             check: None,
             verifier: None,
