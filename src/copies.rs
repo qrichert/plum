@@ -87,16 +87,18 @@ pub fn show(
         return None;
     }
     let opening = marker.clicked() && !was_open;
+    let gap = 4.0;
+    let space_above = marker.rect.top() - gap - ui.ctx().content_rect().top();
     let response = Popup::from_toggle_button_response(&marker)
         .id(popup_id())
         .accessible_name("Identical copies")
         .align(egui::RectAlign::TOP_END)
-        .gap(4.0)
+        .gap(gap)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_width((viewport.width() - 64.0).min(440.0));
             ui.push_id((item.token.id, item.token.revision), |ui| {
-                copy_list(ui, state, item, opening, busy, launcher)
+                copy_list(ui, state, item, opening, busy, launcher, space_above)
             })
             .inner
         });
@@ -138,6 +140,7 @@ fn copy_list(
     opening: bool,
     busy: bool,
     launcher: &mut Launcher,
+    space_above: f32,
 ) -> Option<Command> {
     let origin = item.token;
     let page = state
@@ -153,6 +156,12 @@ fn copy_list(
             })
             .inner;
     }
+    // The popup remembers the height of the loading message. Give
+    // it the full space above the badge on each pass so the list can
+    // use whatever remains after the wrapped controls and totals.
+    let previous_height = ui.max_rect().height();
+    let margins = egui::Frame::popup(ui.style()).total_margin().sum();
+    ui.set_max_height((space_above - margins.y).max(0.0));
     let mut command = copy_actions(ui, state, origin, page, busy);
     let Some(page) = page else {
         ui.label("Loading copies…");
@@ -184,9 +193,13 @@ fn copy_list(
     }
 
     ui.separator();
+    // At minimum window height let the popup shift down to fit two
+    // matches and their Reveal buttons. Keep the header on screen.
+    let header = ui.cursor().top() - ui.max_rect().top();
+    let remaining = ui.ctx().content_rect().height() - margins.y - header;
     egui::ScrollArea::vertical()
         .id_salt(page.rows.first().map(|row| row.token.id))
-        .max_height((ui.ctx().content_rect().height() * 0.43).min(320.0))
+        .min_scrolled_height(remaining.clamp(0.0, 150.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (index, row) in page.rows.iter().enumerate() {
@@ -204,6 +217,15 @@ fn copy_list(
                 });
             }
         });
+    // Egui anchors the top using the previous height. Reposition
+    // before painting so freshly loaded rows never cover the badge.
+    if command.is_none()
+        && !ui.is_sizing_pass()
+        && (ui.min_rect().height() - previous_height).abs() >= 1.0
+    {
+        ui.ctx()
+            .request_discard("Anchor resized copies above the badge");
+    }
     command
 }
 
@@ -614,6 +636,70 @@ mod tests {
             click_in_popup(&state, false, "Cancel"),
             Some(Command::Copies(token, CopyDirection::First)) if token == origin
         ));
+    }
+
+    #[test]
+    fn duplicate_list_grows_after_loading_and_tracks_window_height() {
+        let mut state = snapshot();
+        let mut page = state.copies.take().unwrap();
+        let template = page.rows[1].clone();
+        page.rows = (1..=32)
+            .map(|index| {
+                let mut row = template.clone();
+                row.token.id = index + 10;
+                row.path = format!("Photos/trip/duplicate-{index}.jpg").into();
+                row
+            })
+            .collect();
+        let context = egui::Context::default();
+        Popup::open_id(&context, popup_id());
+        let draw = |state: &Snapshot, height| {
+            let size = vec2(900.0, height);
+            let mut launcher = Launcher::new();
+            let mut render = |ui: &mut Ui| {
+                let viewport = preview(ui, state.current.as_ref().unwrap());
+                assert!(show(ui, viewport, state, false, &mut launcher).is_none());
+            };
+            if state.copies.is_none() {
+                context
+                    .run_ui(input(size, vec![]), &mut render)
+                    .drop_without_applying_deltas();
+            }
+            let mut frame = context.run_ui(input(size, vec![]), render);
+            frame.textures_delta.clear();
+            let popup = context.memory(|memory| memory.area_rect(popup_id()).unwrap());
+            let mut visible = 0;
+            let mut actions = false;
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let label = text.galley.text();
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    if label.starts_with("Photos/trip/") && shape.clip_rect.contains_rect(rect) {
+                        assert!(popup.expand(1.0).contains_rect(rect), "{popup:?} {rect:?}");
+                        visible += 1;
+                    }
+                    if label == "Review copies next" {
+                        actions = shape.clip_rect.contains_rect(rect) && popup.contains_rect(rect);
+                    }
+                    if label == "67 duplicates" {
+                        assert!(popup.bottom() <= rect.top(), "{popup:?} overlaps {rect:?}");
+                    }
+                }
+            }
+            assert!(actions && popup.top() >= 0.0, "{popup:?}");
+            (visible, popup.size())
+        };
+        draw(&state, 620.0);
+        state.copies = Some(page);
+        let (small, size) = draw(&state, 620.0);
+        let (large, tall) = draw(&state, 1080.0);
+        assert!(small > 0 && large > small, "{small} -> {large}");
+        assert!((size.x - tall.x).abs() < 1.0);
+        assert_eq!(draw(&state, 620.0).0, small);
+        state.copies.as_mut().unwrap().rows.truncate(1);
+        let (one, compact) = draw(&state, 1080.0);
+        assert_eq!(one, 1);
+        assert!(compact.y < size.y);
     }
 
     #[test]
