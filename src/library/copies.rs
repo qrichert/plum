@@ -212,10 +212,8 @@ impl Worker {
 
     fn can_reject_copy(&self, item: &IndexedFile, sources: &[Source]) -> Result<bool> {
         Ok(matches!(item.token.decision(), None | Some(Decision::Skip))
-            && item.file.reliable
             && item.file.stamp.links == Some(1)
-            && self.catalog.in_selection(item.token.id)?
-            && super::trash::verified_file(item, sources).is_ok())
+            && self.can_mark_copy(item, sources)?)
     }
 
     fn verify_current_copy(
@@ -238,13 +236,21 @@ impl Worker {
             }
             return Err("The current file is protected. Only undecided or skipped files with a verified identity and one link can be deleted together.".into());
         }
-        if self.catalog.in_selection(origin.id)?
-            && item.file.reliable
-            && super::trash::verified_file(&item, sources).is_ok()
-        {
+        if self.can_mark_copy(&item, sources)? {
             return Ok(());
         }
-        Err("The file to keep must be available in a checked folder. Refresh to try again.".into())
+        Err("Plum can’t verify the file to keep in a checked folder.".into())
+    }
+
+    fn can_mark_copy(&self, item: &IndexedFile, sources: &[Source]) -> Result<bool> {
+        // An identical replacement on a portable drive could inherit
+        // a reversible mark. Physical Trash still needs stable IDs.
+        let file = &item.file;
+        Ok(file.can_resume_exact_match()
+            && self.catalog.in_selection(item.token.id)?
+            && !scan::in_trash(file)
+            && scan::can_pin(&file.path, sources, scan::Purpose::Preview)
+            && file.open_verified().is_ok())
     }
 
     pub(super) fn reveal_copy(

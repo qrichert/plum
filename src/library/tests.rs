@@ -3205,7 +3205,7 @@ fn delete_others_rejects_pending_matches_across_pages_and_keeps_prior_decisions(
         media(&dir, &format!("{index}.jpg"), 8);
     }
     let next = media(&dir, "next.jpg", 3);
-    if !next.reliable {
+    if !next.can_resume_exact_match() {
         return;
     }
     let mut worker = start_review(&dir);
@@ -3280,7 +3280,7 @@ fn delete_all_marks_the_current_file_and_skipped_peers_but_preserves_protected_c
     let kept = media(&dir, "main/a-kept.jpg", 4);
     let skipped = media(&dir, "main/b-skipped.jpg", 4);
     let current = media(&dir, "main/c-current.jpg", 4);
-    if !current.reliable {
+    if !current.can_resume_exact_match() {
         return;
     }
     worker.handle(Command::Sort(Sort::Path)).unwrap();
@@ -3327,7 +3327,10 @@ fn delete_all_marks_the_current_file_and_skipped_peers_but_preserves_protected_c
 fn delete_all_can_mark_the_current_file_when_every_peer_is_protected() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);
-    if !Observation::read(path(&worker)).unwrap().reliable {
+    if !Observation::read(path(&worker))
+        .unwrap()
+        .can_resume_exact_match()
+    {
         return;
     }
     finish_hashing(&mut worker);
@@ -3380,7 +3383,7 @@ fn copy_actions_require_the_same_confirmation_and_all_files_to_still_match() {
         (CopyAction::DeleteAll, true),
     ] {
         let dir = Fixture::new();
-        if !media(&dir, "a.jpg", 4).reliable {
+        if !media(&dir, "a.jpg", 4).can_resume_exact_match() {
             return;
         }
         media(&dir, "b.jpg", 4);
