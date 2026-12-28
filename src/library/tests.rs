@@ -337,13 +337,16 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
     worker
         .handle(Command::Select(Selection::All, true))
         .unwrap();
-    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker
+        .handle(Command::SavedWindow(PAGE_SIZE - 1..PAGE_SIZE + 1))
+        .unwrap();
     worker.update_snapshot().unwrap();
-    let last = worker.state.rows[0].clone();
+    let last = worker.state.rows[1].clone();
     worker.handle(Command::Inspect).unwrap();
     worker.handle(Command::CloseInspection).unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.offset, PAGE_SIZE);
+    assert_eq!(worker.state.offset, PAGE_SIZE - 1);
+    assert_eq!(worker.state.rows.len(), 2);
     worker.handle(Command::Inspect).unwrap();
     finish_inspection(&mut worker);
     assert_eq!(worker.state.offset, 0);
@@ -367,7 +370,9 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
             ))
             .is_err()
     );
-    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker
+        .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+        .unwrap();
     worker.update_snapshot().unwrap();
     worker
         .handle(Command::Reset(last.token, last.file.path))
@@ -1823,7 +1828,9 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     assert_eq!(worker.state.skipped, 0);
     assert_eq!(worker.state.saved_bytes, total_bytes);
     assert!(worker.state.has_more);
-    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker
+        .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+        .unwrap();
     worker.update_snapshot().unwrap();
     assert!(!worker.state.has_more);
     assert_eq!(worker.state.rows.len(), 1);
@@ -1861,7 +1868,9 @@ fn kept_and_deleted_sizes_cover_every_page_regardless_of_filters() {
         worker.handle(Command::Show(page)).unwrap();
         worker.update_snapshot().unwrap();
         assert_eq!(worker.state.saved_bytes, total_bytes);
-        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker
+            .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+            .unwrap();
         worker.update_snapshot().unwrap();
         assert_eq!(worker.state.rows.len(), 1);
         assert_eq!(worker.state.saved_bytes, total_bytes);
@@ -1923,7 +1932,9 @@ fn unskip_selected_spans_pages_and_can_undo_each_available_file() {
     };
     let first = worker.state.rows[0].token;
     select(&mut worker, 0);
-    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker
+        .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+        .unwrap();
     worker.update_snapshot().unwrap();
     let second = worker.state.rows[0].token;
     assert!(worker.state.rows[0].available);
@@ -2112,6 +2123,70 @@ fn refreshing_respects_new_exclusions_while_preserving_the_other_file() {
 }
 
 #[test]
+fn saved_windows_overlap_preserve_selection_and_backfill_after_removal() {
+    let dir = Fixture::new();
+    for index in 0..5 {
+        media(&dir, &format!("{index}.jpg"), index + 1);
+    }
+    let mut worker = start_review(&dir);
+    for _ in 0..5 {
+        decide(&mut worker, Decision::Keep);
+    }
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    let tokens: Vec<_> = worker.state.rows.iter().map(|row| row.token).collect();
+    worker.handle(Command::SavedWindow(0..3)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rows.len(), 3);
+    assert!(worker.state.has_more);
+    let first = &worker.state.rows[0];
+    worker
+        .handle(Command::Saved(SavedAction::File(
+            first.token,
+            first.file.path.clone(),
+            true,
+        )))
+        .unwrap();
+
+    worker.handle(Command::SavedWindow(2..5)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.offset, 2);
+    assert!(
+        worker
+            .state
+            .rows
+            .iter()
+            .map(|row| row.token)
+            .eq(tokens[2..].iter().copied())
+    );
+    assert_eq!(worker.state.saved_selected, 1);
+    assert!(!worker.state.has_more);
+
+    worker.handle(Command::SavedWindow(4..7)).unwrap();
+    worker.update_snapshot().unwrap();
+    let last = &worker.state.rows[0];
+    worker
+        .handle(Command::Reset(last.token, last.file.path.clone()))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.offset, 1);
+    assert!(
+        worker
+            .state
+            .rows
+            .iter()
+            .map(|row| row.token)
+            .eq(tokens[1..4].iter().copied())
+    );
+    assert!(!worker.state.has_more);
+
+    worker.handle(Command::SavedWindow(0..3)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.rows[0].selected);
+    assert_eq!(worker.state.saved_selected, 1);
+}
+
+#[test]
 fn kept_selection_spans_pages_and_can_be_adjusted_before_returning_files() {
     let dir = Fixture::new();
     for index in 0..=PAGE_SIZE {
@@ -2131,7 +2206,9 @@ fn kept_selection_spans_pages_and_can_be_adjusted_before_returning_files() {
             dir.0.clone(),
         )))
         .unwrap();
-    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker
+        .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+        .unwrap();
     worker.handle(Command::GridView(true)).unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.saved_selected, PAGE_SIZE + 1);
@@ -2231,7 +2308,9 @@ fn saved_select_only_replaces_selection_across_pages_without_losing_it_on_stale_
             _ => worker.state.saved_selected,
         };
         worker.handle(only(&first)).unwrap();
-        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker
+            .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+            .unwrap();
         worker.update_snapshot().unwrap();
         let last = worker.state.rows[0].clone();
         let add = if page == Page::Rejected {
@@ -2247,7 +2326,7 @@ fn saved_select_only_replaces_selection_across_pages_without_losing_it_on_stale_
         assert_eq!(selected(&worker), 2);
 
         worker.handle(only(&last)).unwrap();
-        worker.handle(Command::Offset(0)).unwrap();
+        worker.handle(Command::SavedWindow(0..PAGE_SIZE)).unwrap();
         worker.update_snapshot().unwrap();
         assert_eq!(selected(&worker), 1);
         assert!(!worker.state.rows[0].selected);
@@ -2360,7 +2439,9 @@ fn saved_path_export_uses_the_whole_tab_order_despite_a_selection() {
             Command::Saved(SavedAction::File(row.token, row.file.path, true))
         };
         worker.handle(select).unwrap();
-        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker
+            .handle(Command::SavedWindow(PAGE_SIZE..PAGE_SIZE * 2))
+            .unwrap();
         worker.update_snapshot().unwrap();
         assert_eq!(worker.state.rows.len(), 1);
         assert_eq!(worker.state.rows[0].file.path, other.path);

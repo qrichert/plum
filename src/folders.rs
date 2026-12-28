@@ -15,6 +15,7 @@ use crate::scan::{Source, Status};
 mod filters;
 mod grid;
 mod rejected;
+mod scroll;
 
 pub use filters::is_open as filters_open;
 pub use grid::Grid;
@@ -700,9 +701,7 @@ fn saved_files(
 ) {
     saved_toolbar(ui, state, busy, command);
     if state.rows.is_empty() {
-        let empty = if state.offset > 0 {
-            "No files on this page."
-        } else if state.page == Page::Rejected {
+        let empty = if state.page == Page::Rejected {
             "No deleted files yet."
         } else if state.page == Page::Skipped {
             "No skipped files yet."
@@ -714,15 +713,10 @@ fn saved_files(
     }
     let inspecting = state.inspection.is_some();
     let tiled = state.grid_view;
-    let scroll = ScrollArea::vertical().id_salt((
-        "saved files",
-        state.page,
-        state.offset,
-        inspecting,
-        tiled,
-    ));
-    scroll.auto_shrink([false, false]).show(ui, |ui| {
-        if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
+    let request = scroll::show(ui, state, |ui, tops| {
+        if state.offset == 0
+            && let Some(Inspection::Ready { warnings, .. }) = state.inspection
+        {
             rejected::warnings(ui, warnings);
         }
         // Deleted has no folder totals or selection during a scan.
@@ -760,6 +754,7 @@ fn saved_files(
                     needed += 185.0 + ui.spacing().item_spacing.x;
                 }
                 for line in group.chunks(columns) {
+                    tops.extend(std::iter::repeat_n(ui.cursor().top(), line.len()));
                     ui.columns(columns, |cells| {
                         for (cell, row) in cells.iter_mut().zip(line) {
                             saved_row(cell, row, state, busy, launcher, Some(grid), command);
@@ -768,11 +763,15 @@ fn saved_files(
                 }
             } else {
                 for row in group {
+                    tops.push(ui.cursor().top());
                     saved_row(ui, row, state, busy, launcher, None, command);
                 }
             }
         }
     });
+    if !busy && command.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
+        *command = request;
+    }
 }
 
 fn drive_heading(ui: &mut Ui, row: &Saved, inspecting: bool) {
@@ -810,7 +809,6 @@ fn drive_heading(ui: &mut Ui, row: &Saved, inspecting: bool) {
 }
 
 fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
-    let paged = state.offset > 0 || state.has_more;
     ui.horizontal_wrapped(|ui| {
         if !matches!(
             state.inspection,
@@ -854,31 +852,6 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
                 .color(SECONDARY),
             );
         }
-        if !paged {
-            return;
-        }
-        if ui
-            .add_ready(busy, state.offset > 0, Button::new("Previous"))
-            .clicked()
-        {
-            *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
-        }
-        if ui
-            .add_ready(busy, state.has_more, Button::new("Next"))
-            .clicked()
-        {
-            *command = Some(Command::Offset(state.offset + PAGE_SIZE));
-        }
-        if !state.rows.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "{}–{}",
-                    state.offset + 1,
-                    state.offset + state.rows.len()
-                ))
-                .color(SECONDARY),
-            );
-        }
     });
 }
 
@@ -891,9 +864,10 @@ fn saved_row(
     grid: Option<&mut Grid>,
     command: &mut Option<Command>,
 ) {
-    // Bind a press and release to the same decision even
-    // when a scan reorders the visible rows.
-    ui.push_id((row.token.id, row.token.revision, &row.file.path), |ui| {
+    // Keep focus on the same file when earlier rows leave the
+    // window. A replacement must never inherit an ongoing press.
+    let id = ui.make_persistent_id((row.token.id, row.token.revision, &row.file.path));
+    ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
         if let Some(grid) = grid {
             grid.card(ui, row, state, busy, launcher, command);
             return;
@@ -1445,7 +1419,7 @@ mod tests {
             let frame = context.run_ui(input, |ui| {
                 show_list(ui, &state, busy, &mut Launcher::new());
             });
-            let labels = ["Review", "Refresh", "List", "Grid", "Next", "Previous"].map(|label| {
+            let labels = ["Review", "Refresh", "List", "Grid", "Export paths…"].map(|label| {
                 frame
                     .shapes
                     .iter()
@@ -1466,7 +1440,7 @@ mod tests {
         assert_eq!(toolbar(0.2, true), ready);
         let waiting = toolbar(0.3, true);
         assert!(waiting[0].1 < ready[0].1);
-        assert_eq!(waiting[5], ready[5]);
+        assert_eq!(waiting[4], ready[4]);
         assert_eq!(toolbar(0.4, false), ready);
         assert!(click(&state, true, "Grid").is_none());
     }
@@ -1751,6 +1725,140 @@ mod tests {
                 Some(Command::GridView(false))
             ));
             assert!(click(&state, false, "Grid").is_none());
+        }
+    }
+
+    #[test]
+    fn saved_tabs_and_inspection_load_more_without_paging_buttons() {
+        for (page, inspection) in [
+            (Page::Kept, None),
+            (Page::Skipped, None),
+            (Page::Rejected, None),
+            (Page::Rejected, Some(ready(1))),
+        ] {
+            let mut state = if page == Page::Rejected {
+                rejected_selection()
+            } else {
+                kept_selection_fixture()
+            };
+            state.page = page;
+            state.inspection = inspection;
+            state.has_more = true;
+            state.rows[0].available = false;
+            for grid in [false, true] {
+                state.grid_view = grid;
+                let context = egui::Context::default();
+                let (frame, command) = draw(&context, &state, vec![]);
+                let buttons = has_text(&frame, "Previous") || has_text(&frame, "Next");
+                frame.drop_without_applying_deltas();
+                assert!(!buttons);
+                assert!(
+                    matches!(command, Some(Command::SavedWindow(range)) if range.start == 0 && range.end > 1)
+                );
+                let frame = context.run_ui(input(vec![]), |ui| {
+                    assert!(
+                        show_list(ui, &state, true, &mut Launcher::new())
+                            .1
+                            .is_none()
+                    );
+                });
+                frame.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_scroll_preserves_visible_files_across_forward_and_backward_loads() {
+        for grid in [false, true] {
+            let mut state = kept_selection_fixture();
+            let template = state.rows.pop().unwrap();
+            let rows: Vec<_> = (0..121)
+                .map(|id| {
+                    let mut row = template.clone();
+                    row.token.id = id;
+                    let folder = if id < 7 { "First" } else { "Second" };
+                    row.file.path = format!("Photos/{folder}/file{id}.jpg").into();
+                    row
+                })
+                .collect();
+            state.grid_view = grid;
+            state.rows = rows[..PAGE_SIZE].to_vec();
+            state.has_more = true;
+            let context = egui::Context::default();
+            let frame = |state: &Snapshot, delta: f32| {
+                let mut command = None;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 620.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(egui::pos2(350.0, 380.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, delta),
+                            // Start a trackpad gesture so wheel smoothing
+                            // cannot move the view during the comparison.
+                            phase: if delta == 0.0 {
+                                egui::TouchPhase::Start
+                            } else {
+                                egui::TouchPhase::Move
+                            },
+                            source: egui::MouseWheelSource::Trackpad,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let output = context.run_ui(input, |ui| {
+                    command = show_list(ui, state, false, &mut Launcher::new()).1;
+                });
+                let visible = output
+                    .shapes
+                    .iter()
+                    .filter_map(|paint| match &paint.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.text().contains("file")
+                                && text.galley.text().contains(".jpg")
+                                && paint.clip_rect.contains(text.pos) =>
+                        {
+                            Some((text.galley.text().to_owned(), text.pos))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                output.drop_without_applying_deltas();
+                (visible, command)
+            };
+            frame(&state, 0.0);
+            for direction in [-1.0, 1.0] {
+                let mut reached_end = false;
+                for _ in 0..60 {
+                    let (_, command) = frame(&state, direction * 360.0);
+                    if let Some(Command::SavedWindow(range)) = command {
+                        let before = frame(&state, 0.0).0;
+                        assert_ne!(before, []);
+                        assert!(range.len() < rows.len());
+                        state.offset = range.start;
+                        state.has_more = range.end < rows.len();
+                        state.rows = rows[range.start..range.end.min(rows.len())].to_vec();
+                        let (after, _) = frame(&state, 0.0);
+                        // Egui rounds the scroll origin to whole pixels.
+                        assert_eq!(before.len(), after.len());
+                        for ((file, position), (name, current)) in before.iter().zip(&after) {
+                            assert_eq!(file, name);
+                            assert!(
+                                position.distance(*current) <= 1.0,
+                                "{file}: {position:?} -> {current:?}"
+                            );
+                        }
+                    }
+                    if (direction < 0.0 && !state.has_more)
+                        || (direction > 0.0 && state.offset == 0)
+                    {
+                        reached_end = true;
+                        break;
+                    }
+                }
+                assert!(reached_end, "grid {grid}, direction {direction}");
+            }
         }
     }
 

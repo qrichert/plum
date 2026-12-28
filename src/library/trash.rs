@@ -44,16 +44,10 @@ impl Worker {
             Some(Inspection::Ready { warnings, .. }) => totals.selected + warnings.excluded,
             _ => totals.count,
         };
-        self.state.offset = self
-            .state
-            .offset
-            .min(count.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
-        self.state.rows = self.catalog.rejections(
-            self.state.offset,
-            PAGE_SIZE,
-            self.state.inspection.is_some(),
-        )?;
-        self.state.has_more = self.state.offset + PAGE_SIZE < count;
+        let limit = self.update_saved_window(count);
+        self.state.rows =
+            self.catalog
+                .rejections(self.state.offset, limit, self.state.inspection.is_some())?;
         Ok(())
     }
 
@@ -135,8 +129,7 @@ impl Worker {
             results,
         });
         self.state.inspection = Some(Inspection::Checking { checked: 0, total });
-        self.return_offset = self.state.offset;
-        self.state.offset = 0;
+        self.return_window = std::mem::replace(&mut self.saved_window, 0..PAGE_SIZE);
         Ok(())
     }
 
@@ -203,7 +196,7 @@ impl Worker {
     pub(super) fn close_inspection(&mut self) -> Result<()> {
         if self.state.inspection.take().is_some() {
             self.check = None;
-            self.state.offset = self.return_offset;
+            self.saved_window = self.return_window.clone();
             self.catalog.close_inspection()?;
         }
         Ok(())

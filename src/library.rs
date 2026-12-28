@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{
@@ -222,7 +223,7 @@ pub enum Command {
     },
     Toggle(i64, bool),
     Remove(i64),
-    Offset(usize),
+    SavedWindow(Range<usize>),
     Reset(Token, PathBuf),
     Saved(SavedAction),
     Select(Selection, bool),
@@ -378,7 +379,8 @@ struct Worker {
     copy_review: Option<CopyReview>,
     check: Option<Check>,
     verifier: Option<SyncSender<Verifier>>,
-    return_offset: usize,
+    saved_window: Range<usize>,
+    return_window: Range<usize>,
     inspection_id: u64,
 }
 
@@ -423,7 +425,8 @@ impl Worker {
             copy_review: None,
             check: None,
             verifier: None,
-            return_offset: 0,
+            saved_window: 0..PAGE_SIZE,
+            return_window: 0..PAGE_SIZE,
             inspection_id: 0,
         };
         worker.refresh()?;
@@ -619,7 +622,7 @@ impl Worker {
                     }
                 }
             }
-            Command::Offset(offset) => self.state.offset = offset,
+            Command::SavedWindow(window) => self.set_saved_window(window)?,
             Command::ExportPaths(source, path) => self.export_paths(source, &path)?,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Saved(action) => self.saved_action(action)?,
@@ -710,6 +713,14 @@ impl Worker {
         })
     }
 
+    fn set_saved_window(&mut self, window: Range<usize>) -> Result<()> {
+        if window.is_empty() {
+            return Err("Choose a nonempty range of saved files.".into());
+        }
+        self.saved_window = window;
+        Ok(())
+    }
+
     fn show_page(&mut self, page: Page) -> Result<()> {
         self.clear_selections()?;
         if page == Page::Rejected && self.scan.is_none() {
@@ -719,6 +730,8 @@ impl Worker {
         self.state.rows.clear();
         self.state.saved_bytes = 0;
         self.state.offset = 0;
+        self.state.has_more = false;
+        self.saved_window = 0..PAGE_SIZE;
         if page == Page::Review {
             self.revalidate()?;
         }
@@ -965,15 +978,25 @@ impl Worker {
                 Page::Rejected => (Decision::Delete, counts.rejected),
                 Page::Folders | Page::Review => return Ok(()),
             };
-            self.state.offset = self
-                .state
-                .offset
-                .min(total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+            let limit = self.update_saved_window(total);
             self.state.saved_bytes = self.catalog.saved_bytes(decision)?;
-            self.state.rows = self.catalog.saved(decision, self.state.offset, PAGE_SIZE)?;
-            self.state.has_more = self.state.offset + PAGE_SIZE < total;
+            self.state.rows = self.catalog.saved(decision, self.state.offset, limit)?;
         }
         Ok(())
+    }
+
+    fn update_saved_window(&mut self, total: usize) -> usize {
+        let window = &mut self.saved_window;
+        if window.start >= total {
+            // Backfill the window if its rows disappeared, so there
+            // is still content from which to scroll toward the top.
+            let length = window.len();
+            let start = total.saturating_sub(length);
+            *window = start..start + length;
+        }
+        self.state.offset = window.start;
+        self.state.has_more = window.end < total;
+        window.end.min(total) - window.start
     }
 
     fn review(&mut self, action: Action, target: Option<Token>) -> Result<()> {
