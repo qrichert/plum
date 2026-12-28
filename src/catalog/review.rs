@@ -905,6 +905,12 @@ fn record_change(tx: &Connection, item: Token, decision: Option<Decision>) -> Re
         params![item.id, item.revision, item.mark.value()],
     )?;
     let sequence = tx.last_insert_rowid();
+    // A user decision, even if later undone, takes priority over
+    // evidence still being hashed for a possible move.
+    tx.execute(
+        "UPDATE move_candidates SET decided=1 WHERE file=?1 AND NOT original",
+        [item.id],
+    )?;
     let mark = match decision {
         Some(Decision::Keep) => Mark::Kept,
         Some(Decision::Delete) => Mark::Rejected,
@@ -925,7 +931,7 @@ fn record_change(tx: &Connection, item: Token, decision: Option<Decision>) -> Re
     Ok(())
 }
 
-fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {
+pub(super) fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {
     let updated = db.execute(
         "UPDATE files SET mark=?1 WHERE id=?2 AND revision=?3
         AND mark=?4 AND missing=0",

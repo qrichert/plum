@@ -40,7 +40,10 @@ fn duplicate_totals_group_full_hashes_by_size_and_count_distinct_objects() {
             sample: [42; 16],
             digest: digest.map(|byte| [byte; 32]),
         };
-        assert!(catalog.record_fingerprint(&item, &fingerprint).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(&item, &fingerprint).unwrap(),
+            HashUpdate::Recorded
+        );
     }
     catalog
         .db
@@ -458,7 +461,10 @@ fn inspection_omits_excluded_hard_links_but_keeps_other_unavailable_copies() {
     };
     for id in 1..=3 {
         let item = catalog.pending_file(id).unwrap().unwrap();
-        assert!(catalog.record_fingerprint(&item, &fingerprint).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(&item, &fingerprint).unwrap(),
+            HashUpdate::Recorded
+        );
     }
     catalog.withdraw(&old).unwrap();
     catalog.withdraw(&unchecked).unwrap();
@@ -668,7 +674,10 @@ fn trash_recovery_retires_only_the_interrupted_decision() {
         sample: [1; 16],
         digest: Some([2; 32]),
     };
-    assert!(catalog.record_fingerprint(&interrupted, &hash).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&interrupted, &hash).unwrap(),
+        HashUpdate::Recorded
+    );
     drop(catalog);
 
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -764,21 +773,33 @@ fn trash_total_deducts_a_matching_restore_once_after_full_hashing() {
     catalog.merge(&[elsewhere, other_drive, file]).unwrap();
     for id in [2, 3] {
         let copy = catalog.pending_file(id).unwrap().unwrap();
-        assert!(catalog.record_fingerprint(&copy, &full).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(&copy, &full).unwrap(),
+            HashUpdate::Recorded
+        );
     }
-    assert!(!catalog.record_fingerprint(&original, &full).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&original, &full).unwrap(),
+        HashUpdate::Stale
+    );
     let restored = catalog.pending_file(1).unwrap().unwrap();
     for digest in [None, Some([3; 32])] {
         let hash = Fingerprint {
             sample: full.sample,
             digest,
         };
-        assert!(catalog.record_fingerprint(&restored, &hash).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(&restored, &hash).unwrap(),
+            HashUpdate::Recorded
+        );
         assert_eq!(catalog.trashed_bytes().unwrap(), 37);
     }
     for _ in 0..2 {
         catalog.invalidate_fingerprint(restored.token).unwrap();
-        assert!(catalog.record_fingerprint(&restored, &full).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(&restored, &full).unwrap(),
+            HashUpdate::Recorded
+        );
         assert_eq!(catalog.trashed_bytes().unwrap(), 0);
     }
 }
@@ -852,7 +873,10 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
         sample: [1; 16],
         digest: Some([2; 32]),
     };
-    assert!(!catalog.record_fingerprint(&item, &hash).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&item, &hash).unwrap(),
+        HashUpdate::Stale
+    );
     catalog.merge(&[item.file]).unwrap();
     let restored = catalog.current(item.token.id).unwrap().unwrap();
     assert_ne!(restored.revision, item.token.revision);
@@ -932,7 +956,10 @@ fn a_sample_alone_never_confirms_identical_contents() {
         digest: None,
     };
     for job in [&first, &second] {
-        assert!(catalog.record_fingerprint(job, &partial).unwrap());
+        assert_eq!(
+            catalog.record_fingerprint(job, &partial).unwrap(),
+            HashUpdate::Recorded
+        );
     }
     assert_eq!(catalog.sample_peer(1).unwrap(), Some(2));
     catalog
@@ -941,7 +968,7 @@ fn a_sample_alone_never_confirms_identical_contents() {
     assert_eq!(catalog.counts().unwrap().remaining, 0);
     assert!(catalog.copy_group(first.token).unwrap().is_none());
     for (job, digest) in [(&first, [3; 32]), (&second, [5; 32])] {
-        assert!(
+        assert_eq!(
             catalog
                 .record_fingerprint(
                     job,
@@ -950,7 +977,8 @@ fn a_sample_alone_never_confirms_identical_contents() {
                         digest: Some(digest)
                     }
                 )
-                .unwrap()
+                .unwrap(),
+            HashUpdate::Recorded
         );
     }
     assert!(catalog.copy_group(first.token).unwrap().is_none());
@@ -970,7 +998,10 @@ fn an_offline_match_survives_reopening_and_an_intervening_decision() {
         sample: [1; 16],
         digest: Some([2; 32]),
     };
-    assert!(catalog.record_fingerprint(&first, &hash).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&first, &hash).unwrap(),
+        HashUpdate::Recorded
+    );
     drop(catalog);
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     let mut b = a;
@@ -980,7 +1011,10 @@ fn an_offline_match_survives_reopening_and_an_intervening_decision() {
     let filters = ReviewFilters::parse(Some(MediaKind::Image), ".000001", ".000001", true).unwrap();
     catalog.set_filters(filters).unwrap();
     let second = catalog.pending_file(2).unwrap().unwrap();
-    assert!(catalog.record_fingerprint(&second, &hash).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&second, &hash).unwrap(),
+        HashUpdate::Recorded
+    );
     let group = catalog.copy_group(second.token).unwrap().unwrap();
     let peers = catalog.peers(group, 0, i64::MAX, 32, false).unwrap();
     assert_eq!(peers.len(), 1);
@@ -1013,7 +1047,10 @@ fn replacement_loses_completed_evidence_and_rejects_late_results() {
     file.stamp.object = Some(vec![42]);
     catalog.merge(&[file]).unwrap();
     assert_eq!(catalog.hash_totals().unwrap().files, (0, 1));
-    assert!(!catalog.record_fingerprint(&old, &hash).unwrap());
+    assert_eq!(
+        catalog.record_fingerprint(&old, &hash).unwrap(),
+        HashUpdate::Stale
+    );
     let replacement = catalog.pending_file(1).unwrap().unwrap();
     assert_ne!(replacement.token.revision, old.token.revision);
 }
@@ -1161,7 +1198,8 @@ fn maximum_speed_migration_preserves_fast_and_pause() {
     catalog
         .db
         .execute_batch(
-            "ALTER TABLE settings RENAME COLUMN hash_speed TO fast_hashing;
+            "DROP TABLE move_candidates;
+         ALTER TABLE settings RENAME COLUMN hash_speed TO fast_hashing;
          UPDATE settings SET fast_hashing=1;
          PRAGMA user_version=10;",
         )
@@ -1176,12 +1214,12 @@ fn maximum_speed_migration_preserves_fast_and_pause() {
 fn newer_schemas_are_left_alone() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
-    db.execute_batch("PRAGMA user_version=12").unwrap();
+    db.execute_batch("PRAGMA user_version=13").unwrap();
     assert!(Catalog::open(&dir.database()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
 }
 
@@ -1332,6 +1370,181 @@ fn portable_drive_resets_marks_for_incomplete_or_changed_evidence() {
     catalog.begin_scan().unwrap();
     catalog.merge(&files).unwrap();
     assert_eq!(catalog.counts().unwrap().remaining, 5);
+}
+
+#[test]
+fn portable_moves_restore_marks_only_after_a_full_match_across_restart() {
+    for decision in [Decision::Keep, Decision::Skip, Decision::Delete] {
+        let dir = Fixture::new();
+        let (mut catalog, arrivals) = portable_moves(&dir, &[decision], 1);
+        let item = catalog.pending_file(2).unwrap().unwrap();
+        let mut hash = Fingerprint {
+            sample: [1; 16],
+            digest: None,
+        };
+        catalog.record_fingerprint(&item, &hash).unwrap();
+        assert_eq!(catalog.current(2).unwrap().unwrap().decision(), None);
+        assert_eq!(catalog.library_progress().unwrap().total, 1);
+        drop(catalog);
+
+        let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.merge(&arrivals).unwrap();
+        moves::finish_scan(&catalog.db).unwrap();
+        hash.digest = Some([2; 32]);
+        assert_eq!(
+            catalog.record_fingerprint(&item, &hash).unwrap(),
+            HashUpdate::Moved
+        );
+        let saved = catalog.saved(decision, 0, 2).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].file, arrivals[0]);
+        assert_eq!(catalog.counts().unwrap().remaining, 0);
+        assert_eq!(catalog.duplicate_totals(None).unwrap().extra_files, 0);
+        assert!(catalog.undo_target().unwrap().is_none());
+    }
+}
+
+#[test]
+fn portable_moves_never_guess_between_identical_sources_or_destinations() {
+    for (old, new) in [(1, 2), (2, 1)] {
+        let dir = Fixture::new();
+        let (mut catalog, _) = portable_moves(&dir, &vec![Decision::Delete; old], new);
+        let hash = Fingerprint {
+            sample: [1; 16],
+            digest: Some([2; 32]),
+        };
+        for id in catalog.pending(0).unwrap() {
+            let item = catalog.pending_file(id).unwrap().unwrap();
+            assert_eq!(
+                catalog.record_fingerprint(&item, &hash).unwrap(),
+                HashUpdate::Recorded
+            );
+            assert_eq!(catalog.counts().unwrap().rejected, 0);
+        }
+    }
+}
+
+#[test]
+fn a_replaced_move_candidate_cannot_inherit_a_mark() {
+    let dir = Fixture::new();
+    let (mut catalog, mut arrivals) = portable_moves(&dir, &[Decision::Delete], 1);
+    arrivals[0].stamp.modified = Some(42);
+    catalog.begin_scan().unwrap();
+    catalog.merge(&arrivals).unwrap();
+    moves::finish_scan(&catalog.db).unwrap();
+    let item = catalog.pending_file(2).unwrap().unwrap();
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&item, &hash).unwrap();
+    assert_eq!(catalog.current(2).unwrap().unwrap().decision(), None);
+}
+
+#[test]
+fn portable_moves_do_not_match_later_arrivals() {
+    let dir = Fixture::new();
+    let (mut catalog, _) = portable_moves(&dir, &[Decision::Delete], 0);
+    let mut later = observation(2);
+    later.volume = "macos:portable".into();
+    later.reliable = false;
+    later.stamp.size = 10;
+    catalog.merge(&[later]).unwrap();
+    moves::finish_scan(&catalog.db).unwrap();
+    let item = catalog.pending_file(2).unwrap().unwrap();
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&item, &hash).unwrap();
+    assert_eq!(catalog.current(2).unwrap().unwrap().decision(), None);
+}
+
+#[test]
+fn portable_move_respects_a_decision_even_if_returned_to_review() {
+    let dir = Fixture::new();
+    let (mut catalog, _) = portable_moves(&dir, &[Decision::Delete], 1);
+    let item = catalog.pending_file(2).unwrap().unwrap();
+    catalog.change(item.token, Some(Decision::Keep)).unwrap();
+    catalog
+        .reset(catalog.current(2).unwrap().unwrap(), &item.file.path)
+        .unwrap();
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&item, &hash).unwrap();
+    assert_eq!(catalog.current(2).unwrap().unwrap().decision(), None);
+}
+
+#[test]
+fn portable_move_waits_for_competing_hashes_of_the_same_size() {
+    let dir = Fixture::new();
+    let (mut catalog, _) = portable_moves(&dir, &[Decision::Keep], 2);
+    for id in [2, 3] {
+        let item = catalog.pending_file(id).unwrap().unwrap();
+        let hash = Fingerprint {
+            sample: [1; 16],
+            digest: Some([u8::try_from(id).unwrap(); 32]),
+        };
+        catalog.record_fingerprint(&item, &hash).unwrap();
+        assert_eq!(catalog.counts().unwrap().kept, usize::from(id == 3));
+    }
+    assert_eq!(
+        catalog.current(2).unwrap().unwrap().decision(),
+        Some(Decision::Keep)
+    );
+    assert_eq!(catalog.current(3).unwrap().unwrap().decision(), None);
+}
+
+fn portable_moves(
+    dir: &Fixture,
+    decisions: &[Decision],
+    arrivals: u64,
+) -> (Catalog, Vec<Observation>) {
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let volume = "macos:portable";
+    seed_include(
+        &catalog.db,
+        volume,
+        Path::new("trip"),
+        Path::new("/drive/trip"),
+    );
+    load_folder_rules(&catalog.db).unwrap();
+    let portable = |index| {
+        let mut file = observation(index);
+        file.volume = volume.into();
+        file.reliable = false;
+        file.stamp.size = 10;
+        file
+    };
+    for (id, decision) in (1..).zip(decisions) {
+        catalog.merge(&[portable(id)]).unwrap();
+        let item = catalog
+            .pending_file(i64::try_from(id).unwrap())
+            .unwrap()
+            .unwrap();
+        let hash = Fingerprint {
+            sample: [1; 16],
+            digest: Some([2; 32]),
+        };
+        catalog.record_fingerprint(&item, &hash).unwrap();
+        catalog.change(item.token, Some(*decision)).unwrap();
+    }
+    moves::finish_scan(&catalog.db).unwrap();
+    catalog.begin_scan().unwrap();
+    let new: Vec<_> = (10..10 + arrivals).map(portable).collect();
+    catalog.merge(&new).unwrap();
+    // Simulate the scanner verifying absence on a known volume.
+    for (id, _) in (1..).zip(decisions) {
+        moves::observe(&catalog.db, id, true).unwrap();
+        catalog
+            .db
+            .execute("UPDATE files SET missing=1 WHERE id=?1", [id])
+            .unwrap();
+    }
+    moves::finish_scan(&catalog.db).unwrap();
+    (catalog, new)
 }
 
 #[test]

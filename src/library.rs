@@ -360,7 +360,7 @@ struct Worker {
     explicit_preview: bool,
     pass: Option<i64>,
     hashing: Hashing,
-    new_duplicates: bool,
+    queue_changed: bool,
     last_totals: Instant,
     copy_review: Option<CopyReview>,
     check: Option<Check>,
@@ -405,7 +405,7 @@ impl Worker {
             explicit_preview: false,
             pass: None,
             hashing: Hashing::new(hash_speed),
-            new_duplicates: false,
+            queue_changed: false,
             last_totals: Instant::now(),
             copy_review: None,
             check: None,
@@ -534,9 +534,9 @@ impl Worker {
                 // renderer and querying totals for every batch.
                 continue;
             }
-            // PERF: Only a new match can grow a filtered queue.
+            // PERF: New matches can affect filters or restore marks.
             // Keep that signal across coalesced hash results.
-            if hashing && !ack && !self.new_duplicates {
+            if hashing && !ack && !self.queue_changed {
                 self.update_copies()?;
             } else {
                 self.update_snapshot()?;
@@ -825,7 +825,7 @@ impl Worker {
     }
 
     fn update_snapshot(&mut self) -> Result<()> {
-        self.new_duplicates = false;
+        self.queue_changed = false;
         if let Some(item) = &self.state.current
             && (self.catalog.current(item.token.id)? != Some(item.token)
                 || (!self.explicit_preview && !self.catalog.matches_filters(item.token.id)?))
@@ -857,8 +857,8 @@ impl Worker {
         self.state.kept = counts.kept;
         self.state.rejected = counts.rejected;
         self.state.undo = self.catalog.undo_target()?;
-        // PERF: While Folders is open, hashing changes fingerprints
-        // but never decisions. Recount on entry and after a scan.
+        // PERF: Recount on entry, after scans and when a full hash
+        // restores a decision on a moved file.
         if self.state.page != Page::Folders || self.state.scanning {
             self.state.library_progress = None;
         } else if self.state.library_progress.is_none() {

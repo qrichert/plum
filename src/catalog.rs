@@ -1,6 +1,7 @@
 //! Own the durable index and the current selection on one worker.
 
 mod copies;
+mod moves;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -13,11 +14,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::identity::{
-    Observation, Stamp, Volume, check_directories, classify_change, decode, encode, is_link,
+    Observation, Stamp, Volume, check_directories, classify_change, decode, encode, has_volume_id,
+    is_link,
 };
 use crate::scan::{Source, Status, media_kind};
 
-pub use copies::{CopyGroup, DuplicateTotals, HashSpeed, IndexedFile};
+pub use copies::{CopyGroup, DuplicateTotals, HashSpeed, HashUpdate, IndexedFile};
 pub use review::{CopyAction, LibraryProgress, ReviewFilters, Saved, Sort, Token, format_size};
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
@@ -42,7 +44,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=10 => {
+            0..=11 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -74,10 +76,13 @@ impl Catalog {
                 if version < 10 {
                     tx.execute_batch(include_str!("catalog/hash_speed.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/maximum_speed.sql"))?;
+                if version < 11 {
+                    tx.execute_batch(include_str!("catalog/maximum_speed.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/moves.sql"))?;
                 tx.commit()?;
             }
-            11 => {}
+            12 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."
@@ -247,8 +252,9 @@ impl Catalog {
             .iter()
             .filter(|(source, _)| source.enabled && !source.exclude)
             .map(|(source, status)| {
-                let complete =
-                    *status == Some(Status::Online) && source.known_root_status() == Status::Online;
+                let complete = matches!(status, Some(Status::Online | Status::Uncertain))
+                    && has_volume_id(&source.volume)
+                    && Some(source.known_root_status()) == *status;
                 (source, complete)
             })
             .collect();
@@ -258,7 +264,7 @@ impl Catalog {
         let tx = self.db.transaction()?;
         {
             let mut query = tx.prepare(
-                "SELECT id,path,volume FROM visible_files
+                "SELECT id,path,volume,reliable FROM visible_files
                 WHERE id NOT IN (SELECT id FROM eligible)",
             )?;
             let mut rows = query.query([])?;
@@ -274,6 +280,9 @@ impl Catalog {
                 if let Some((source, true)) = root
                     && missing_under_root(&path, &source.path, &volume)
                 {
+                    if !row.get::<_, bool>(3)? {
+                        moves::observe(&tx, row.get(0)?, true)?;
+                    }
                     tx.execute(
                         "UPDATE files SET missing=1 WHERE id=?1",
                         [row.get::<_, i64>(0)?],
@@ -285,6 +294,7 @@ impl Catalog {
                 }
             }
         }
+        moves::finish_scan(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -369,6 +379,7 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             ))
         })
         .optional()?;
+    let arrival = previous.as_ref().is_none_or(|(_, missing, ..)| *missing);
     let (existing, unchanged) = if let Some((id, missing, reliable, old_path, old)) = previous {
         let same = !missing && file.reliable && reliable && classify_change(&old, stamp, false);
         // PERF: A refresh of unchanged files only touches the temporary
@@ -415,6 +426,9 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             ],
             |row| row.get(0),
         )?;
+    if arrival && !file.reliable && has_volume_id(&file.volume) {
+        moves::observe(db, id, false)?;
+    }
     if existing.is_some() {
         db.prepare_cached("DELETE FROM trash_attempts WHERE file=?1 AND (NOT ?2 OR path<>?3)")?
             .execute(params![id, unchanged, path])?;
@@ -464,7 +478,7 @@ fn missing_under_root(mut path: &Path, root: &Path, volume: &str) -> bool {
 fn confirmed_absent(path: &Path, volume: &str) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         && path.parent().is_some_and(|parent| {
-            Volume::read(parent).is_ok_and(|old| old.reliable && old.key == volume)
+            Volume::read(parent).is_ok_and(|old| has_volume_id(&old.key) && old.key == volume)
         })
 }
 

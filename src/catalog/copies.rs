@@ -48,6 +48,13 @@ pub struct HashTotals {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum HashUpdate {
+    Stale,
+    Recorded,
+    Moved,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HashSpeed {
     #[default]
@@ -233,14 +240,18 @@ impl Catalog {
             .optional()?)
     }
 
-    pub fn record_fingerprint(&mut self, job: &IndexedFile, result: &Fingerprint) -> Result<bool> {
+    pub fn record_fingerprint(
+        &mut self,
+        job: &IndexedFile,
+        result: &Fingerprint,
+    ) -> Result<HashUpdate> {
         // This worker is the sole writer. A rename can keep a revision
         // while a decision can change the mark during a long read.
         let Some(current) = self.pending_file(job.token.id)? else {
-            return Ok(false);
+            return Ok(HashUpdate::Stale);
         };
         if current.token.revision != job.token.revision || current.file != job.file {
-            return Ok(false);
+            return Ok(HashUpdate::Stale);
         }
         let tx = self.db.transaction()?;
         tx.execute(
@@ -262,8 +273,15 @@ impl Catalog {
                 [job.file.stamp.size],
             )?;
         }
+        let moved = !job.file.reliable
+            && result.digest.is_some()
+            && super::moves::after_hash(&tx, job.token.id)?;
         tx.commit()?;
-        Ok(true)
+        Ok(if moved {
+            HashUpdate::Moved
+        } else {
+            HashUpdate::Recorded
+        })
     }
 
     /// Forget stale evidence without inferring a decision or absence.

@@ -88,16 +88,24 @@ impl Catalog {
     /// Group by native parent paths so a folder excludes nested albums.
     /// Only the current scan can establish eligibility for Trash.
     pub fn begin_rejections(&mut self) -> Result<()> {
+        self.populate_rejections(true)
+    }
+
+    /// A late hash match can restore a Delete mark while this tab
+    /// is open. Leave the user's current selection intact.
+    pub fn populate_rejections(&mut self, reset: bool) -> Result<()> {
         let sources = self.sources()?;
         let tx = self.db.transaction()?;
-        tx.execute_batch("DELETE FROM rejections; DELETE FROM rejection_copies;")?;
+        if reset {
+            tx.execute_batch("DELETE FROM rejections; DELETE FROM rejection_copies;")?;
+        }
         {
             let mut query = tx.prepare(
                 "SELECT f.id,f.revision,f.path,f.volume,f.size,e.id IS NOT NULL,
                  f.reliable, f.object IS NOT NULL AND f.modified IS NOT NULL
                  AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
                  FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
-                 WHERE f.mark<0 AND f.mark=-2",
+                 WHERE f.mark<0 AND f.mark=-2 AND f.id NOT IN (SELECT id FROM rejections)",
             )?;
             let mut insert = tx.prepare(
                 "INSERT INTO rejections(id,revision,path,volume,parent,size,available,issue)

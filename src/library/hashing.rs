@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{HashProgress, Worker};
-use crate::catalog::{Catalog, HashSpeed, IndexedFile, Result};
+use crate::catalog::{Catalog, HashSpeed, HashUpdate, IndexedFile, Result};
 use crate::fingerprint::{Fingerprint, Mode, Reader};
 use crate::scan::{self, Source, Status};
 
@@ -157,13 +157,21 @@ impl Worker {
         let progress = &mut self.state.hashing;
         match outcome {
             Outcome::Read(result) => {
-                if self.catalog.record_fingerprint(item, &result)? && result.digest.is_some() {
+                let update = self.catalog.record_fingerprint(item, &result)?;
+                if update == HashUpdate::Moved {
+                    self.state.library_progress = None;
+                    self.queue_changed = true;
+                    if self.state.page == super::Page::Rejected {
+                        self.catalog.populate_rejections(false)?;
+                    }
+                }
+                if update != HashUpdate::Stale && result.digest.is_some() {
                     progress.completed += 1;
                     progress.completed_bytes += item.file.stamp.size;
                     // A peer can be unchecked or have a different
                     // decision by the time the read completes.
-                    if self.state.filters.duplicates_only && !self.new_duplicates {
-                        self.new_duplicates = self.catalog.has_duplicate(item.token.id)?;
+                    if self.state.filters.duplicates_only && !self.queue_changed {
+                        self.queue_changed = self.catalog.has_duplicate(item.token.id)?;
                     }
                 }
                 return Ok(());
