@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, typ
 use super::{Catalog, Rejection, Result};
 use crate::identity::{decode, encode};
 use crate::review::Decision;
+use crate::scan::MediaKind;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {
@@ -14,6 +15,78 @@ pub enum Sort {
     Largest,
     Newest,
     Path,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReviewFilters {
+    pub kind: Option<MediaKind>,
+    minimum: Option<i64>,
+    maximum: Option<i64>,
+    pub duplicates_only: bool,
+}
+
+impl ReviewFilters {
+    pub fn parse(
+        kind: Option<MediaKind>,
+        minimum: &str,
+        maximum: &str,
+        duplicates_only: bool,
+    ) -> std::result::Result<Self, &'static str> {
+        let minimum = parse_mb(minimum)?;
+        let maximum = parse_mb(maximum)?;
+        if let (Some(min), Some(max)) = (minimum, maximum)
+            && min > max
+        {
+            return Err("Minimum size exceeds maximum size.");
+        }
+        Ok(Self {
+            kind,
+            minimum,
+            maximum,
+            duplicates_only,
+        })
+    }
+
+    pub fn minimum_mb(self) -> String {
+        format_mb(self.minimum)
+    }
+
+    pub fn maximum_mb(self) -> String {
+        format_mb(self.maximum)
+    }
+}
+
+/// Convert decimal MB to whole bytes without rounding a boundary.
+/// For example, 1.000001 MB is exactly 1,000,001 bytes.
+fn parse_mb(input: &str) -> std::result::Result<Option<i64>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let (whole, fraction) = input.split_once(['.', ',']).unwrap_or((input, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        || fraction.len() > 6
+    {
+        return Err("Use a non-negative size with up to 6 decimal places.");
+    }
+    format!("{whole}{fraction:0<6}")
+        .parse()
+        .map(Some)
+        .map_err(|_| "Size is too large.")
+}
+
+fn format_mb(bytes: Option<i64>) -> String {
+    let Some(bytes) = bytes else {
+        return String::new();
+    };
+    format!("{}.{:06}", bytes / 1_000_000, bytes % 1_000_000)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +163,26 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn set_filters(&self, filters: ReviewFilters) -> Result<()> {
+        self.db.execute(
+            "UPDATE review_filters SET kind=?1,minimum=?2,maximum=?3,duplicates_only=?4 WHERE id=1",
+            params![
+                filters.kind.map(|kind| kind as i64),
+                filters.minimum.unwrap_or(0),
+                filters.maximum,
+                filters.duplicates_only,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn matches_filters(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM review_queue WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
     pub fn details(&self, item: Token) -> Result<String> {
         let (size, modified): (u64, Option<String>) = self.db.query_row(
             "SELECT size,strftime('%Y-%m-%d %H:%M',modified/1000000000.0,'unixepoch','localtime')
@@ -108,8 +201,8 @@ impl Catalog {
         // PERF: Include the partial index predicate for saved marks.
         Ok(self.db.query_row(
             "SELECT
-                (SELECT COUNT(*) FROM eligible WHERE mark=0),
-                (SELECT COUNT(*) FROM eligible WHERE mark>0),
+                (SELECT COUNT(*) FROM review_queue WHERE mark=0),
+                (SELECT COUNT(*) FROM review_queue WHERE mark>0),
                 (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-1 AND mark<0),
                 (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-2 AND mark<0)",
             [],
@@ -144,16 +237,16 @@ impl Catalog {
 
     /// The upper bound keeps new skips out of the pass in progress.
     pub fn skip_limit(&self) -> Result<Option<i64>> {
-        Ok(self
-            .db
-            .query_row("SELECT MAX(mark) FROM eligible WHERE mark>0", [], |row| {
-                row.get(0)
-            })?)
+        Ok(self.db.query_row(
+            "SELECT MAX(mark) FROM review_queue WHERE mark>0",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn pass_remaining(&self, limit: i64) -> Result<usize> {
         Ok(self.db.query_row(
-            "SELECT COUNT(*) FROM eligible WHERE mark>0 AND mark<=?1",
+            "SELECT COUNT(*) FROM review_queue WHERE mark>0 AND mark<=?1",
             [limit],
             |row| row.get(0),
         )?)
@@ -196,8 +289,8 @@ impl Catalog {
         let id = if let (Mark::Skipped(sequence), Some(limit)) = (item.mark, pass) {
             self.db
                 .query_row(
-                    "SELECT id FROM eligible WHERE mark>0 AND mark>?1 AND mark<=?2
-                     AND NOT EXISTS (SELECT 1 FROM eligible WHERE mark=0)
+                    "SELECT id FROM review_queue WHERE mark>0 AND mark>?1 AND mark<=?2
+                     AND NOT EXISTS (SELECT 1 FROM review_queue WHERE mark=0)
                      ORDER BY mark LIMIT 1",
                     params![sequence, limit],
                     |row| row.get(0),
@@ -272,8 +365,12 @@ impl Catalog {
     }
 
     pub fn begin_pass(&self) -> Result<()> {
-        self.db
-            .execute("UPDATE eligible SET visited=0 WHERE mark>0", [])?;
+        // Clearing filters can bring undecided files into this pass.
+        // Their visits belong to the same previous pass as the skips.
+        self.db.execute(
+            "UPDATE eligible SET visited=0 WHERE visited AND mark>=0",
+            [],
+        )?;
         Ok(())
     }
 
@@ -380,7 +477,7 @@ impl Sort {
     pub(super) fn next_fresh(self) -> String {
         let order = self.key();
         format!(
-            "SELECT id FROM eligible WHERE mark=0 AND (NOT ?1 OR visited=0)
+            "SELECT id FROM review_queue WHERE mark=0 AND (NOT ?1 OR visited=0)
             ORDER BY {order} LIMIT 1"
         )
     }
@@ -398,7 +495,7 @@ impl Sort {
             ),
         };
         format!(
-            "SELECT id FROM eligible WHERE ({filter}) AND ({key}) {comparison} ({values})
+            "SELECT id FROM review_queue WHERE ({filter}) AND ({key}) {comparison} ({values})
              ORDER BY {order} LIMIT 1"
         )
     }
@@ -412,7 +509,7 @@ impl Sort {
     }
 }
 
-pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM eligible WHERE mark>0 AND mark<=?1
+pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM review_queue WHERE mark>0 AND mark<=?1
     AND (NOT ?2 OR visited=0) ORDER BY mark LIMIT 1";
 
 fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {

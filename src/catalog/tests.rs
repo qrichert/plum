@@ -2,6 +2,7 @@ use super::*;
 use crate::fingerprint::Fingerprint;
 use crate::identity::Stamp;
 use crate::review::Decision;
+use crate::scan::MediaKind;
 use crate::test_support::Fixture;
 
 #[test]
@@ -285,7 +286,7 @@ fn version_one_preserves_actions_when_enabling_fingerprints() {
     assert_eq!(catalog.pending(0).unwrap(), [1]);
     let pending = catalog.pending_file(1).unwrap().unwrap();
     assert_eq!(pending.token.decision(), Some(Decision::Skip));
-    catalog.pin(pending.token).unwrap();
+    catalog.pin(pending.token, &pending.file.path).unwrap();
     assert_eq!(catalog.undo_target().unwrap(), Some(pending.token));
     assert!(!catalog.hashing_paused().unwrap());
     catalog.pause_hashing(true).unwrap();
@@ -334,6 +335,10 @@ fn a_sample_alone_never_confirms_identical_contents() {
         assert!(catalog.record_fingerprint(job, &partial).unwrap());
     }
     assert_eq!(catalog.sample_peer(1).unwrap(), Some(2));
+    catalog
+        .set_filters(ReviewFilters::parse(None, "", "", true).unwrap())
+        .unwrap();
+    assert_eq!(catalog.counts().unwrap().remaining, 0);
     assert!(catalog.copy_group(first.token).unwrap().is_none());
     for (job, digest) in [(&first, [3; 32]), (&second, [5; 32])] {
         assert!(
@@ -350,6 +355,7 @@ fn a_sample_alone_never_confirms_identical_contents() {
     }
     assert!(catalog.copy_group(first.token).unwrap().is_none());
     assert_eq!(catalog.hash_counts().unwrap(), (2, 2));
+    assert_eq!(catalog.counts().unwrap().remaining, 0);
 }
 
 #[test]
@@ -369,7 +375,10 @@ fn an_offline_match_survives_reopening_and_an_intervening_decision() {
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     let mut b = a;
     b.volume = "drive B".into();
+    b.path.set_extension("JPG");
     catalog.merge(&[b]).unwrap();
+    let filters = ReviewFilters::parse(Some(MediaKind::Image), ".000001", ".000001", true).unwrap();
+    catalog.set_filters(filters).unwrap();
     let second = catalog.pending_file(2).unwrap().unwrap();
     assert!(catalog.record_fingerprint(&second, &hash).unwrap());
     let group = catalog.copy_group(second.token).unwrap().unwrap();
@@ -384,6 +393,7 @@ fn an_offline_match_survives_reopening_and_an_intervening_decision() {
         .execute("UPDATE files SET missing=1 WHERE id=1", [])
         .unwrap();
     assert!(catalog.copy_group(second.token).unwrap().is_none());
+    assert_eq!(catalog.counts().unwrap().remaining, 0);
 }
 
 #[test]
@@ -613,6 +623,79 @@ fn rename_preserves_only_a_confirmed_move() {
 }
 
 #[test]
+fn filter_bounds_round_trip_to_the_byte_and_reject_invalid_ranges() {
+    let filters = ReviewFilters::parse(None, " 0 ", "9223372036854,775807", false).unwrap();
+    assert_eq!(filters.minimum_mb(), "0");
+    assert_eq!(filters.maximum_mb(), "9223372036854.775807");
+    assert_eq!(ReviewFilters::default().maximum_mb(), "");
+    for invalid in [
+        "-1",
+        ".",
+        "1.2.3",
+        "1e2",
+        "0.0000001",
+        "9223372036854.775808",
+    ] {
+        assert!(
+            ReviewFilters::parse(None, invalid, "", false).is_err(),
+            "{invalid}"
+        );
+    }
+    assert!(ReviewFilters::parse(None, "1.1", "1.099999", false).is_err());
+}
+
+#[test]
+fn filters_combine_kind_and_inclusive_sizes_in_every_order() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files: Vec<_> = (1..=6).map(observation).collect();
+    files[2].path.set_extension("GIF");
+    files[3].stamp.size = 2;
+    files[4].stamp.modified = None;
+    catalog.merge(&files).unwrap();
+    let filters =
+        ReviewFilters::parse(Some(MediaKind::Video), ".000002", ".000005", false).unwrap();
+    catalog.set_filters(filters).unwrap();
+    assert_eq!(catalog.counts().unwrap().remaining, 3);
+    for (sort, order) in [
+        (Sort::Largest, [5, 2, 4]),
+        (Sort::Newest, [2, 4, 5]),
+        (Sort::Path, [2, 4, 5]),
+    ] {
+        let first = catalog.next_candidate(sort, None, false).unwrap().unwrap();
+        assert_eq!(first.id, order[0]);
+        for [id, next] in order.array_windows() {
+            let item = catalog.current(*id).unwrap().unwrap();
+            assert_eq!(
+                catalog.pending_after(item, sort, None).unwrap().unwrap().id,
+                *next
+            );
+            assert_eq!(catalog.browse(sort, *id, true).unwrap().unwrap().id, *next);
+            assert_eq!(catalog.browse(sort, *next, false).unwrap().unwrap().id, *id);
+        }
+        assert!(catalog.browse(sort, order[0], false).unwrap().is_none());
+        assert!(catalog.browse(sort, order[2], true).unwrap().is_none());
+    }
+}
+
+#[test]
+fn review_filters_leave_saved_availability_and_trash_selection_intact() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(&mut catalog, &[observation(1), observation(2)]);
+    let second = catalog.current(2).unwrap().unwrap();
+    catalog.change(second, Some(Decision::Keep)).unwrap();
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    catalog.set_filters(images).unwrap();
+    assert!(catalog.saved(true, 0, 1).unwrap()[0].available);
+    let counts = catalog.counts().unwrap();
+    assert_eq!((counts.kept, counts.rejected), (1, 1));
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    assert_eq!(catalog.next_trash().unwrap().unwrap().token.id, 1);
+}
+
+#[test]
 fn sort_order_is_stable_and_saved() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -687,7 +770,8 @@ fn neighbor_lookups_seek_the_ordered_index_in_both_directions() {
                 .unwrap();
             println!("{plan:?}");
             assert!(
-                plan[0].contains("SEARCH eligible") && plan[0].contains(",id)"),
+                plan.iter()
+                    .any(|step| step.contains("SEARCH eligible") && step.contains(",id)")),
                 "{plan:?}"
             );
             assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")));
@@ -744,6 +828,7 @@ fn large_index_uses_ordered_lookups() {
         assert_eq!(peers[0].token.id, if backwards { 40_000 } else { 25_001 });
     }
     assert_eq!(catalog.hash_counts().unwrap(), (50_000, 100_000));
+    check_filtered_lookups(&catalog);
     for (sql, params) in [
         (Sort::Largest.next_fresh(), params![false]),
         (Sort::Newest.next_fresh(), params![false]),
@@ -796,6 +881,34 @@ fn large_index_uses_ordered_lookups() {
             .any(|step| step.contains("SEARCH f USING INDEX by_digest"))
     );
     assert!(!plan.iter().any(|step| step.starts_with("SCAN f ")));
+}
+
+fn check_filtered_lookups(catalog: &Catalog) {
+    use std::time::Instant;
+
+    for (filters, expected) in [
+        (ReviewFilters::default(), 100_000),
+        (
+            ReviewFilters::parse(None, "0.049", "0.051", false).unwrap(),
+            2_001,
+        ),
+        (ReviewFilters::parse(None, "", "", true).unwrap(), 50_000),
+        (
+            ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap(),
+            0,
+        ),
+    ] {
+        catalog.set_filters(filters).unwrap();
+        let start = Instant::now();
+        assert_eq!(catalog.counts().unwrap().remaining, expected);
+        println!("{expected} matches counted in {:?}", start.elapsed());
+        let start = Instant::now();
+        for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
+            let first = catalog.next_candidate(sort, None, false).unwrap();
+            assert_eq!(first.is_some(), expected > 0);
+        }
+        println!("Three first-file lookups in {:?}", start.elapsed());
+    }
 }
 
 fn check_middle_neighbors(catalog: &Catalog) {

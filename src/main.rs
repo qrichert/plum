@@ -154,6 +154,7 @@ impl eframe::App for PlayerApp<'_> {
         self.launcher.poll();
         let popup = egui::Popup::is_any_open(ui.ctx());
         let mut copies_open = copies::is_open(ui.ctx());
+        let mut editing_filters = folders::filters_open(ui.ctx());
         let Some((bounds, busy)) = self.review_area(ui) else {
             if !popup && ui.input(|input| input.key_pressed(Key::Escape)) {
                 self.requested_fullscreen = Some(false);
@@ -164,17 +165,17 @@ impl eframe::App for PlayerApp<'_> {
             self.update_fullscreen(ui.ctx());
             return;
         };
+        editing_filters |= folders::filters_open(ui.ctx());
+        let busy = busy || editing_filters;
         let loading = self.player.state.loading();
         let waiting = loading || busy;
         let fullscreen = self
             .requested_fullscreen
             .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
         // A key that dismisses a menu must not also act on the preview.
-        let mut action = if popup {
-            None
-        } else {
-            review_shortcut(ui, fullscreen, loading, busy)
-        };
+        let mut action = (!popup)
+            .then(|| review_shortcut(ui, fullscreen, loading, busy))
+            .flatten();
         let mut copy_command = None;
         if let Some(path) = self.review.current() {
             let enabled = !busy && !self.launcher.pending() && !copies_open;
@@ -245,7 +246,8 @@ impl eframe::App for PlayerApp<'_> {
         {
             library.send(command);
         }
-        if let Some(action) = action {
+        // Dismissing Filters over a control must never activate it.
+        if !editing_filters && let Some(action) = action {
             self.apply(ui.ctx(), action);
         }
         if let Session::Library(library) = &self.review {
@@ -815,6 +817,26 @@ mod tests {
                 assert!(review_shortcut(ui, false, false, false).is_none());
             })
             .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn typing_in_filters_cannot_decide_a_file_or_seek() {
+        let state = library::Snapshot {
+            page: Page::Review,
+            ..library::Snapshot::default()
+        };
+        let open = click_widgets(vec2(430.0, 360.0), &["Filters"], |ui| {
+            folders::show(ui, &state, false, &mut Launcher::new());
+            if !folders::filters_open(ui.ctx()) {
+                return None;
+            }
+            for key in [Key::D, Key::N, Key::U, Key::Num5, Key::Space] {
+                ui.input_mut(|input| input.events = vec![press(key, Modifiers::NONE)]);
+                assert!(review_shortcut(ui, false, false, false).is_none());
+            }
+            Some(())
+        });
+        assert!(open.is_some());
     }
 
     #[test]

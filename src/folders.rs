@@ -8,8 +8,12 @@ use crate::external::Launcher;
 use crate::library::{Command, Inspection, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
 
+mod filters;
 mod rejected;
 
+pub use filters::is_open as filters_open;
+
+const SORT_WIDTH: f32 = 130.0;
 const CANVAS: Color32 = Color32::from_rgb(25, 25, 29);
 const SURFACE: Color32 = Color32::from_rgb(34, 34, 40);
 const BORDER: Color32 = Color32::from_rgb(57, 57, 64);
@@ -127,22 +131,37 @@ fn navigation(
         }
 
         if state.page == Page::Review {
+            // The combo box expands past the row instead of wrapping.
+            // Reserve room beside it for the wider active filter label.
+            if ui.available_size_before_wrap().x < SORT_WIDTH + 100.0 {
+                ui.end_row();
+            }
             ui.add_enabled_ui(!busy, |ui| sort_order(ui, state.sort, command));
+            if let Some(filters) = filters::show(ui, state.filters, busy) {
+                *command = Some(Command::Filter(filters));
+            }
+        } else {
+            filters::close(ui.ctx());
         }
         if state.scanning || state.found > 0 || state.problems > 0 {
             let prefix = if state.scanning { "Scanning… " } else { "" };
-            ui.label(
-                RichText::new(format!(
-                    "{prefix}{} found · {} unreadable",
-                    state.found, state.problems
-                ))
-                .size(12.0)
-                .color(if state.problems > 0 {
-                    WARNING
-                } else {
-                    SECONDARY
-                }),
-            );
+            let status = RichText::new(format!(
+                "{prefix}{} found · {} unreadable",
+                state.found, state.problems
+            ))
+            .size(12.0)
+            .color(if state.problems > 0 {
+                WARNING
+            } else {
+                SECONDARY
+            });
+            // Wrap beside the filters if there is room for a count
+            // and its label. A third row would crowd the preview.
+            if state.page == Page::Review && ui.available_size_before_wrap().x >= 130.0 {
+                ui.horizontal(|ui| ui.add(egui::Label::new(status).wrap()));
+            } else {
+                ui.label(status);
+            }
         }
         refresh
     })
@@ -157,7 +176,7 @@ fn sort_order(ui: &mut Ui, current: Sort, command: &mut Option<Command>) {
     };
     let label = order_label(current);
     let order = egui::ComboBox::from_id_salt("review order")
-        .width(130.0)
+        .width(SORT_WIDTH)
         .selected_text(label)
         .show_ui(ui, |ui| {
             for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
@@ -531,9 +550,10 @@ mod tests {
     use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 
     use super::*;
-    use crate::catalog::{Catalog, Selection};
+    use crate::catalog::{Catalog, ReviewFilters, Selection};
     use crate::identity::Observation;
     use crate::review::Decision;
+    use crate::scan::MediaKind;
     use crate::test_support::{Fixture, click_widgets};
 
     #[test]
@@ -548,6 +568,158 @@ mod tests {
             click(&state, false, "Review"),
             Some(Command::Show(Page::Review))
         ));
+    }
+
+    #[test]
+    fn filters_are_only_visible_on_the_library_review_page() {
+        for page in [Page::Review, Page::Folders, Page::Kept, Page::Rejected] {
+            let state = Snapshot {
+                page,
+                ..Snapshot::default()
+            };
+            let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+            assert!(command.is_none());
+            assert_eq!(has_text(&frame, "Filters"), page == Page::Review);
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn applying_review_filters_combines_media_type_and_duplicates() {
+        let state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let expected = ReviewFilters::parse(Some(MediaKind::Video), "", "", true).unwrap();
+        let command = click_widgets(
+            vec2(430.0, 360.0),
+            &["Filters", "Videos", "Duplicates only", "Apply"],
+            |ui| show(ui, &state, false, &mut Launcher::new()).1,
+        );
+        assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+    }
+
+    #[test]
+    fn invalid_bounds_keep_the_popup_open_and_escape_discards_the_draft() {
+        let state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        open_filters(&context, &state);
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![
+                egui::Event::Text("-1".to_owned()),
+                key(egui::Key::Enter, true),
+            ],
+        );
+        assert!(command.is_none());
+        assert!(filters_open(&context));
+        assert!(has_text(
+            &frame,
+            ReviewFilters::parse(None, "-1", "", false).unwrap_err()
+        ));
+        frame.drop_without_applying_deltas();
+
+        let (frame, command) = draw(&context, &state, vec![key(egui::Key::Escape, true)]);
+        assert!(command.is_none());
+        assert!(!filters_open(&context));
+        frame.drop_without_applying_deltas();
+        open_filters(&context, &state);
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![
+                egui::Event::Text("500.25".to_owned()),
+                key(egui::Key::Enter, false),
+                key(egui::Key::Enter, true),
+            ],
+        );
+        let expected = ReviewFilters::parse(None, "500.25", "", false).unwrap();
+        assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+        assert!(!filters_open(&context));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn closing_mouse_opened_filters_returns_space_to_playback() {
+        let state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        let (frame, _) = draw(&context, &state, Vec::new());
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == "Filters"
+                {
+                    return Some(text.pos + text.galley.size() * 0.5);
+                }
+                None
+            })
+            .unwrap();
+        frame.drop_without_applying_deltas();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos), click(true)],
+            vec![click(false)],
+        ] {
+            draw(&context, &state, events)
+                .0
+                .drop_without_applying_deltas();
+        }
+        assert!(filters_open(&context));
+        draw(&context, &state, vec![key(egui::Key::Escape, true)])
+            .0
+            .drop_without_applying_deltas();
+        context
+            .run_ui(input(vec![key(egui::Key::Space, true)]), |ui| {
+                show(ui, &state, false, &mut Launcher::new());
+                assert!(!filters_open(&context));
+                assert!(matches!(
+                    crate::review_shortcut(ui, false, false, false),
+                    Some(crate::Action::Playback(crate::Playback::Toggle))
+                ));
+            })
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn active_filters_are_visible_and_can_be_cleared_at_both_widths() {
+        let state = Snapshot {
+            page: Page::Review,
+            sort: Sort::Newest,
+            scanning: true,
+            found: 10_000,
+            problems: 100,
+            error: Some("A very long path in an error message/".repeat(90)),
+            filters: ReviewFilters::parse(None, "1", "5", true).unwrap(),
+            ..Snapshot::default()
+        };
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            let command = click_widgets(size, &["Filters active", "Clear filters"], |ui| {
+                let (preview, command) = show(ui, &state, false, &mut Launcher::new());
+                let preview = preview.unwrap();
+                assert!(ui.max_rect().contains_rect(preview));
+                assert!(preview.height() >= 230.0, "Review bounds are {preview:?}");
+                command
+            });
+            assert!(matches!(
+                command,
+                Some(Command::Filter(filters)) if filters == ReviewFilters::default()
+            ));
+        }
     }
 
     #[test]
@@ -979,6 +1151,17 @@ mod tests {
             }
         });
         (frame, command)
+    }
+
+    fn open_filters(context: &egui::Context, state: &Snapshot) {
+        let (frame, command) = draw(context, state, Vec::new());
+        assert!(command.is_none());
+        let trigger = node(&frame, "Filters");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(context, state, vec![access(Action::Click, trigger)]);
+        assert!(command.is_none());
+        assert!(filters_open(context));
+        frame.drop_without_applying_deltas();
     }
 
     fn node(frame: &egui::FullOutput, label: &str) -> NodeId {

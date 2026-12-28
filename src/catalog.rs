@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encode, is_link};
-use crate::scan::{Source, selected};
+use crate::scan::{Source, media_kind, selected};
 
 pub use copies::{CopyGroup, IndexedFile};
-pub use review::{Saved, Sort, Token, format_size};
+pub use review::{ReviewFilters, Saved, Sort, Token, format_size};
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -173,7 +173,7 @@ impl Catalog {
         let tx = self.db.transaction()?;
         for item in batch {
             let id = merge_file(&tx, item)?;
-            admit(&tx, id)?;
+            admit(&tx, id, &item.path)?;
         }
         tx.commit()?;
         Ok(())
@@ -237,8 +237,8 @@ impl Catalog {
     }
 
     /// Keep a verified preview available while the new walk catches up.
-    pub fn pin(&self, token: Token) -> Result<()> {
-        admit(&self.db, token.id)?;
+    pub fn pin(&self, token: Token, path: &Path) -> Result<()> {
+        admit(&self.db, token.id, path)?;
         self.visit(token)?;
         Ok(())
     }
@@ -365,15 +365,15 @@ fn read_stamp(row: &Row<'_>) -> rusqlite::Result<Stamp> {
     })
 }
 
-fn admit(db: &Connection, id: i64) -> Result<()> {
+fn admit(db: &Connection, id: i64, path: &Path) -> Result<()> {
     db.prepare_cached(
-        "INSERT INTO eligible(id,size,modified,path,mark,seen)
-        SELECT id,size,modified,path,mark,
+        "INSERT INTO eligible(id,size,modified,path,kind,mark,seen)
+        SELECT id,size,modified,path,?2,mark,
         EXISTS(SELECT 1 FROM seen s WHERE s.id=f.id AND s.revision=f.revision)
         FROM files f WHERE id=?1 AND missing=0
         ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified=excluded.modified,
-        path=excluded.path,mark=excluded.mark,seen=excluded.seen",
+        path=excluded.path,kind=excluded.kind,mark=excluded.mark,seen=excluded.seen",
     )?
-    .execute([id])?;
+    .execute(params![id, media_kind(path).map(|kind| kind as i64)])?;
     Ok(())
 }

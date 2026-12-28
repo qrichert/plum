@@ -112,6 +112,11 @@ impl Worker {
             Outcome::Read(result) => {
                 if self.catalog.record_fingerprint(item, &result)? && result.digest.is_some() {
                     progress.completed += 1;
+                    // A peer can be unchecked or have a different
+                    // decision by the time the read completes.
+                    if self.state.filters.duplicates_only && !self.new_duplicates {
+                        self.new_duplicates = self.catalog.has_duplicate(item.token.id)?;
+                    }
                 }
                 return Ok(());
             }

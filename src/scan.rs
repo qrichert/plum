@@ -37,6 +37,12 @@ pub enum Status {
     Excluded,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
 #[derive(Debug)]
 pub enum Batch {
     Status(i64, Status),
@@ -143,6 +149,20 @@ pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
 /// Recognize system Trash paths without reopening the observed file.
 pub fn in_trash(file: &Observation) -> bool {
     home_trash(&file.path) || volume_trash(file.relative.components())
+}
+
+/// Classify a native path by its final extension.
+pub fn media_kind(path: &Path) -> Option<MediaKind> {
+    let extension = path.extension()?;
+    match extension.to_ascii_lowercase().as_encoded_bytes() {
+        b"apng" | b"avif" | b"bmp" | b"gif" | b"heic" | b"heif" | b"ico" | b"jfif" | b"jpeg"
+        | b"jpg" | b"jxl" | b"pbm" | b"pgm" | b"png" | b"pnm" | b"ppm" | b"qoi" | b"svg"
+        | b"tga" | b"tif" | b"tiff" | b"webp" => Some(MediaKind::Image),
+        b"3g2" | b"3gp" | b"asf" | b"avi" | b"dv" | b"f4v" | b"flv" | b"m2ts" | b"m2v" | b"m4v"
+        | b"mkv" | b"mov" | b"mp4" | b"mpe" | b"mpeg" | b"mpg" | b"mts" | b"ogv" | b"rm"
+        | b"rmvb" | b"ts" | b"vob" | b"webm" | b"wmv" | b"y4m" => Some(MediaKind::Video),
+        _ => None,
+    }
 }
 
 impl Source {
@@ -331,7 +351,8 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
         parent_volume: &Rc<Volume>,
     ) -> io::Result<Option<Directory>> {
         let is_directory = metadata.is_dir();
-        if is_link(metadata) || !(is_directory || metadata.is_file() && is_media(path)) {
+        if is_link(metadata) || !(is_directory || metadata.is_file() && media_kind(path).is_some())
+        {
             return Ok(None);
         }
         let mount = !parent_volume.contains(path, metadata);
@@ -547,62 +568,6 @@ fn error_status(error: &io::Error) -> Status {
     }
 }
 
-fn is_media(path: &Path) -> bool {
-    let Some(extension) = path.extension() else {
-        return false;
-    };
-    matches!(
-        extension.to_ascii_lowercase().as_encoded_bytes(),
-        b"apng"
-            | b"avif"
-            | b"bmp"
-            | b"gif"
-            | b"heic"
-            | b"heif"
-            | b"ico"
-            | b"jfif"
-            | b"jpeg"
-            | b"jpg"
-            | b"jxl"
-            | b"pbm"
-            | b"pgm"
-            | b"png"
-            | b"pnm"
-            | b"ppm"
-            | b"qoi"
-            | b"svg"
-            | b"tga"
-            | b"tif"
-            | b"tiff"
-            | b"webp"
-            | b"3g2"
-            | b"3gp"
-            | b"asf"
-            | b"avi"
-            | b"dv"
-            | b"f4v"
-            | b"flv"
-            | b"m2ts"
-            | b"m2v"
-            | b"m4v"
-            | b"mkv"
-            | b"mov"
-            | b"mp4"
-            | b"mpe"
-            | b"mpeg"
-            | b"mpg"
-            | b"mts"
-            | b"ogv"
-            | b"rm"
-            | b"rmvb"
-            | b"ts"
-            | b"vob"
-            | b"webm"
-            | b"wmv"
-            | b"y4m"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +579,46 @@ mod tests {
     const VOLUME_TRASH: &str = ".tRaShEs";
     #[cfg(windows)]
     const VOLUME_TRASH: &str = "$recycle.bin";
+
+    #[test]
+    fn image_formats_include_animated_images() {
+        for extension in [
+            "aPng", "avif", "bmp", "GiF", "heic", "heif", "ico", "jfif", "jpeg", "jpg", "jxl",
+            "pbm", "pgm", "png", "pnm", "ppm", "qoi", "svg", "tga", "tif", "tiff", "webp",
+        ] {
+            let path = PathBuf::from("photo").with_extension(extension);
+            assert_eq!(media_kind(&path), Some(MediaKind::Image), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn video_formats_accept_mixed_case_extensions() {
+        for extension in [
+            "3g2", "3gp", "asf", "avi", "dv", "f4v", "flv", "m2ts", "m2v", "m4v", "mkv", "MoV",
+            "mp4", "mpe", "mpeg", "mpg", "mts", "ogv", "rm", "rmvb", "ts", "vob", "webm", "wmv",
+            "y4m",
+        ] {
+            let path = PathBuf::from("video").with_extension(extension);
+            assert_eq!(media_kind(&path), Some(MediaKind::Video), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn media_kind_requires_a_supported_final_extension() {
+        for path in ["no-extension", ".jpg", "photo.png.txt", "album.mov/README"] {
+            assert_eq!(media_kind(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_kind_accepts_non_utf8_file_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"photo-\xff.JPEG"));
+        assert_eq!(media_kind(path), Some(MediaKind::Image));
+    }
 
     #[test]
     fn enabled_exclusions_match_components_at_any_depth() {

@@ -8,6 +8,7 @@ CREATE TEMP TABLE eligible (
     size INTEGER NOT NULL,
     modified INTEGER,
     path BLOB NOT NULL,
+    kind INTEGER,
     mark INTEGER NOT NULL,
     visited INTEGER NOT NULL DEFAULT 0,
     seen INTEGER NOT NULL DEFAULT 0,
@@ -23,10 +24,37 @@ CREATE TEMP TABLE eligible (
 CREATE INDEX largest ON eligible(size_order, id) WHERE mark = 0 OR seen;
 CREATE INDEX newest ON eligible(undated, date_order, id) WHERE mark = 0 OR seen;
 CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0 OR seen;
--- PERF: Count pending files without looking up the mark of every
--- row in a browsing index, including those kept for corrections.
-CREATE INDEX remaining ON eligible(id) WHERE mark = 0;
+-- PERF: Cover filtered counts without fetching each pending row.
+-- Keep ID first so size bounds do not displace the ordered indexes.
+CREATE INDEX remaining ON eligible(id,kind,size,mark) WHERE mark = 0;
 CREATE INDEX deferred ON eligible(mark) WHERE mark > 0;
+
+-- Every known path counts, including copies on disconnected drives.
+CREATE TEMP VIEW duplicates AS
+    SELECT f.id,f.revision,f.mark,f.size,f.digest FROM files f
+    WHERE f.missing=0 AND f.digest IS NOT NULL AND EXISTS (
+        SELECT 1 FROM files c WHERE c.size=f.size AND c.digest=f.digest
+        AND c.missing=0 AND c.id<>f.id
+    );
+
+-- Filters live for one connection. Keep the complete scan available
+-- for saved files, Undo, and Trash even when Review hides a file.
+CREATE TEMP TABLE review_filters (
+    id INTEGER PRIMARY KEY,
+    kind INTEGER,
+    minimum INTEGER NOT NULL DEFAULT 0,
+    maximum INTEGER,
+    duplicates_only INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO review_filters(id) VALUES (1);
+
+CREATE TEMP VIEW review_queue AS
+    SELECT eligible.* FROM review_filters r CROSS JOIN eligible
+    WHERE r.id=1 AND (r.kind IS NULL OR eligible.kind=r.kind)
+      AND size>=r.minimum AND (r.maximum IS NULL OR size<=r.maximum)
+      AND (NOT r.duplicates_only OR EXISTS (
+          SELECT 1 FROM duplicates WHERE id=eligible.id
+      ));
 
 -- Explicitly visited copies participate in history and Undo without
 -- expanding the normal queue or changing the meaning of a full scan.

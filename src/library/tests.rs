@@ -3,6 +3,7 @@ use std::path::Path;
 use super::*;
 use crate::identity::Observation;
 use crate::review::Decision;
+use crate::scan::MediaKind;
 use crate::test_support::Fixture;
 
 #[test]
@@ -624,6 +625,147 @@ fn browsing_forward_preserves_bypassed_files() {
     decide(&mut worker, Decision::Keep);
     assert_eq!(path(&worker), first);
     assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
+fn filters_keep_a_matching_preview_and_reset_only_on_reopen() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 3);
+    let mut worker = review(&dir);
+    let before = worker.state.clone();
+    let videos = ReviewFilters::parse(Some(MediaKind::Video), "", "", false).unwrap();
+    filter(&mut worker, videos);
+    assert_eq!(worker.state.preview(), before.preview());
+    assert_eq!(worker.state.remaining, 1);
+    assert_eq!(worker.state.found, 3);
+    assert!(worker.scan.is_none());
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    worker.update_snapshot().unwrap();
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.preview(), before.preview());
+    finish(&mut worker);
+    assert_eq!(worker.state.filters, videos);
+    assert_eq!(worker.state.remaining, 1);
+    assert_eq!(path(&worker), video.path);
+    drop(worker);
+
+    let reopened = open(&dir);
+    assert_eq!(reopened.state.filters, ReviewFilters::default());
+    assert_eq!(reopened.state.remaining, 3);
+    assert_eq!(reopened.state.sort, Sort::Path);
+}
+
+#[test]
+fn filtering_out_the_preview_restarts_in_order_without_deciding_it() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 3);
+    let mut worker = review(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    assert!(path(&worker).ends_with("one.jpg"));
+    assert!(worker.state.undo.is_none());
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("two.jpg"));
+    decide(&mut worker, Decision::Keep);
+    assert!(path(&worker).ends_with("one.jpg"));
+    decide(&mut worker, Decision::Skip);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.skipped, 1);
+    filter(&mut worker, ReviewFilters::default());
+    assert_eq!(path(&worker), video.path);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
+fn undo_outside_the_filter_is_a_single_explicit_correction() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 3);
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Keep);
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), video.path);
+    assert_eq!(worker.state.remaining, 2);
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("two.jpg"));
+    act(&mut worker, Action::Previous);
+    assert!(path(&worker).ends_with("two.jpg"));
+    assert_eq!(worker.state.kept, 0);
+}
+
+#[test]
+fn next_returns_to_the_filtered_skip_pass_after_undoing_a_hidden_file() {
+    let dir = Fixture::new();
+    let image = media(&dir, "photo.jpg", 2);
+    let video = media(&dir, "clip.mp4", 1);
+    let mut worker = start_review(&dir);
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Keep);
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    act(&mut worker, Action::ReviewSkipped);
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), video.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), image.path);
+}
+
+#[test]
+fn clearing_filters_in_a_skipped_pass_reveals_earlier_undecided_files() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 2);
+    let image = media(&dir, "photo.jpg", 1);
+    let mut worker = start_review(&dir);
+    assert_eq!(path(&worker), video.path);
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::ReviewSkipped);
+    filter(&mut worker, ReviewFilters::default());
+    assert_eq!(path(&worker), image.path);
+    assert_eq!(worker.state.remaining, 2);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), video.path);
+}
+
+#[test]
+fn filters_hide_skipped_history_without_readmitting_a_reskip() {
+    let dir = Fixture::new();
+    media(&dir, "first.jpg", 4);
+    media(&dir, "hidden.mov", 3);
+    media(&dir, "last.jpg", 2);
+    let mut worker = start_review(&dir);
+    for _ in 0..3 {
+        decide(&mut worker, Decision::Skip);
+    }
+    act(&mut worker, Action::ReviewSkipped);
+    act(&mut worker, Action::Next);
+    act(&mut worker, Action::Next);
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    assert_eq!((worker.state.remaining, worker.state.skipped), (2, 2));
+    act(&mut worker, Action::Previous);
+    assert!(path(&worker).ends_with("first.jpg"));
+    decide(&mut worker, Decision::Skip);
+    assert!(path(&worker).ends_with("last.jpg"));
+    assert_eq!(worker.state.remaining, 1);
+    decide(&mut worker, Decision::Keep);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.skipped, 1);
+    filter(&mut worker, ReviewFilters::default());
+    assert!(worker.state.current.is_none());
+    act(&mut worker, Action::ReviewSkipped);
+    assert!(path(&worker).ends_with("hidden.mov"));
+}
+
+fn filter(worker: &mut Worker, filters: ReviewFilters) {
+    worker.handle(Command::Filter(filters)).unwrap();
+    worker.update_snapshot().unwrap();
 }
 
 #[test]
@@ -1304,6 +1446,80 @@ fn unchecked_copies_are_hashed_without_discovering_more_files() {
 }
 
 #[test]
+fn changing_filters_ends_copy_detours_and_replaces_their_history_edges() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+    filter(&mut worker, images);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("other/copy.jpg"));
+    act(&mut worker, Action::Next);
+    act(&mut worker, Action::Previous);
+    assert!(path(&worker).ends_with("other/copy.jpg"));
+    worker
+        .handle(Command::ReviewCopies(
+            worker.state.current.as_ref().unwrap().token,
+        ))
+        .unwrap();
+    filter(&mut worker, ReviewFilters::default());
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert!(path(&worker).ends_with("main/origin.jpg"));
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("main/next.jpg"));
+    act(&mut worker, Action::Previous);
+    assert!(path(&worker).ends_with("main/origin.jpg"));
+}
+
+#[test]
+fn duplicate_filter_withdraws_the_preview_when_the_last_copy_changes() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    let duplicates = ReviewFilters::parse(None, "", "", true).unwrap();
+    filter(&mut worker, duplicates);
+    assert_eq!(worker.state.summary(), "Looking for duplicates…");
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.remaining, 1);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    fs::write(dir.0.join("other/copy.jpg"), b"changed").unwrap();
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.remaining, 0);
+    assert!(worker.state.copies.is_none());
+    assert!(worker.state.summary().contains("incomplete"));
+}
+
+#[test]
+fn a_previous_copy_visit_cannot_bypass_the_filter_on_a_normal_return() {
+    let dir = Fixture::new();
+    media(&dir, "a.jpg", 4);
+    media(&dir, "b.jpg", 4);
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    filter(
+        &mut worker,
+        ReviewFilters::parse(None, "", "", true).unwrap(),
+    );
+    let origin = worker.state.current.clone().unwrap();
+    worker.handle(Command::ReviewCopies(origin.token)).unwrap();
+    act(&mut worker, Action::Next);
+    let copy = worker.state.current.as_ref().unwrap().token;
+    worker.handle(Command::EndCopies).unwrap();
+    act(&mut worker, Action::Previous);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, copy);
+    fs::write(origin.path, b"changed").unwrap();
+    worker.show_copies(copy, CopyDirection::First).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.current.is_none());
+}
+
+#[test]
 fn a_copy_detour_preserves_the_queue_and_allows_undo_and_correction() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);
@@ -1328,6 +1544,10 @@ fn a_copy_detour_preserves_the_queue_and_allows_undo_and_correction() {
     act(&mut worker, Action::Undo);
     assert_eq!(path(&worker), copy);
     assert_eq!(worker.state.rejected, 0);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), origin.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), copy);
     decide(&mut worker, Decision::Keep);
     assert_eq!(worker.state.kept, 2);
     assert_eq!(path(&worker), dir.0.join("main/next.jpg"));
@@ -1514,7 +1734,47 @@ fn a_cancelled_read_cannot_publish_after_an_exclusion() {
 #[test]
 fn hash_updates_cannot_acknowledge_commands_or_restart_the_preview() {
     let dir = Fixture::new();
+    let worker = with_unchecked_copy(&dir);
+    let (initial, updates) = hash_updates(worker);
+    for state in &updates {
+        assert_eq!(initial.preview(), state.preview());
+    }
+    assert_eq!(updates.last().unwrap().copy_marker, CopyMarker::Available);
+}
+
+#[test]
+fn duplicate_filter_wakes_up_when_an_unchecked_peer_finishes_hashing() {
+    let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker.show_copies(origin, CopyDirection::First).unwrap();
+    let peer = worker.state.copies.as_ref().unwrap().rows[0].clone();
+    worker.catalog.admit_copy(peer.token).unwrap();
+    worker.catalog.decide(peer.token, Decision::Keep).unwrap();
+    worker.catalog.invalidate_fingerprint(peer.token).unwrap();
+    worker.refresh().unwrap();
+    finish(&mut worker);
+    filter(
+        &mut worker,
+        ReviewFilters::parse(None, "", "", true).unwrap(),
+    );
+
+    // Only the unchecked peer still needs a digest. Change its mark
+    // while the read is in flight so the job token is stale.
+    let saved = worker.catalog.saved(true, 0, 1).unwrap().remove(0);
+    assert!(!saved.available);
+    assert!(!worker.hash_step().unwrap());
+    worker.catalog.reset(saved.token, &saved.path).unwrap();
+    let (initial, updates) = hash_updates(worker);
+    assert!(initial.preview().is_none());
+    let last = updates.last().unwrap();
+    assert_eq!(last.remaining, 1);
+    assert_eq!(last.current.as_ref().unwrap().token, origin);
+    assert_eq!(last.copy_marker, CopyMarker::Available);
+}
+
+fn hash_updates(mut worker: Worker) -> (Snapshot, Vec<Snapshot>) {
     let (commands, requests) = mpsc::channel();
     let (updates, results) = mpsc::sync_channel(2);
     let thread = thread::spawn(move || {
@@ -1525,17 +1785,19 @@ fn hash_updates_cannot_acknowledge_commands_or_restart_the_preview() {
     let timeout = Duration::from_secs(10);
     let (initial, ready) = results.recv_timeout(timeout).unwrap();
     assert!(ready);
+    let mut snapshots = Vec::new();
     loop {
         let (state, ack) = results.recv_timeout(timeout).unwrap();
         assert!(!ack);
-        assert_eq!(initial.preview(), state.preview());
-        if !state.hashing.active {
-            assert_eq!(state.copy_marker, CopyMarker::Available);
+        let active = state.hashing.active;
+        snapshots.push(state);
+        if !active {
             break;
         }
     }
     drop(commands);
     thread.join().unwrap();
+    (initial, snapshots)
 }
 
 fn with_unchecked_copy(dir: &Fixture) -> Worker {

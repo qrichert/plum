@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::Action;
-use crate::catalog::{Catalog, Result, Saved, Selection, Sort, Token, Totals, Warnings};
+use crate::catalog::{
+    Catalog, Result, ReviewFilters, Saved, Selection, Sort, Token, Totals, Warnings,
+};
 use crate::external;
 use crate::identity::Observation;
 use crate::scan::{self, Batch, Source, Status};
@@ -53,6 +55,7 @@ pub struct Snapshot {
     pub page: Page,
     pub sources: Vec<(Source, Option<Status>)>,
     pub sort: Sort,
+    pub filters: ReviewFilters,
     pub scanning: bool,
     pub found: usize,
     pub problems: usize,
@@ -151,6 +154,7 @@ pub enum Command {
     Show(Page),
     Refresh,
     Sort(Sort),
+    Filter(ReviewFilters),
     Add {
         paths: Vec<PathBuf>,
         exclude: bool,
@@ -254,14 +258,23 @@ struct Visit {
     copy: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitKind {
+    Queue,
+    Undo,
+    Copy,
+}
+
 struct Worker {
     catalog: Catalog,
     state: Snapshot,
     scan: Option<Receiver<Batch>>,
     history: Vec<Visit>,
     position: usize,
+    explicit_preview: bool,
     pass: Option<i64>,
     hashing: Hashing,
+    new_duplicates: bool,
     copy_review: Option<CopyReview>,
     check: Option<Check>,
     verifier: Option<SyncSender<Verifier>>,
@@ -289,8 +302,10 @@ impl Worker {
             scan: None,
             history: Vec::new(),
             position: 0,
+            explicit_preview: false,
             pass: None,
             hashing: Hashing::new(),
+            new_duplicates: false,
             copy_review: None,
             check: None,
             verifier: None,
@@ -408,8 +423,9 @@ impl Worker {
                 // renderer and querying totals for every batch.
                 continue;
             }
-            if hashing && !ack {
-                // A digest changes only the marker and hash progress.
+            // PERF: Only a new match can grow a filtered queue.
+            // Keep that signal across coalesced hash results.
+            if hashing && !ack && !self.new_duplicates {
                 self.update_copies()?;
             } else {
                 self.update_snapshot()?;
@@ -460,6 +476,20 @@ impl Worker {
             Command::Sort(sort) => {
                 self.catalog.set_sort(sort)?;
                 self.state.sort = sort;
+            }
+            Command::Filter(filters) => {
+                if self.state.filters != filters {
+                    self.catalog.set_filters(filters)?;
+                    self.state.filters = filters;
+                    self.copy_review = None;
+                    self.state.copies = None;
+                    // A detour belongs to the previous selection.
+                    // Keep the skipped pass trail for corrections.
+                    self.explicit_preview = false;
+                    for visit in &mut self.history {
+                        visit.copy = false;
+                    }
+                }
             }
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
@@ -544,7 +574,7 @@ impl Worker {
         self.catalog.begin_scan()?;
         if let Some(item) = &self.state.current {
             if scan::can_pin(&item.path, &sources) {
-                self.catalog.pin(item.token)?;
+                self.catalog.pin(item.token, &item.path)?;
             } else {
                 self.state.current = None;
             }
@@ -620,8 +650,10 @@ impl Worker {
     }
 
     fn update_snapshot(&mut self) -> Result<()> {
+        self.new_duplicates = false;
         if let Some(item) = &self.state.current
-            && self.catalog.current(item.token.id)? != Some(item.token)
+            && (self.catalog.current(item.token.id)? != Some(item.token)
+                || (!self.explicit_preview && !self.catalog.matches_filters(item.token.id)?))
         {
             self.state.current = None;
         }
@@ -670,7 +702,7 @@ impl Worker {
                 if let Some(token) = target {
                     let restored = self.catalog.undo(token)?;
                     if let Some(file) = self.catalog.lookup(restored)? {
-                        self.present(restored, &file)?;
+                        self.present(restored, &file, VisitKind::Undo)?;
                     }
                 }
             }
@@ -681,7 +713,12 @@ impl Worker {
                 // Only retrace visits made in this pass.
                 self.history.clear();
             }
-            Action::Next => self.browse(true)?,
+            Action::Next => {
+                // Leaving an exception resumes the filtered queue
+                // even when there is no unvisited successor.
+                self.explicit_preview = false;
+                self.browse(true)?;
+            }
             Action::Previous => self.browse(false)?,
             _ => {}
         }
@@ -704,7 +741,7 @@ impl Worker {
             .pending_after(anchor, self.state.sort, self.pass)?
         {
             if let Some(file) = self.catalog.verify(next)? {
-                return self.present(next, &file);
+                return self.present(next, &file, VisitKind::Queue);
             }
             self.withdraw_offline_sources()?;
         }
@@ -738,9 +775,15 @@ impl Worker {
             let previous = visit.token;
             if let Some(token) = self.catalog.current(previous.id)?
                 && token.revision == previous.revision
+                && (visit.copy || self.catalog.matches_filters(token.id)?)
                 && let Some(file) = self.catalog.verify(token)?
             {
-                return self.present(token, &file);
+                let kind = if visit.copy {
+                    VisitKind::Copy
+                } else {
+                    VisitKind::Queue
+                };
+                return self.present(token, &file, kind);
             }
             position = if forward { position + 1 } else { position - 1 };
         }
@@ -762,7 +805,7 @@ impl Worker {
     fn browse_selection(&mut self, anchor: Token, forward: bool) -> Result<()> {
         while let Some(next) = self.catalog.browse(self.state.sort, anchor.id, forward)? {
             if let Some(file) = self.catalog.verify(next)? {
-                return self.present(next, &file);
+                return self.present(next, &file, VisitKind::Queue);
             }
             self.withdraw_offline_sources()?;
         }
@@ -778,7 +821,7 @@ impl Worker {
                 .next_candidate(self.state.sort, self.pass, unvisited)?
         {
             if let Some(file) = self.catalog.verify(token)? {
-                self.present(token, &file)?;
+                self.present(token, &file, VisitKind::Queue)?;
                 return Ok(());
             }
             self.withdraw_offline_sources()?;
@@ -789,7 +832,7 @@ impl Worker {
         Ok(())
     }
 
-    fn present(&mut self, token: Token, file: &Observation) -> Result<()> {
+    fn present(&mut self, token: Token, file: &Observation, kind: VisitKind) -> Result<()> {
         self.catalog.visit(token)?;
         let details = self.catalog.details(token)?;
         self.position = if let Some(index) = self
@@ -802,6 +845,10 @@ impl Worker {
             self.history.push(Visit { token, copy: false });
             self.history.len() - 1
         };
+        // Copy history survives Undo. Permission to leave the queue
+        // belongs only to the current explicit visit.
+        self.history[self.position].copy |= kind == VisitKind::Copy;
+        self.explicit_preview = kind != VisitKind::Queue;
         self.state.current = Some(Item {
             token,
             path: file.path.clone(),
@@ -877,6 +924,18 @@ impl Snapshot {
         }
         if self.found == 0 {
             return "No media in the selected folders".into();
+        }
+        if self.filters.duplicates_only && self.hashing.completed < self.hashing.total {
+            if self.hashing.paused {
+                return "No matches · Duplicate checks paused".into();
+            }
+            if self.hashing.active {
+                return "Looking for duplicates…".into();
+            }
+            return "No matches · Duplicate checks incomplete".into();
+        }
+        if self.filters != ReviewFilters::default() {
+            return "No files left matching these filters".into();
         }
         format!(
             "Review complete   ·   {} kept   ·   {} rejected",

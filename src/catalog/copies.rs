@@ -151,14 +151,18 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn has_duplicate(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM duplicates WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
     pub fn copy_group(&self, origin: Token) -> Result<Option<CopyGroup>> {
         Ok(self
             .db
             .prepare_cached(
-                "SELECT f.size,f.digest FROM files f WHERE f.id=?1 AND f.revision=?2
-             AND f.mark=?3 AND f.missing=0 AND f.digest IS NOT NULL AND EXISTS(
-             SELECT 1 FROM files c WHERE c.size=f.size AND c.digest=f.digest
-             AND c.missing=0 AND c.id<>f.id)",
+                "SELECT size,digest FROM duplicates WHERE id=?1 AND revision=?2 AND mark=?3",
             )?
             .query_row(
                 params![origin.id, origin.revision, origin.mark.value()],

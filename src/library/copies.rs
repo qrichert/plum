@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, Worker};
+use super::{CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, VisitKind, Worker};
 use crate::catalog::{CopyGroup, IndexedFile, Result, Token};
 use crate::identity::Observation;
 use crate::review::Decision;
@@ -178,8 +178,7 @@ impl Worker {
                     continue;
                 }
                 self.catalog.admit_copy(item.token)?;
-                self.present(item.token, &item.file)?;
-                self.history[self.position].copy = true;
+                self.present(item.token, &item.file, VisitKind::Copy)?;
                 self.copy_review = Some(review);
                 return Ok(true);
             }
