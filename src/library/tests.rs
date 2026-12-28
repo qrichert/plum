@@ -2029,6 +2029,44 @@ fn act(worker: &mut Worker, action: Action) {
 }
 
 #[test]
+fn library_progress_ignores_review_filters_and_includes_offline_and_unchecked_files() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Keep);
+    filter(
+        &mut worker,
+        ReviewFilters::parse(Some(MediaKind::Video), "", "", true).unwrap(),
+    );
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    worker.update_snapshot().unwrap();
+    let progress = LibraryProgress {
+        total: 3,
+        treated: 1,
+        skipped: 1,
+    };
+    assert_eq!(worker.state.library_progress, Some(progress));
+    fs::rename(dir.0.join("main"), dir.0.join("offline")).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.library_progress, Some(progress));
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.join("other")],
+            exclude: true,
+        })
+        .unwrap();
+    finish(&mut worker);
+    assert_eq!(
+        worker.state.library_progress,
+        Some(LibraryProgress {
+            total: 2,
+            ..progress
+        })
+    );
+}
+
+#[test]
 fn folders_count_unchecked_matches_but_require_a_scan_for_recoverable_bytes() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);

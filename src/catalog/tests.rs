@@ -576,7 +576,23 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
         .unwrap();
     let item = catalog.next_trash().unwrap().unwrap();
     assert_eq!(item.token, row.token);
+    assert_eq!(
+        catalog.library_progress().unwrap(),
+        LibraryProgress {
+            total: 2,
+            treated: 2,
+            skipped: 0
+        }
+    );
     catalog.trash_succeeded(&item).unwrap();
+    assert_eq!(
+        catalog.library_progress().unwrap(),
+        LibraryProgress {
+            total: 1,
+            treated: 1,
+            skipped: 0
+        }
+    );
     assert!(catalog.next_trash().unwrap().is_none());
     assert!(catalog.lookup(item.token).unwrap().is_none());
     assert_eq!(catalog.rejection_totals().unwrap().count, 1);

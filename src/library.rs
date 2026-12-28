@@ -14,8 +14,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, DuplicateTotals, Result, ReviewFilters, Saved, Selection, Sort, Token, Totals,
-    Warnings,
+    Catalog, DuplicateTotals, LibraryProgress, Result, ReviewFilters, Saved, Selection, Sort,
+    Token, Totals, Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -86,6 +86,7 @@ pub struct Snapshot {
     pub copies: Option<CopyPage>,
     pub hashing: HashProgress,
     pub duplicate_totals: Option<DuplicateTotals>,
+    pub library_progress: Option<LibraryProgress>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -694,6 +695,7 @@ impl Worker {
 
     fn refresh(&mut self) -> Result<()> {
         self.clear_selections()?;
+        self.state.library_progress = None;
         let sources = self.catalog.sources()?;
         self.hashing.cancel();
         self.state.hashing = HashProgress {
@@ -811,6 +813,13 @@ impl Worker {
         self.state.kept = counts.kept;
         self.state.rejected = counts.rejected;
         self.state.undo = self.catalog.undo_target()?;
+        // PERF: While Folders is open, hashing changes fingerprints
+        // but never decisions. Recount on entry and after a scan.
+        if self.state.page != Page::Folders || self.state.scanning {
+            self.state.library_progress = None;
+        } else if self.state.library_progress.is_none() {
+            self.state.library_progress = Some(self.catalog.library_progress()?);
+        }
         if self.state.page == Page::Rejected && !self.state.scanning {
             self.update_rejections()?;
         } else {

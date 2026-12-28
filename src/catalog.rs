@@ -16,7 +16,7 @@ use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encod
 use crate::scan::{Source, media_kind, selected};
 
 pub use copies::{CopyGroup, DuplicateTotals, IndexedFile};
-pub use review::{ReviewFilters, Saved, Sort, Token, format_size};
+pub use review::{LibraryProgress, ReviewFilters, Saved, Sort, Token, format_size};
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

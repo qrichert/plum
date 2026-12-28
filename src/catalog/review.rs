@@ -138,6 +138,13 @@ pub struct Counts {
     pub rejected: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryProgress {
+    pub total: u64,
+    pub treated: u64,
+    pub skipped: u64,
+}
+
 pub struct ResumePoint {
     pub item: IndexedFile,
     pub pass: Option<i64>,
@@ -310,6 +317,23 @@ impl Catalog {
             Some(date) => format!("{amount}   ·   Modified {date}"),
             None => amount,
         })
+    }
+
+    /// Include saved observations on unchecked or disconnected drives.
+    /// Only confirmed absences and active exclusions leave the total.
+    pub fn library_progress(&self) -> Result<LibraryProgress> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*),COUNT(*) FILTER (WHERE mark<0),
+             COUNT(*) FILTER (WHERE mark>0) FROM visible_files",
+            [],
+            |row| {
+                Ok(LibraryProgress {
+                    total: row.get(0)?,
+                    treated: row.get(1)?,
+                    skipped: row.get(2)?,
+                })
+            },
+        )?)
     }
 
     pub fn counts(&self) -> Result<Counts> {

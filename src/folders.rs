@@ -268,6 +268,25 @@ fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Comma
         .id_salt("sources")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if let Some(progress) = state.library_progress
+                && progress.total > 0
+            {
+                let left = progress.total - progress.treated;
+                // Round down so 100% requires a decision on every file.
+                let percent = 100 * u128::from(progress.treated) / u128::from(progress.total);
+                ui.heading("Library progress");
+                ui.add(
+                    egui::Label::new(format!(
+                        "{left} of {} left · {} skipped · {percent}% treated",
+                        progress.total, progress.skipped
+                    ))
+                    .wrap(),
+                );
+                ui.add(egui::Label::new(RichText::new(
+                    "Includes unchecked and offline folders. Skipped files still need a decision."
+                ).color(SECONDARY)).wrap());
+                ui.add_space(6.0);
+            }
             for exclude in [false, true] {
                 source_group(ui, state, exclude, busy, command);
                 ui.add_space(6.0);
@@ -1129,6 +1148,31 @@ mod tests {
             click(&state, false, "Resume"),
             Some(Command::HashPause(false))
         ));
+    }
+
+    #[test]
+    fn library_progress_includes_skips_in_the_remainder_and_never_rounds_up_to_done() {
+        for (total, treated, skipped, expected) in [
+            (100, 50, 15, "50 of 100 left · 15 skipped · 50% treated"),
+            (500, 499, 0, "1 of 500 left · 0 skipped · 99% treated"),
+            (1, 1, 0, "0 of 1 left · 0 skipped · 100% treated"),
+            (0, 0, 0, ""),
+        ] {
+            let state = Snapshot {
+                library_progress: Some(crate::catalog::LibraryProgress {
+                    total,
+                    treated,
+                    skipped,
+                }),
+                ..Snapshot::default()
+            };
+            let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+            let heading = has_text(&frame, "Library progress");
+            let shown = has_text(&frame, expected);
+            frame.drop_without_applying_deltas();
+            assert_eq!(heading, total > 0);
+            assert!(total == 0 || shown, "{expected}");
+        }
     }
 
     #[test]
