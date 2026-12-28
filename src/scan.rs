@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::identity::{Observation, Volume, check_directories, is_link};
+use crate::identity::{Observation, Volume, check_directories, has_volume_id, is_link};
 
 const BATCH_SIZE: usize = 64;
 const BATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -118,9 +118,15 @@ pub fn known_status(file: &Observation, sources: &[Source]) -> Status {
     known_file_status(file, parent, available)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Preview,
+    Trash,
+}
+
 /// A pinned preview bypasses the walk, so verify its most specific
 /// included root just as the walker does before entering it.
-pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
+pub fn can_pin(path: &Path, sources: &[Source], purpose: Purpose) -> bool {
     if home_trash(path) || excluded(path, sources) {
         return false;
     }
@@ -132,9 +138,9 @@ pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
         return false;
     };
     read_root(&source.path).is_ok_and(|(volume, root)| {
-        let online = sources.iter().any(|s| {
-            s.enabled && !s.exclude && s.path == source.path && s.status(&root) == Status::Online
-        });
+        let online = sources
+            .iter()
+            .any(|s| s.enabled && !s.exclude && s.path == source.path && s.allows(&root, purpose));
         if !online || volume_path_in_trash(path, &volume) {
             return false;
         }
@@ -180,6 +186,16 @@ impl Source {
             || home_trash(&self.path)
             || volume_trash(self.relative.components())
             || excluded(&self.path, sources)
+    }
+
+    fn allows(&self, root: &Observation, purpose: Purpose) -> bool {
+        match self.status(root) {
+            Status::Online => true,
+            // SECURITY: Review can resume on an exact match.
+            // Trash always requires persistent file IDs.
+            Status::Uncertain => purpose == Purpose::Preview && has_volume_id(&root.volume),
+            _ => false,
+        }
     }
 
     fn status(&self, root: &Observation) -> Status {
@@ -806,6 +822,24 @@ mod tests {
             batches.as_slice(),
             [Batch::Status(1, Status::Excluded), Batch::Finished]
         ));
+    }
+
+    #[test]
+    fn portable_drive_allows_preview_only_on_the_original_volume() {
+        let dir = Fixture::new();
+        let mut source = source(1, &dir.0);
+        let mut root = read_root(&dir.0).unwrap().1;
+        root.volume = "macos:portable".into();
+        root.reliable = false;
+        source.volume.clone_from(&root.volume);
+        source.object = None;
+        assert!(source.allows(&root, Purpose::Preview));
+        assert!(!source.allows(&root, Purpose::Trash));
+        root.volume = "macos:another".into();
+        assert!(!source.allows(&root, Purpose::Preview));
+        root.volume = "unverified:1:mount".into();
+        source.volume.clone_from(&root.volume);
+        assert!(!source.allows(&root, Purpose::Preview));
     }
 
     #[test]

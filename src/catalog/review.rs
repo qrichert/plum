@@ -286,7 +286,7 @@ impl Catalog {
                 f.created,f.changed,f.links,f.id,f.revision,f.mark,s.skip_limit,s.playhead
              FROM settings s JOIN visible_files f
              ON f.id=s.current_file AND f.revision=s.current_revision
-             WHERE s.id=1 AND f.reliable AND (f.mark=0 OR f.mark BETWEEN 1 AND s.skip_limit)",
+             WHERE s.id=1 AND (f.mark=0 OR f.mark BETWEEN 1 AND s.skip_limit)",
                 [],
                 |row| {
                     Ok(ResumePoint {
@@ -299,7 +299,8 @@ impl Catalog {
             .optional()?;
         let Some(point) = point else { return Ok(None) };
         let file = &point.item.file;
-        if !scan::can_pin(&file.path, sources)
+        if !file.can_resume_exact_match()
+            || !scan::can_pin(&file.path, sources, scan::Purpose::Preview)
             || !Observation::read(&file.path).is_ok_and(|now| now == *file)
         {
             return Ok(None);

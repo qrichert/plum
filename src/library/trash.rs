@@ -343,7 +343,10 @@ pub(super) fn verified_file(
     sources: &[scan::Source],
 ) -> std::result::Result<File, CheckFailure> {
     let file = &item.file;
-    if scan::in_trash(file) || !scan::can_pin(&file.path, sources) {
+    if !file.reliable
+        || scan::in_trash(file)
+        || !scan::can_pin(&file.path, sources, scan::Purpose::Trash)
+    {
         return Err(CheckFailure::Folder);
     }
     file.open_verified().map_err(|error| match error.kind() {

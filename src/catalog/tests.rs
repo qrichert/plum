@@ -1163,6 +1163,82 @@ fn failed_write_rolls_back_both_the_action_and_the_queue() {
 }
 
 #[test]
+fn portable_drive_keeps_exact_matches_without_authorizing_trash() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files: Vec<_> = (1..=4).map(observation).collect();
+    for file in &mut files {
+        file.volume = "macos:portable".into();
+        file.reliable = false;
+    }
+    seed_include(
+        &catalog.db,
+        &files[0].volume,
+        Path::new("trip"),
+        Path::new("/drive").join("trip").as_path(),
+    );
+    load_folder_rules(&catalog.db).unwrap();
+    catalog.merge(&files).unwrap();
+    for (id, decision) in (1..).zip([Decision::Keep, Decision::Skip, Decision::Delete]) {
+        let item = catalog.pending_file(id).unwrap().unwrap();
+        catalog
+            .record_fingerprint(
+                &item,
+                &Fingerprint {
+                    sample: [1; 16],
+                    digest: Some([2; 32]),
+                },
+            )
+            .unwrap();
+        catalog.change(item.token, Some(decision)).unwrap();
+    }
+    let pending = catalog.current(4).unwrap().unwrap();
+    drop(catalog);
+
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.merge(&files).unwrap();
+    assert_eq!(catalog.current(4).unwrap(), Some(pending));
+    assert_eq!(catalog.hash_counts().unwrap(), (3, 4));
+    let counts = catalog.counts().unwrap();
+    assert_eq!((counts.kept, counts.skipped, counts.rejected), (1, 1, 1));
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    assert!(catalog.inspection_batch(0, 10).unwrap().is_empty());
+    assert!(catalog.next_trash().unwrap().is_none());
+}
+
+#[test]
+fn portable_drive_resets_marks_for_incomplete_or_changed_evidence() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files: Vec<_> = (1..=5).map(observation).collect();
+    for file in &mut files {
+        file.volume = "macos:portable".into();
+        file.reliable = false;
+    }
+    files[0].stamp.created = None;
+    seed_include(
+        &catalog.db,
+        &files[0].volume,
+        Path::new("trip"),
+        Path::new("/drive").join("trip").as_path(),
+    );
+    load_folder_rules(&catalog.db).unwrap();
+    catalog.merge(&files).unwrap();
+    for id in 1..=5 {
+        let token = catalog.current(id).unwrap().unwrap();
+        catalog.change(token, Some(Decision::Keep)).unwrap();
+    }
+    files[1].stamp.object = Some(vec![88]);
+    files[2].stamp.changed = Some(42);
+    files[3].stamp.links = Some(2);
+    files[4].path = Path::new("/elsewhere").join(&files[4].relative);
+    catalog.begin_scan().unwrap();
+    catalog.merge(&files).unwrap();
+    assert_eq!(catalog.counts().unwrap().remaining, 5);
+}
+
+#[test]
 fn an_unverified_revision_never_inherits_a_rejection() {
     let dir = Fixture::new();
     let mut catalog = catalog_with_synthetic_includes(&dir);

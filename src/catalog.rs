@@ -342,7 +342,11 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
         let same = !missing && file.reliable && reliable && classify_change(&old, stamp, false);
         // PERF: A refresh of unchanged files only touches the temporary
         // selection. Avoid rewriting the persistent catalog.
-        if same && old == *stamp && old_path == path {
+        if !missing
+            && old == *stamp
+            && old_path == path
+            && (same || (!reliable && !file.reliable && file.can_resume_exact_match()))
+        {
             return Ok(id);
         }
         (Some(id), same)

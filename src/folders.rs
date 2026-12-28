@@ -512,7 +512,7 @@ fn source_status(status: Option<Status>) -> (&'static str, Color32) {
     match status {
         Some(Status::Online) => ("Online", SECONDARY),
         Some(Status::Uncertain) => (
-            "No stable file IDs · Some files may need a fresh review.",
+            "No stable file IDs · Trash unavailable. Changed files need review.",
             WARNING,
         ),
         Some(Status::Offline) => ("Offline", WARNING),

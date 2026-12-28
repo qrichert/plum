@@ -63,6 +63,20 @@ impl Observation {
         volume.observe(path, &metadata)
     }
 
+    /// Reuse review state only on a known volume and only after an
+    /// exact match, including path and all metadata. A drive without
+    /// persistent IDs could reuse a number for an indistinguishable
+    /// replacement. Its marks are reversible and never authorize Trash.
+    pub fn can_resume_exact_match(&self) -> bool {
+        self.reliable
+            || (has_volume_id(&self.volume)
+                && self.stamp.object.is_some()
+                && self.stamp.modified.is_some()
+                && self.stamp.created.is_some()
+                && self.stamp.changed.is_some()
+                && self.stamp.links.is_some())
+    }
+
     pub fn open_verified(&self) -> io::Result<File> {
         let volume = self.verify_path()?;
         #[cfg(unix)]
@@ -357,6 +371,11 @@ fn require_file(metadata: &Metadata) -> io::Result<()> {
 
 fn changed_file(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// A device number or mount path alone can refer to another drive.
+pub fn has_volume_id(key: &str) -> bool {
+    key.starts_with("macos:") || key.starts_with("windows:") || key.starts_with("linux:")
 }
 
 fn uncertain_key(root: &Path, device: u64) -> String {

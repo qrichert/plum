@@ -1397,6 +1397,41 @@ fn resume_opens_rejected_without_restoring_selection_or_inspection() {
 }
 
 #[test]
+fn closing_the_window_saves_the_current_video_through_the_worker_channel() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 2);
+    if !video.reliable {
+        return;
+    }
+    media(&dir, "other.mp4", 5);
+    let mut worker = start_review(&dir);
+    decide(&mut worker, Decision::Keep);
+    let token = worker.state.current.as_ref().unwrap().token;
+    let (commands, requests) = mpsc::channel();
+    let (updates, receiver) = mpsc::sync_channel(1);
+    let library = Library {
+        commands,
+        updates: receiver,
+        state: worker.state.clone(),
+        failed: false,
+        pending: 0,
+        playback_busy: Arc::new(AtomicBool::new(false)),
+    };
+    let thread = thread::spawn(move || {
+        worker
+            .run(&requests, &updates, &egui::Context::default())
+            .unwrap();
+    });
+    library.shutdown(Some((token, 12.5)), None);
+    thread.join().unwrap();
+    media(&dir, "new.mp4", 7);
+    let worker = open(&dir);
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(path(&worker), video.path);
+    assert_eq!(worker.state.resume, Some((token, 12.5)));
+}
+
+#[test]
 fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
     let dir = Fixture::new();
     let mut worker = review(&dir);

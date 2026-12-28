@@ -721,7 +721,7 @@ impl Worker {
         self.revalidate()?;
         self.catalog.begin_scan()?;
         if let Some(item) = &self.state.current {
-            if scan::can_pin(&item.path, &sources) {
+            if scan::can_pin(&item.path, &sources, scan::Purpose::Preview) {
                 self.catalog.pin(item.token, &item.path)?;
             } else {
                 self.state.current = None;
