@@ -764,6 +764,7 @@ impl Worker {
                 self.catalog.merge(&files)?;
                 self.state.found += files.len();
             }
+            Batch::Sidecars(files) => self.catalog.hide_sidecars(&files)?,
             Batch::Problem(path, reason) => {
                 self.state.problems += 1;
                 self.state.last_problem = Some(format!("{} — {reason}", path.display()));

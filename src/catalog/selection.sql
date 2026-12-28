@@ -43,7 +43,7 @@ CREATE TEMP TABLE folder_rules (
     exclude INTEGER NOT NULL
 );
 CREATE TEMP VIEW visible_files AS
-    SELECT f.* FROM files f WHERE f.missing=0 AND EXISTS (
+    SELECT f.* FROM files f WHERE f.missing=0 AND NOT f.apple_double AND EXISTS (
         SELECT 1 FROM folder_rules i WHERE NOT i.exclude AND (
             (f.volume=i.volume AND
              substr(f.relative,1,length(i.relative))=i.relative)

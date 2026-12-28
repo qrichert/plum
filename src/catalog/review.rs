@@ -302,6 +302,7 @@ impl Catalog {
         if !file.can_resume_exact_match()
             || !scan::can_pin(&file.path, sources, scan::Purpose::Preview)
             || !Observation::read(&file.path).is_ok_and(|now| now == *file)
+            || scan::is_apple_double(file)
         {
             return Ok(None);
         }

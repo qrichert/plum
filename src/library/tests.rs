@@ -2557,6 +2557,50 @@ fn a_skipped_copy_is_not_repeated_in_the_same_pass() {
 }
 
 #[test]
+fn an_indexed_apple_double_file_leaves_review_and_stays_hidden_offline() {
+    let dir = Fixture::new();
+    let folder = dir.0.join("drive");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("._photo.jpg");
+    let mut header = [0; 38];
+    header[..8].copy_from_slice(&[0, 5, 22, 7, 0, 2, 0, 0]);
+    header[25] = 1;
+    header[29] = 9;
+    header[33] = 38;
+    fs::write(&path, header).unwrap();
+    let mut worker = open(&dir);
+    worker
+        .catalog
+        .add(std::slice::from_ref(&folder), false)
+        .unwrap();
+    worker
+        .catalog
+        .merge(&[Observation::read(&path).unwrap()])
+        .unwrap();
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.remaining, 1);
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.found, 0);
+    assert_eq!(worker.state.remaining, 0);
+    assert!(worker.state.current.is_none());
+    drop(worker);
+
+    let away = dir.0.join("away");
+    fs::rename(&folder, &away).unwrap();
+    let mut worker = open(&dir);
+    assert_eq!(worker.catalog.library_progress().unwrap().total, 0);
+    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 0));
+    fs::rename(&away, &folder).unwrap();
+    fs::write(&path, [42; 50]).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.found, 1);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
 fn removing_includes_hides_saved_files_until_the_parent_is_added() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);

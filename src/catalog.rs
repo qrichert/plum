@@ -42,7 +42,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=7 => {
+            0..=8 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -65,10 +65,13 @@ impl Catalog {
                 if version < 7 {
                     tx.execute_batch(include_str!("catalog/volume.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/trash_totals.sql"))?;
+                if version < 8 {
+                    tx.execute_batch(include_str!("catalog/trash_totals.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/apple_double.sql"))?;
                 tx.commit()?;
             }
-            8 => {}
+            9 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."
@@ -209,6 +212,28 @@ impl Catalog {
         Ok(())
     }
 
+    /// New sidecars need no catalog entry. Hide any known ones,
+    /// including a preview pinned before this scan reached it.
+    pub fn hide_sidecars(&mut self, files: &[Observation]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for file in files {
+            let id: Option<i64> = tx
+                .prepare_cached(
+                    "UPDATE files SET apple_double=1
+                 WHERE volume=?1 AND relative=?2 AND NOT apple_double RETURNING id",
+                )?
+                .query_row(params![file.volume, encode(&file.relative)], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(id) = id {
+                tx.execute("DELETE FROM eligible WHERE id=?1", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reconcile each completed walk independently. A nested root
     /// owns its subtree even when only its parent finished scanning.
     pub fn finish_scan(&mut self, sources: &[(Source, Option<Status>)]) -> Result<()> {
@@ -325,7 +350,7 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
     let stamp = &file.stamp;
     let previous = db
         .prepare_cached(
-            "SELECT id,missing,reliable,path,object,size,modified,created,changed,links
+            "SELECT id,missing OR apple_double,reliable,path,object,size,modified,created,changed,links
             FROM files WHERE volume=?1 AND relative=?2",
         )?
         .query_row(params![file.volume, relative], |row| {
@@ -362,7 +387,7 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             ON CONFLICT(id) DO UPDATE SET relative=excluded.relative,path=excluded.path,
             reliable=excluded.reliable,object=excluded.object,size=excluded.size,
             modified=excluded.modified,created=excluded.created,changed=excluded.changed,
-            links=excluded.links,missing=0,revision=revision+(NOT ?12),
+            links=excluded.links,missing=0,apple_double=0,revision=revision+(NOT ?12),
             sample=CASE WHEN ?12 AND changed IS excluded.changed THEN sample END,
             digest=CASE WHEN ?12 AND changed IS excluded.changed THEN digest END,
             mark=CASE WHEN ?12 THEN mark ELSE 0 END RETURNING id",
@@ -397,7 +422,7 @@ fn move_candidate(db: &Connection, file: &Observation) -> Result<Option<i64>> {
     }
     let mut query = db.prepare_cached(
         "SELECT id,path,volume,reliable,object,size,modified,created,changed,links
-        FROM files WHERE volume=?1 AND object=?2 AND missing=0 LIMIT 2",
+        FROM files WHERE volume=?1 AND object=?2 AND missing=0 AND NOT apple_double LIMIT 2",
     )?;
     let mut rows = query.query(params![file.volume, file.stamp.object])?;
     let Some(row) = rows.next()? else {

@@ -1080,12 +1080,12 @@ fn a_second_instance_cannot_write_the_same_library() {
 fn newer_schemas_are_left_alone() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
-    db.execute_batch("PRAGMA user_version=9").unwrap();
+    db.execute_batch("PRAGMA user_version=10").unwrap();
     assert!(Catalog::open(&dir.database()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
 }
 

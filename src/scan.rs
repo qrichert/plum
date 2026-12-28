@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, Metadata, ReadDir};
-use std::io;
+use std::io::{self, Read};
 use std::mem;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -48,6 +48,7 @@ pub enum MediaKind {
 pub enum Batch {
     Status(i64, Status),
     Files(Vec<Observation>),
+    Sidecars(Vec<Observation>),
     Problem(PathBuf, String),
     Finished,
 }
@@ -64,6 +65,7 @@ pub fn scan_sources(sources: &[Source], mut send: impl FnMut(Batch) -> bool) {
         roots: roots.iter().map(|source| source.path.as_path()).collect(),
         sources,
         pending: Vec::new(),
+        sidecars: Vec::new(),
         last_batch: Instant::now(),
         send: &mut send,
     };
@@ -158,6 +160,32 @@ pub fn in_trash(file: &Observation) -> bool {
     home_trash(&file.path) || volume_trash(file.relative.components())
 }
 
+/// A genuine hidden image can also start with `._`. Check the
+/// `AppleDouble` v2 header and space for its entry descriptors per
+/// RFC 1740, Appendix B. Leave inconclusive names visible.
+pub fn is_apple_double(file: &Observation) -> bool {
+    // PERF: Ordinary media never needs a content read during a walk.
+    if !file
+        .path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+    {
+        return false;
+    }
+    let mut header = [0; 26];
+    if file
+        .open_verified()
+        .and_then(|mut reader| reader.read_exact(&mut header))
+        .is_err()
+        || header[..4] != 0x0005_1607_u32.to_be_bytes()
+        || header[4..8] != 0x0002_0000_u32.to_be_bytes()
+    {
+        return false;
+    }
+    let entries = u16::from_be_bytes([header[24], header[25]]);
+    entries > 0 && 26 + 12 * u64::from(entries) <= file.stamp.size
+}
+
 /// Classify a native path by its final extension.
 pub fn media_kind(path: &Path) -> Option<MediaKind> {
     let extension = path.extension()?;
@@ -217,6 +245,7 @@ struct Scanner<'a, F> {
     roots: BTreeSet<&'a Path>,
     sources: &'a [Source],
     pending: Vec<Observation>,
+    sidecars: Vec<Observation>,
     last_batch: Instant,
     send: &'a mut F,
 }
@@ -263,7 +292,7 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
         let Some(complete) = self.walk(&path, Rc::clone(&volume)) else {
             return false;
         };
-        if !self.pending.is_empty() && !self.flush() {
+        if (!self.pending.is_empty() || !self.sidecars.is_empty()) && !self.flush() {
             return false;
         }
         let status = match recheck_volume(&path, &volume, true) {
@@ -354,7 +383,7 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
                     }
                 }
             }
-            if self.pending.len() == BATCH_SIZE && !self.flush() {
+            if self.pending.len() + self.sidecars.len() == BATCH_SIZE && !self.flush() {
                 return None;
             }
         }
@@ -397,7 +426,11 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
                 "Mounted volume changed during metadata lookup",
             ));
         }
-        self.pending.push(observation);
+        if is_apple_double(&observation) {
+            self.sidecars.push(observation);
+        } else {
+            self.pending.push(observation);
+        }
         Ok(None)
     }
 
@@ -407,6 +440,14 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
 
     fn flush(&mut self) -> bool {
         self.last_batch = Instant::now();
+        if !self.sidecars.is_empty() {
+            if !(self.send)(Batch::Sidecars(mem::take(&mut self.sidecars))) {
+                return false;
+            }
+            if self.pending.is_empty() {
+                return true;
+            }
+        }
         (self.send)(Batch::Files(mem::take(&mut self.pending)))
     }
 }
@@ -638,6 +679,29 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_apple_double_files_are_hidden() {
+        let dir = Fixture::new();
+        let hidden = directory(&dir.0, ".hidden");
+        let mut header = [0; 38];
+        header[..8].copy_from_slice(&[0, 5, 22, 7, 0, 2, 0, 0]);
+        header[25] = 1;
+        header[29] = 9;
+        header[33] = 38;
+        fs::write(hidden.join("._photo.jpg"), header).unwrap();
+        let ordinary = hidden.join("photo.jpg");
+        fs::write(&ordinary, header).unwrap();
+        let real = hidden.join("._real.jpg");
+        fs::write(&real, [42; 48]).unwrap();
+        let truncated = hidden.join("._short.jpg");
+        fs::write(&truncated, &header[..26]).unwrap();
+        let batches = scan(&[source(1, &dir.0)]);
+        assert_eq!(
+            files(&batches),
+            [real.as_path(), truncated.as_path(), ordinary.as_path()]
+        );
+    }
+
+    #[test]
     fn enabled_exclusions_match_components_at_any_depth() {
         let folder = Fixture::new();
         let trip = directory(&folder.0, "2026/Trip");
@@ -688,6 +752,7 @@ mod tests {
             roots: BTreeSet::new(),
             sources: &[],
             pending: Vec::new(),
+            sidecars: Vec::new(),
             last_batch: Instant::now(),
             send: &mut send,
         };
