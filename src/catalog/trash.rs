@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rusqlite::{Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Catalog, IndexedFile, Result, Saved, Token, copies::indexed_file, review::Mark};
 use crate::identity::{decode, encode};
@@ -22,6 +22,17 @@ pub enum CheckFailure {
     Unreadable,
 }
 
+impl CheckFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder changed or offline",
+            Self::Unavailable => "File or drive unavailable",
+            Self::Changed => "File changed · Refresh to review",
+            Self::Unreadable => "Cannot verify file",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Rejection {
     pub volume: String,
@@ -31,6 +42,7 @@ pub struct Rejection {
     pub size: u64,
     pub selected: bool,
     pub issue: Option<String>,
+    pub failure: Option<String>,
     pub copies: Option<CopyCounts>,
 }
 
@@ -152,8 +164,9 @@ impl Catalog {
         let filter = if inspecting { "WHERE r.selected=1" } else { "" };
         let mut query = self.db.prepare(&format!(
             "SELECT r.id,r.revision,r.path,r.volume,r.parent,r.size,r.available,r.issue,r.selected,
-             c.selected,c.known,c.outside,c.linked,c.rowid,f.relative FROM rejections r
+             c.selected,c.known,c.outside,c.linked,c.rowid,f.relative,a.error FROM rejections r
              JOIN files f ON f.id=r.id
+             LEFT JOIN trash_attempts a ON a.file=r.id AND a.revision=r.revision AND a.path=r.path
              LEFT JOIN rejection_copies c ON c.size=r.size AND c.digest=f.digest
              {filter} ORDER BY r.volume,r.parent,r.path,r.id LIMIT ?1 OFFSET ?2"
         ))?;
@@ -218,6 +231,7 @@ impl Catalog {
                     size: row.get(5)?,
                     selected: issue.is_none() && row.get(8)?,
                     issue,
+                    failure: row.get(15)?,
                     copies,
                 }),
             });
@@ -234,6 +248,8 @@ impl Catalog {
              FROM rejections r CROSS JOIN files f ON f.id=r.id
              WHERE r.selected=1 AND r.issue IS NULL AND r.id>?1
              AND f.path=r.path AND f.revision=r.revision AND f.mark=-2 AND f.missing=0
+             AND f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
+             AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
              AND EXISTS (SELECT 1 FROM eligible WHERE id=r.id)
              ORDER BY r.id LIMIT ?2",
             )?
@@ -242,15 +258,9 @@ impl Catalog {
     }
 
     pub fn exclude_rejection(&self, id: i64, failure: CheckFailure) -> Result<()> {
-        let issue = match failure {
-            CheckFailure::Folder => "Folder changed or offline",
-            CheckFailure::Unavailable => "File or drive unavailable",
-            CheckFailure::Changed => "File changed · Refresh to review",
-            CheckFailure::Unreadable => "Cannot verify file",
-        };
         self.db.execute(
             "UPDATE rejections SET issue=?2,available=0,changed=?3 WHERE id=?1 AND selected=1",
-            params![id, issue, failure == CheckFailure::Changed],
+            params![id, failure.message(), failure == CheckFailure::Changed],
         )?;
         Ok(())
     }
@@ -272,6 +282,69 @@ impl Catalog {
         )?)
     }
 
+    /// The worker is the sole writer. Commit just this attempt before
+    /// checking the handle so a crash can never authorize a later file.
+    pub fn next_trash(&self) -> Result<Option<IndexedFile>> {
+        let Some(item) = self.inspection_batch(0, 1)?.pop() else {
+            return Ok(None);
+        };
+        let started = self.db.execute(
+            "INSERT INTO trash_attempts(file,revision,path) VALUES(?1,?2,?3)
+             ON CONFLICT(file) DO UPDATE SET revision=excluded.revision,
+             path=excluded.path,error=NULL WHERE error IS NOT NULL",
+            params![item.token.id, item.token.revision, encode(&item.file.path)],
+        )?;
+        if started != 1 {
+            return Err("An earlier move has no result. Reopen Plum to recover.".into());
+        }
+        Ok(Some(item))
+    }
+
+    pub fn trash_failed(&mut self, item: &IndexedFile, reason: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let updated = tx.execute(
+            "UPDATE trash_attempts SET error=?4
+             WHERE file=?1 AND revision=?2 AND path=?3 AND error IS NULL",
+            params![
+                item.token.id,
+                item.token.revision,
+                encode(&item.file.path),
+                reason
+            ],
+        )?;
+        if updated != 1 {
+            return Err("Cannot record the failed move. Reopen Plum to recover.".into());
+        }
+        tx.execute(
+            "UPDATE rejections SET selected=0 WHERE id=?1",
+            [item.token.id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn trash_succeeded(&mut self, item: &IndexedFile) -> Result<()> {
+        let id = item.token.id;
+        let tx = self.db.transaction()?;
+        let target = params![id, item.token.revision, encode(&item.file.path)];
+        if tx.execute(
+            "DELETE FROM trash_attempts WHERE file=?1 AND revision=?2 AND path=?3 AND error IS NULL",
+            target,
+        )? != 1 || tx.execute(
+            "UPDATE files SET missing=1,mark=0,sample=NULL,digest=NULL
+             WHERE id=?1 AND revision=?2 AND path=?3 AND mark=-2 AND missing=0",
+            target,
+        )? != 1 {
+            return Err("Cannot record the Trash move. Reopen Plum to recover.".into());
+        }
+        tx.execute("DELETE FROM eligible WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM visited_copies WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM hash_blocked WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM rejections WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn close_inspection(&self) -> Result<()> {
         self.db.execute_batch(
             "DELETE FROM rejection_copies;
@@ -279,6 +352,32 @@ impl Catalog {
         )?;
         Ok(())
     }
+}
+
+/// The OS may have moved the file before Plum could save its result.
+/// Retire that decision and its Undo history even if the same name
+/// now exists. Only the next scan can establish what is there.
+pub(super) fn recover(db: &mut Connection) -> Result<Option<PathBuf>> {
+    let tx = db.transaction()?;
+    let interrupted = tx
+        .query_row(
+            "SELECT path FROM trash_attempts WHERE error IS NULL",
+            [],
+            |row| Ok(decode(row.get(0)?)),
+        )
+        .optional()?;
+    if interrupted.is_none() {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE files SET revision=revision+1,mark=0,sample=NULL,digest=NULL
+         WHERE missing=0 AND mark=-2 AND (id,revision,path) IN
+         (SELECT file,revision,path FROM trash_attempts WHERE error IS NULL)",
+        [],
+    )?;
+    tx.execute("DELETE FROM trash_attempts WHERE error IS NULL", [])?;
+    tx.commit()?;
+    Ok(interrupted)
 }
 
 const TOTALS: &str = "SELECT COUNT(*),COALESCE(SUM(size),0),

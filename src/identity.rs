@@ -177,6 +177,16 @@ impl Volume {
         Ok(self.observation(path, stamp))
     }
 
+    pub fn relative_components<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Option<impl Iterator<Item = Component<'a>>> {
+        let relative = path.strip_prefix(&self.root).ok()?.components();
+        #[cfg(target_os = "linux")]
+        let relative = self.filesystem_root.components().chain(relative);
+        Some(relative)
+    }
+
     fn observe_file(&self, path: &Path, file: &File) -> io::Result<Observation> {
         let metadata = file.metadata()?;
         require_file(&metadata)?;

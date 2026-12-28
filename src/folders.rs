@@ -5,7 +5,7 @@ use eframe::egui::{
 
 use crate::catalog::{Saved, Sort};
 use crate::external::Launcher;
-use crate::library::{Command, PAGE_SIZE, Page, Snapshot};
+use crate::library::{Command, Inspection, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
 
 mod rejected;
@@ -32,18 +32,21 @@ pub fn show(
             .layout(Layout::top_down(Align::Min)),
     );
     let mut command = None;
+    let confirming = rejected::confirming(ui, state);
+    let moving = matches!(state.inspection, Some(Inspection::Moving { .. }));
+    let navigation_busy = busy || confirming || moving;
     let header = Frame::new()
         .fill(SURFACE)
         .inner_margin(Margin::symmetric(14, 8))
         .show(&mut library, |ui| {
             ui.set_width(ui.available_width());
-            let refresh = navigation(ui, state, busy, &mut command);
+            let refresh = navigation(ui, state, navigation_busy, &mut command);
             if let Some(error) = &state.error {
-                if show_error(ui, error, busy) {
+                if show_error(ui, error, navigation_busy) {
                     command = Some(Command::DismissError);
                 }
             } else if let Some(error) = &launcher.error
-                && show_error(ui, error, false)
+                && show_error(ui, error, confirming || moving)
             {
                 launcher.error = None;
             }
@@ -76,10 +79,18 @@ pub fn show(
         Page::Kept | Page::Rejected => {
             if state.page == Page::Kept {
                 panel.heading("Kept files");
-            } else if !rejected::header(&mut panel, state, busy, &header.inner, &mut command) {
+            } else if !rejected::header(
+                &mut panel,
+                state,
+                busy,
+                confirming,
+                &header.inner,
+                &mut command,
+            ) {
                 return (None, command);
             }
-            saved_files(&mut panel, state, busy, launcher, &mut command);
+            let blocked = confirming || rejected::confirming(&panel, state);
+            saved_files(&mut panel, state, busy || blocked, launcher, &mut command);
         }
         Page::Review => unreachable!(),
     }
@@ -433,7 +444,9 @@ fn saved_files(
         scroll
     };
     scroll.auto_shrink([false, false]).show(ui, |ui| {
-        rejected::warnings(ui, state);
+        if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
+            rejected::warnings(ui, warnings);
+        }
         let mut previous = None;
         for row in &state.rows {
             // Bind a press and release to the same decision even
@@ -515,10 +528,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
     use super::*;
     use crate::catalog::{Catalog, Selection};
     use crate::identity::Observation;
-    use crate::library::Inspection;
     use crate::review::Decision;
     use crate::test_support::{Fixture, click_widgets};
 
@@ -687,11 +701,17 @@ mod tests {
         state.selection.selected = 0;
         state.selection.selectable = 0;
         state.selection.selected_bytes = 0;
-        state.inspection = Some(Inspection::Ready(crate::catalog::Warnings {
-            all_selected: 0,
-            unhashed: 0,
-            excluded: 1,
-        }));
+        state.inspection = Some(Inspection::Ready {
+            id: 1,
+            warnings: crate::catalog::Warnings {
+                all_selected: 0,
+                unhashed: 0,
+                excluded: 1,
+            },
+        });
+        if crate::trash::available() {
+            assert!(click(&state, false, "Move to Trash…").is_none());
+        }
         context
             .run_ui(input(Vec::new()), |ui| {
                 show(ui, &state, false, &mut Launcher::new());
@@ -747,19 +767,8 @@ mod tests {
         let mut state = rejected_selection();
         let context = egui::Context::default();
         context.enable_accesskit();
-        state.inspection = Some(Inspection::Ready(crate::catalog::Warnings {
-            all_selected: 1,
-            unhashed: 0,
-            excluded: 0,
-        }));
-        let escape = egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let frame = context.run_ui(input(vec![escape]), |ui| {
+        state.inspection = Some(ready(1));
+        let frame = context.run_ui(input(vec![key(egui::Key::Escape, true)]), |ui| {
             let command = show(ui, &state, false, &mut Launcher::new()).1;
             assert!(matches!(command, Some(Command::CloseInspection)));
             assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
@@ -778,6 +787,236 @@ mod tests {
                 .any(|(id, node)| *id == tree.focus && node.label() == Some("Inspect selection"))
         );
         frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn trash_requires_separate_confirmation_for_the_ready_inspection() {
+        let mut state = rejected_selection();
+        state.inspection = Some(ready(37));
+        if !crate::trash::available() {
+            let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+            assert!(has_text(&frame, "System Trash is unavailable."));
+            assert!(command.is_none());
+            frame.drop_without_applying_deltas();
+            return;
+        }
+        assert!(click(&state, false, "Move to Trash…").is_none());
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            let mut launcher = Launcher::new();
+            assert!(matches!(
+                click_widgets(size, &["Move to Trash…", "Move to Trash"], |ui| {
+                    show(ui, &state, false, &mut launcher).1
+                }),
+                Some(Command::MoveToTrash(37))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_held_enter_cannot_confirm_even_after_focus_changes() {
+        if !crate::trash::available() {
+            return;
+        }
+        let mut state = rejected_selection();
+        state.inspection = Some(ready(1));
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let (frame, command) = draw(&context, &state, Vec::new());
+        assert!(command.is_none());
+        let opener = node(&frame, "Move to Trash…");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![access(Action::Focus, opener), key(egui::Key::Enter, true)],
+        );
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, Vec::new());
+        assert!(command.is_none());
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert_eq!(tree.focus, node(&frame, "Cancel"));
+        assert!(has_text(&frame, "Move 1 file to Trash?"));
+        assert!(has_text(&frame, "42 B"));
+        assert!(has_text(
+            &frame,
+            "All known copies selected in 1 duplicate group."
+        ));
+        let confirm = node(&frame, "Move to Trash");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![access(Action::Focus, confirm), key(egui::Key::Enter, true)],
+        );
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![key(egui::Key::Enter, false)]);
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![key(egui::Key::Enter, true)]);
+        assert!(matches!(command, Some(Command::MoveToTrash(1))));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn escape_cancels_the_modal_and_consumes_repeats() {
+        if !crate::trash::available() {
+            return;
+        }
+        let mut state = rejected_selection();
+        state.inspection = Some(ready(1));
+        let context = egui::Context::default();
+        let _ = open_confirmation(&context, &state);
+        let escape_frame = || {
+            context
+                .run_ui(input(vec![key(egui::Key::Escape, true)]), |ui| {
+                    assert!(show(ui, &state, false, &mut Launcher::new()).1.is_none());
+                    assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
+                })
+                .drop_without_applying_deltas();
+        };
+        escape_frame();
+        let (frame, command) = draw(&context, &state, Vec::new());
+        assert!(command.is_none());
+        assert!(!has_text(&frame, "Move 1 file to Trash?"));
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert_eq!(tree.focus, node(&frame, "Move to Trash…"));
+        frame.drop_without_applying_deltas();
+        escape_frame();
+    }
+
+    #[test]
+    fn a_stale_modal_click_cannot_confirm_a_new_inspection() {
+        if !crate::trash::available() {
+            return;
+        }
+        let mut state = rejected_selection();
+        state.inspection = Some(ready(1));
+        let context = egui::Context::default();
+        let stale_confirm = open_confirmation(&context, &state);
+        state.inspection = Some(ready(2));
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, stale_confirm)]);
+        assert!(command.is_none());
+        assert!(!has_text(&frame, "Move 1 file to Trash?"));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn moving_disables_navigation_and_offers_stop() {
+        let mut state = rejected_selection();
+        state.inspection = Some(Inspection::Moving {
+            total: 3,
+            moved: 1,
+            failed: 0,
+        });
+        assert!(click(&state, false, "Review").is_none());
+        assert!(click(&state, false, "Refresh").is_none());
+        assert!(matches!(
+            click(&state, false, "Stop after this file"),
+            Some(Command::StopTrash)
+        ));
+    }
+
+    #[test]
+    fn results_show_unattempted_files_and_the_retryable_failure() {
+        let mut state = rejected_selection();
+        state.trash_report = Some(crate::library::TrashReport {
+            total: 4,
+            moved: 1,
+            failed: 1,
+        });
+        state.rows[0].rejection.as_mut().unwrap().failure = Some("Drive is read-only.".into());
+        let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(command.is_none());
+        assert!(has_text(
+            &frame,
+            "1 moved to Trash · 1 failed · 2 not attempted"
+        ));
+        assert!(has_text(
+            &frame,
+            "Couldn’t move to Trash · Drive is read-only."
+        ));
+        frame.drop_without_applying_deltas();
+    }
+
+    fn ready(id: u64) -> Inspection {
+        Inspection::Ready {
+            id,
+            warnings: crate::catalog::Warnings {
+                all_selected: 1,
+                unhashed: 0,
+                excluded: 0,
+            },
+        }
+    }
+
+    fn open_confirmation(context: &egui::Context, state: &Snapshot) -> NodeId {
+        context.enable_accesskit();
+        let (frame, command) = draw(context, state, Vec::new());
+        assert!(command.is_none());
+        let opener = node(&frame, "Move to Trash…");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(context, state, vec![access(Action::Click, opener)]);
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(context, state, Vec::new());
+        assert!(command.is_none());
+        let confirm = node(&frame, "Move to Trash");
+        frame.drop_without_applying_deltas();
+        confirm
+    }
+
+    fn draw(
+        context: &egui::Context,
+        state: &Snapshot,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<Command>) {
+        let mut command = None;
+        let frame = context.run_ui(input(events), |ui| {
+            if let Some(result) = show(ui, state, false, &mut Launcher::new()).1 {
+                assert!(command.replace(result).is_none());
+            }
+        });
+        (frame, command)
+    }
+
+    fn node(frame: &egui::FullOutput, label: &str) -> NodeId {
+        frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    }
+
+    fn access(action: Action, target_node: NodeId) -> egui::Event {
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        })
+    }
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn has_text(frame: &egui::FullOutput, label: &str) -> bool {
+        frame
+            .shapes
+            .iter()
+            .any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label))
     }
 
     fn rejected_selection() -> Snapshot {

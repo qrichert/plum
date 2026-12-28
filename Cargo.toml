@@ -34,9 +34,13 @@ rfd = "=0.18.0"
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Ask Foundation whether file IDs persist across mounts.
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue", "NSAutoreleasePool"] }
+# Check for persistent file IDs and move individual files to Trash.
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue", "NSAutoreleasePool", "NSFileManager"] }
 
 [target."cfg(windows)".dependencies]
+# Require recycling through the typed Shell file operation API.
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+# The progress sink macro refers to `windows_core` by crate name.
+windows-core = "=0.62.2"
 # Read file IDs and use the Windows shell to open or reveal files.
 windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

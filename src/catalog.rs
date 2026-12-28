@@ -24,6 +24,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Catalog {
     db: Connection,
     _lock: File,
+    pub interrupted_trash: Option<PathBuf>,
 }
 
 impl Catalog {
@@ -39,15 +40,18 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 | 1 => {
+            0..=2 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/fingerprints.sql"))?;
+                if version < 2 {
+                    tx.execute_batch(include_str!("catalog/fingerprints.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/trash.sql"))?;
                 tx.commit()?;
             }
-            2 => {}
+            3 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."
@@ -56,7 +60,12 @@ impl Catalog {
             }
         }
         db.execute_batch(include_str!("catalog/selection.sql"))?;
-        Ok(Self { db, _lock: lock })
+        let interrupted_trash = trash::recover(&mut db)?;
+        Ok(Self {
+            db,
+            _lock: lock,
+            interrupted_trash,
+        })
     }
 
     pub fn sources(&self) -> Result<Vec<Source>> {
@@ -187,6 +196,10 @@ impl Catalog {
                         "UPDATE files SET missing=1 WHERE id=?1",
                         [row.get::<_, i64>(0)?],
                     )?;
+                    tx.execute(
+                        "DELETE FROM trash_attempts WHERE file=?1",
+                        [row.get::<_, i64>(0)?],
+                    )?;
                 }
             }
         }
@@ -292,6 +305,10 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             ],
             |row| row.get(0),
         )?;
+    if existing.is_some() {
+        db.prepare_cached("DELETE FROM trash_attempts WHERE file=?1 AND (NOT ?2 OR path<>?3)")?
+            .execute(params![id, unchanged, path])?;
+    }
     Ok(id)
 }
 

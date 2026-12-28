@@ -141,7 +141,7 @@ fn inspection_holds_fingerprint_results_until_returning_to_the_list() {
     loop {
         let (state, ack) = results.recv_timeout(timeout).unwrap();
         assert_eq!(state.hashing.completed, 0);
-        if let Some(Inspection::Ready(warnings)) = state.inspection {
+        if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
             assert!(!ack);
             assert_eq!(warnings.unhashed, 1);
             break;
@@ -193,7 +193,7 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
     assert_eq!(worker.state.offset, 0);
     assert_eq!(worker.state.selection.selected, PAGE_SIZE + 1);
     assert!(
-        matches!(worker.state.inspection, Some(Inspection::Ready(w)) if w.unhashed == PAGE_SIZE + 1)
+        matches!(worker.state.inspection, Some(Inspection::Ready {warnings:w,..}) if w.unhashed == PAGE_SIZE + 1)
     );
     assert!(
         worker
@@ -221,8 +221,228 @@ fn finish_inspection(worker: &mut Worker) {
     worker.update_snapshot().unwrap();
     assert!(matches!(
         worker.state.inspection,
-        Some(Inspection::Ready(_))
+        Some(Inspection::Ready { .. })
     ));
+}
+
+#[test]
+fn trash_confirmation_expires_on_cancel_and_cannot_be_replayed() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    decide(&mut worker, Decision::Delete);
+    assert!(worker.handle(Command::MoveToTrash(1)).is_err());
+    let first = inspect_all(&mut worker);
+    worker.handle(Command::CloseInspection).unwrap();
+    let second = inspect_all(&mut worker);
+    assert!(worker.handle(Command::MoveToTrash(first)).is_err());
+    worker.handle(Command::MoveToTrash(second)).unwrap();
+    assert!(worker.handle(Command::MoveToTrash(second)).is_err());
+    assert!(worker.handle(Command::Refresh).is_err());
+    assert!(worker.handle(Command::Show(Page::Review)).is_err());
+    worker.handle(Command::StopTrash).unwrap();
+    assert!(worker.handle(Command::MoveToTrash(second)).is_err());
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.selection.selected, 0);
+    assert_eq!(worker.state.trash_report.unwrap().moved, 0);
+    assert_eq!(fs::read(dir.0.join("two.jpg")).unwrap(), [0; 2]);
+}
+
+#[test]
+fn trash_rechecks_a_replaced_file_and_never_touches_its_new_occupant() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    if !Observation::read(&first).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    fs::rename(&first, dir.0.join("renamed.jpg")).unwrap();
+    fs::write(&first, [1; 2]).unwrap();
+    worker
+        .trash_step(|_| panic!("replacement reached Trash"))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.trash_report.unwrap().failed, 1);
+    assert_eq!(worker.state.selection.selectable, 0);
+    assert_eq!(fs::read(first).unwrap(), [1; 2]);
+    assert_eq!(fs::read(dir.0.join("renamed.jpg")).unwrap(), [0; 2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_does_not_follow_a_replaced_parent_to_the_same_file() {
+    let dir = Fixture::new();
+    let album = dir.0.join("album");
+    fs::create_dir(&album).unwrap();
+    if !media(&dir, "album/first.jpg", 1).reliable || !crate::trash::available() {
+        return;
+    }
+    let mut worker = start_review(&dir);
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    let renamed = dir.0.join("renamed");
+    fs::rename(&album, &renamed).unwrap();
+    std::os::unix::fs::symlink(&renamed, &album).unwrap();
+    worker
+        .trash_step(|_| panic!("followed a parent symlink"))
+        .unwrap();
+    assert_eq!(worker.state.trash_report.unwrap().failed, 1);
+    assert_eq!(fs::read(renamed.join("first.jpg")).unwrap(), [0]);
+}
+
+#[test]
+fn trash_never_retries_a_disconnected_source_when_it_returns() {
+    let dir = Fixture::new();
+    let drive = dir.0.join("drive");
+    fs::create_dir(&drive).unwrap();
+    if !media(&dir, "drive/first.jpg", 1).reliable || !crate::trash::available() {
+        return;
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![drive.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    let offline = dir.0.join("offline");
+    fs::rename(&drive, &offline).unwrap();
+    worker
+        .trash_step(|_| panic!("missing drive reached Trash"))
+        .unwrap();
+    assert_eq!(worker.state.trash_report.unwrap().failed, 1);
+    fs::rename(offline, &drive).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert!(worker.handle(Command::MoveToTrash(id)).is_err());
+    assert_eq!(worker.state.selection.selected, 0);
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(fs::read(drive.join("first.jpg")).unwrap(), [0]);
+}
+
+#[test]
+fn trash_recovery_identifies_the_interrupted_path_without_resuming_the_batch() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    let pending = worker.catalog.next_trash().unwrap().unwrap();
+    drop(worker);
+    let worker = open(&dir);
+    let message = worker.state.error.as_ref().unwrap();
+    assert!(message.contains(&pending.file.path.display().to_string()));
+    assert_eq!(path(&worker), pending.file.path);
+    assert_eq!(worker.state.rejected, 1);
+    assert!(worker.state.inspection.is_none());
+}
+
+#[test]
+fn trash_stop_leaves_unstarted_files_rejected_and_restore_is_fresh() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    worker.handle(Command::HashPause(true)).unwrap();
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    let bin = dir.0.join("moved");
+    let mut original = None;
+    worker
+        .trash_step(|path| {
+            original = Some(path.to_owned());
+            fs::rename(path, &bin)
+        })
+        .unwrap();
+    worker.handle(Command::StopTrash).unwrap();
+    worker.update_snapshot().unwrap();
+    let report = worker.state.trash_report.unwrap();
+    assert_eq!((report.total, report.moved, report.failed), (2, 1, 0));
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(worker.state.selection.selected, 0);
+    assert_eq!(worker.state.undo, Some(worker.state.rows[0].token));
+    assert!(worker.state.hashing.paused);
+    assert_eq!(worker.state.hashing.total, 1);
+    drop(worker);
+    fs::rename(bin, original.as_ref().unwrap()).unwrap();
+    let reopened = open(&dir);
+    assert_eq!(path(&reopened), original.unwrap());
+    assert_eq!(reopened.state.rejected, 1);
+    assert!(reopened.state.error.is_none());
+}
+
+#[test]
+fn trash_failure_survives_restart_and_requires_fresh_confirmation() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Delete);
+    let id = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(id)).unwrap();
+    worker
+        .trash_step(|_| Err(std::io::Error::other("read-only")))
+        .unwrap();
+    worker
+        .trash_step(|path| fs::rename(path, dir.0.join("moved")))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    let report = worker.state.trash_report.unwrap();
+    assert_eq!((report.moved, report.failed), (1, 1));
+    drop(worker);
+    let mut worker = open(&dir);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = &worker.state.rows[0];
+    assert!(row.path.is_file());
+    assert_eq!(
+        row.rejection.as_ref().unwrap().failure.as_deref(),
+        Some("read-only")
+    );
+    assert_eq!(worker.state.selection.selected, 0);
+    assert!(worker.handle(Command::MoveToTrash(id)).is_err());
+    let retry = inspect_all(&mut worker);
+    worker.handle(Command::MoveToTrash(retry)).unwrap();
+    worker
+        .trash_step(|path| fs::rename(path, dir.0.join("retried")))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rejected, 0);
+    assert_eq!(worker.state.trash_report.unwrap().moved, 1);
+}
+
+fn inspect_all(worker: &mut Worker) -> u64 {
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.handle(Command::Inspect).unwrap();
+    finish_inspection(worker);
+    let Some(Inspection::Ready { id, .. }) = worker.state.inspection else {
+        panic!("inspection did not finish")
+    };
+    id
 }
 
 #[test]

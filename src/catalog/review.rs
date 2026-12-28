@@ -326,6 +326,9 @@ fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {
     if updated != 1 {
         return Err("This entry changed. Refresh before deciding.".into());
     }
+    if item.mark == Mark::Rejected {
+        db.execute("DELETE FROM trash_attempts WHERE file=?1", [item.id])?;
+    }
     db.execute(
         "UPDATE eligible SET mark=?1,visited=0 WHERE id=?2",
         params![mark.value(), item.id],

@@ -82,6 +82,7 @@ fn inspection_cannot_follow_a_changed_mark_revision_or_same_revision_rename() {
         )
         .unwrap();
     assert!(catalog.inspection_batch(0, 3).unwrap().is_empty());
+    assert!(catalog.next_trash().unwrap().is_none());
     assert!(catalog.reset(first.token, &first.path).is_err());
 }
 
@@ -137,6 +138,133 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
         let token = catalog.current(id).unwrap().unwrap();
         catalog.change(token, Some(Decision::Delete)).unwrap();
     }
+}
+
+#[test]
+fn trash_migration_preserves_version_two_decisions_and_pause_setting() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("fingerprints.sql")).unwrap();
+    db.execute_batch(
+        "UPDATE settings SET hashing_paused=1;
+         INSERT INTO files(volume,relative,path,reliable,size,mark,digest)
+         VALUES('drive',x'61',x'2f61',1,5,-2,zeroblob(32));",
+    )
+    .unwrap();
+    drop(db);
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    assert!(catalog.hashing_paused().unwrap());
+    assert_eq!(catalog.hash_counts().unwrap(), (1, 1));
+    catalog.begin_rejections().unwrap();
+    let rows = catalog.rejections(0, 1, false).unwrap();
+    assert!(rows[0].rejection.as_ref().unwrap().failure.is_none());
+}
+
+#[test]
+fn trash_recovery_retires_only_the_interrupted_decision() {
+    let dir = Fixture::new();
+    let files = [observation(1), observation(2), observation(3)];
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(&mut catalog, &files);
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let failed = catalog.next_trash().unwrap().unwrap();
+    catalog.trash_failed(&failed, "Drive is read-only").unwrap();
+    let interrupted = catalog.next_trash().unwrap().unwrap();
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    assert!(catalog.record_fingerprint(&interrupted, &hash).unwrap());
+    drop(catalog);
+
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(
+        catalog.interrupted_trash.as_ref(),
+        Some(&interrupted.file.path)
+    );
+    catalog.merge(&files).unwrap();
+    assert_eq!(catalog.hash_counts().unwrap(), (0, 3));
+    let fresh = catalog.current(interrupted.token.id).unwrap().unwrap();
+    assert_ne!(fresh.revision, interrupted.token.revision);
+    assert_eq!(fresh.decision(), None);
+    assert_eq!(catalog.undo_target().unwrap().unwrap().id, 3);
+    catalog.begin_rejections().unwrap();
+    let rows = catalog.rejections(0, 3, false).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].rejection.as_ref().unwrap().failure.as_deref(),
+        Some("Drive is read-only")
+    );
+    assert!(rows[1].rejection.as_ref().unwrap().failure.is_none());
+    assert!(catalog.next_trash().unwrap().is_none());
+    catalog.reset(failed.token, &failed.file.path).unwrap();
+    let reset = catalog.current(failed.token.id).unwrap().unwrap();
+    catalog.change(reset, Some(Decision::Delete)).unwrap();
+    catalog.begin_rejections().unwrap();
+    let rows = catalog.rejections(0, 1, false).unwrap();
+    assert!(rows[0].rejection.as_ref().unwrap().failure.is_none());
+    drop(catalog);
+    assert!(
+        Catalog::open(&dir.database())
+            .unwrap()
+            .interrupted_trash
+            .is_none()
+    );
+}
+
+#[test]
+fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(&mut catalog, &[observation(1), observation(2)]);
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let item = catalog.next_trash().unwrap().unwrap();
+    catalog
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_update BEFORE UPDATE OF missing ON files BEGIN
+         SELECT RAISE(ABORT, 'simulated write error'); END;",
+        )
+        .unwrap();
+    assert!(catalog.trash_succeeded(&item).is_err());
+    drop(catalog);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(catalog.interrupted_trash, Some(item.file.path));
+    assert_eq!(catalog.counts().unwrap().rejected, 1);
+    assert_eq!(catalog.saved(false, 0, 1).unwrap()[0].token.id, 2);
+}
+
+#[test]
+fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(&mut catalog, &[observation(1), observation(2)]);
+    catalog.begin_rejections().unwrap();
+    let row = catalog.rejections(1, 1, false).unwrap().remove(0);
+    catalog
+        .select_rejections(&Selection::File(row.token, row.path), true)
+        .unwrap();
+    let item = catalog.next_trash().unwrap().unwrap();
+    assert_eq!(item.token, row.token);
+    catalog.trash_succeeded(&item).unwrap();
+    assert!(catalog.next_trash().unwrap().is_none());
+    assert!(catalog.lookup(item.token).unwrap().is_none());
+    assert_eq!(catalog.rejection_totals().unwrap().count, 1);
+    assert_eq!(catalog.undo_target().unwrap().unwrap().id, 1);
+    assert_eq!(catalog.hash_counts().unwrap(), (0, 1));
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    assert!(!catalog.record_fingerprint(&item, &hash).unwrap());
+    catalog.merge(&[item.file]).unwrap();
+    let restored = catalog.current(item.token.id).unwrap().unwrap();
+    assert_ne!(restored.revision, item.token.revision);
+    assert_eq!(restored.decision(), None);
+    assert_eq!(catalog.undo_target().unwrap().unwrap().id, 1);
 }
 
 #[test]

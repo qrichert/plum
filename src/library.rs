@@ -65,6 +65,7 @@ pub struct Snapshot {
     pub rows: Vec<Saved>,
     pub selection: Totals,
     pub inspection: Option<Inspection>,
+    pub trash_report: Option<TrashReport>,
     pub offset: usize,
     pub has_more: bool,
     pub current: Option<Item>,
@@ -76,8 +77,26 @@ pub struct Snapshot {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Inspection {
-    Checking { checked: usize, total: usize },
-    Ready(Warnings),
+    Checking {
+        checked: usize,
+        total: usize,
+    },
+    Ready {
+        id: u64,
+        warnings: Warnings,
+    },
+    Moving {
+        total: usize,
+        moved: usize,
+        failed: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TrashReport {
+    pub total: usize,
+    pub moved: usize,
+    pub failed: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +162,8 @@ pub enum Command {
     Select(Selection, bool),
     Inspect,
     CloseInspection,
+    MoveToTrash(u64),
+    StopTrash,
     DismissError,
     HashPause(bool),
     Copies(Token, CopyDirection),
@@ -240,6 +261,7 @@ struct Worker {
     check: Option<Check>,
     verifier: Option<SyncSender<Verifier>>,
     return_offset: usize,
+    inspection_id: u64,
 }
 
 impl Worker {
@@ -268,8 +290,15 @@ impl Worker {
             check: None,
             verifier: None,
             return_offset: 0,
+            inspection_id: 0,
         };
         worker.refresh()?;
+        if let Some(path) = worker.catalog.interrupted_trash.take() {
+            worker.state.error = Some(format!(
+                "Move interrupted for {}. Check Trash or review the file again. No moves will be retried.",
+                path.display(),
+            ));
+        }
         if worker
             .state
             .sources
@@ -297,12 +326,18 @@ impl Worker {
             // can wait without changing the saved pause preference.
             let hashing =
                 self.state.hashing.active && self.scan.is_none() && self.state.inspection.is_none();
-            let request = if self.check.is_some() {
+            let moving = matches!(self.state.inspection, Some(Inspection::Moving { .. }));
+            let request = if moving || self.check.is_some() {
                 match commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {
-                        pending |= self.check_step()?;
+                        if moving {
+                            self.trash_step(crate::trash::move_file)?;
+                            pending = true;
+                        } else {
+                            pending |= self.check_step()?;
+                        }
                         if !pending {
                             continue;
                         }
@@ -359,6 +394,7 @@ impl Worker {
                     self.state.error = Some(error.to_string());
                 }
             } else if (self.check.is_some()
+                || matches!(self.state.inspection, Some(Inspection::Moving { .. }))
                 || self.state.scanning
                 || (hashing && self.state.hashing.active))
                 && last_update.elapsed() < Duration::from_millis(100)
@@ -384,6 +420,11 @@ impl Worker {
     }
 
     fn handle(&mut self, command: Command) -> Result<()> {
+        if matches!(self.state.inspection, Some(Inspection::Moving { .. }))
+            && !matches!(command, Command::StopTrash)
+        {
+            return Err("Stop the move before changing the library.".into());
+        }
         match command {
             Command::Show(page) => {
                 if self.state.page == Page::Rejected {
@@ -420,6 +461,8 @@ impl Worker {
             Command::Select(target, selected) => self.select(&target, selected)?,
             Command::Inspect => self.inspect()?,
             Command::CloseInspection => self.close_inspection()?,
+            Command::MoveToTrash(id) => self.confirm_trash(id)?,
+            Command::StopTrash => self.finish_trash()?,
             Command::DismissError => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
@@ -441,6 +484,9 @@ impl Worker {
                 Ok(file) => request.start(Some(file)),
                 Err(error) => request.reject(error),
             },
+            Command::Review(..) if self.state.inspection.is_some() => {
+                return Err("Close the inspection before reviewing files.".into());
+            }
             Command::Review(action, target) => {
                 if let Err(error) = self.review(action, target) {
                     self.withdraw_offline_sources()?;

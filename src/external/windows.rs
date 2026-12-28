@@ -93,7 +93,7 @@ fn reveal(path: &[u16]) -> io::Result<()> {
     check_hresult(status)
 }
 
-fn shell_path(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn shell_path(path: &Path) -> io::Result<Vec<u16>> {
     let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return Err(io::Error::new(

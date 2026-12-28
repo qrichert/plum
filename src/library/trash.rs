@@ -1,12 +1,13 @@
-//! Inspect rejected files without changing decisions or moving files.
+//! Inspect rejected files and move only the confirmed selection.
 
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Duration;
 
-use super::{Inspection, PAGE_SIZE, Page, Worker};
+use super::{Inspection, PAGE_SIZE, Page, TrashReport, Worker};
 use crate::catalog::{CheckFailure, IndexedFile, Result, Selection, Token, Totals};
 use crate::scan;
 
@@ -26,17 +27,19 @@ impl Worker {
         self.check = None;
         self.state.inspection = None;
         self.state.selection = Totals::default();
+        self.state.trash_report = None;
         self.catalog.clear_rejections()
     }
 
     pub(super) fn update_rejections(&mut self) -> Result<()> {
-        if self.check.is_some() {
+        if self.check.is_some() || matches!(self.state.inspection, Some(Inspection::Moving { .. }))
+        {
             return Ok(());
         }
         let totals = self.catalog.rejection_totals()?;
         self.state.selection = totals;
         let count = match self.state.inspection {
-            Some(Inspection::Ready(warnings)) => totals.selected + warnings.excluded,
+            Some(Inspection::Ready { warnings, .. }) => totals.selected + warnings.excluded,
             _ => totals.count,
         };
         self.state.offset = self
@@ -110,6 +113,7 @@ impl Worker {
         } else {
             self.verifier = Some(start_verifier(job));
         }
+        self.state.trash_report = None;
         self.check = Some(Check { batches, results });
         self.state.inspection = Some(Inspection::Checking { checked: 0, total });
         self.return_offset = self.state.offset;
@@ -141,7 +145,11 @@ impl Worker {
                 self.close_inspection()?;
                 self.state.error = Some("Selection changed. Refresh to try again.".into());
             } else {
-                self.state.inspection = Some(Inspection::Ready(self.catalog.inspect_copies()?));
+                self.inspection_id += 1;
+                self.state.inspection = Some(Inspection::Ready {
+                    id: self.inspection_id,
+                    warnings: self.catalog.inspect_copies()?,
+                });
                 self.check = None;
             }
         }
@@ -155,6 +163,109 @@ impl Worker {
             self.catalog.close_inspection()?;
         }
         Ok(())
+    }
+
+    pub(super) fn confirm_trash(&mut self, id: u64) -> Result<()> {
+        if !crate::trash::available()
+            || self.state.page != Page::Rejected
+            || self.state.scanning
+            || !matches!(self.state.inspection, Some(Inspection::Ready { id: ready, .. }) if ready == id)
+        {
+            return Err("Inspect the selection again before moving files.".into());
+        }
+        let total = self.catalog.rejection_totals()?.selected;
+        if total == 0 || total != self.state.selection.selected {
+            return Err("Selection changed. Inspect the files again.".into());
+        }
+        // Drop excluded rows from the selection so each step can
+        // take the first remaining file using the selection index.
+        self.catalog.close_inspection()?;
+        // Consume the confirmation before yielding to the command loop.
+        self.state.inspection = Some(Inspection::Moving {
+            total,
+            moved: 0,
+            failed: 0,
+        });
+        self.hashing.cancel();
+        self.state.hashing.active = false;
+        Ok(())
+    }
+
+    /// Check for Stop or disconnection between files. A catalog
+    /// error must stop the worker with its last attempt recoverable.
+    pub(super) fn trash_step(
+        &mut self,
+        move_file: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<()> {
+        let Some(Inspection::Moving {
+            total,
+            moved,
+            failed,
+        }) = &mut self.state.inspection
+        else {
+            return Err("No confirmed move in progress.".into());
+        };
+        let sources = self.catalog.sources()?;
+        let Some(item) = self.catalog.next_trash()? else {
+            self.state.error = Some("Selection changed. Inspect the remaining files again.".into());
+            return self.finish_trash();
+        };
+        match verified_file(&item, &sources) {
+            Ok(handle) => {
+                // SECURITY: Hold the checked file open, then recheck
+                // the name. The OS resolves it separately. A concurrent
+                // rename in this narrow gap can trash a replacement
+                // file or directory. Recovery depends on OS retention.
+                // A file reference could follow a rename or choose a
+                // different hard link, losing the reviewed name.
+                match item
+                    .file
+                    .verify_open(&handle)
+                    .and_then(|()| move_file(&item.file.path))
+                {
+                    Ok(()) => {
+                        self.catalog.trash_succeeded(&item)?;
+                        *moved += 1;
+                    }
+                    Err(error) => {
+                        self.catalog.trash_failed(&item, &error.to_string())?;
+                        *failed += 1;
+                    }
+                }
+            }
+            Err(issue) => {
+                self.catalog.exclude_rejection(item.token.id, issue)?;
+                self.catalog.trash_failed(&item, issue.message())?;
+                *failed += 1;
+            }
+        }
+        if *moved + *failed == *total {
+            self.finish_trash()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_trash(&mut self) -> Result<()> {
+        let Some(Inspection::Moving {
+            total,
+            moved,
+            failed,
+        }) = self.state.inspection
+        else {
+            // Stop can arrive as the last file finishes.
+            return Ok(());
+        };
+        self.close_inspection()?;
+        self.catalog.select_rejections(&Selection::All, false)?;
+        self.state.trash_report = Some(TrashReport {
+            total,
+            moved,
+            failed,
+        });
+        if moved > 0 {
+            self.copy_review = None;
+        }
+        self.restart_hashing()
     }
 
     fn require_selection_page(&self) -> Result<()> {
@@ -177,7 +288,7 @@ fn start_verifier(first: Verifier) -> SyncSender<Verifier> {
             for batch in job.requests {
                 let mut files = batch.into_iter().peekable();
                 while let Some(item) = files.next() {
-                    let issue = verification_issue(&item, &job.sources);
+                    let issue = verified_file(&item, &job.sources).err();
                     if job
                         .send
                         .send((item.token.id, issue, files.peek().is_none()))
@@ -192,12 +303,15 @@ fn start_verifier(first: Verifier) -> SyncSender<Verifier> {
     send
 }
 
-fn verification_issue(item: &IndexedFile, sources: &[scan::Source]) -> Option<CheckFailure> {
-    if !scan::can_pin(&item.file.path, sources) {
-        return Some(CheckFailure::Folder);
+fn verified_file(
+    item: &IndexedFile,
+    sources: &[scan::Source],
+) -> std::result::Result<File, CheckFailure> {
+    let file = &item.file;
+    if scan::in_trash(file) || !scan::can_pin(&file.path, sources) {
+        return Err(CheckFailure::Folder);
     }
-    let error = item.file.open_verified().err()?;
-    Some(match error.kind() {
+    file.open_verified().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => CheckFailure::Unavailable,
         io::ErrorKind::InvalidData => CheckFailure::Changed,
         _ => CheckFailure::Unreadable,

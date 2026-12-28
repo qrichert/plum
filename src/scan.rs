@@ -4,8 +4,10 @@ use std::collections::BTreeSet;
 use std::fs::{self, Metadata, ReadDir};
 use std::io;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::identity::{Observation, Volume, check_directories, is_link};
@@ -47,7 +49,7 @@ pub enum Batch {
 pub fn scan_sources(sources: &[Source], mut send: impl FnMut(Batch) -> bool) {
     let mut roots: Vec<_> = sources
         .iter()
-        .filter(|source| source.enabled && !source.exclude && !excluded(&source.path, sources))
+        .filter(|source| !source.is_excluded(sources))
         .collect();
     roots.sort_by(|first, second| first.path.cmp(&second.path));
 
@@ -59,7 +61,7 @@ pub fn scan_sources(sources: &[Source], mut send: impl FnMut(Batch) -> bool) {
         send: &mut send,
     };
     for source in sources {
-        if (!source.enabled || source.exclude || excluded(&source.path, sources))
+        if source.is_excluded(sources)
             && !(scanner.send)(Batch::Status(source.id, Status::Excluded))
         {
             return;
@@ -83,7 +85,7 @@ pub fn selected(path: &Path, sources: &[Source]) -> bool {
 
 /// Find the saved root covering an indexed path without checking disk.
 pub fn known_source<'a>(file: &Observation, sources: &'a [Source]) -> Option<&'a Source> {
-    if excluded(&file.path, sources) {
+    if in_trash(file) || excluded(&file.path, sources) {
         return None;
     }
     sources
@@ -112,7 +114,7 @@ pub fn known_status(file: &Observation, sources: &[Source]) -> Status {
 /// A pinned preview bypasses the walk, so verify its most specific
 /// included root just as the walker does before entering it.
 pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
-    if excluded(path, sources) {
+    if home_trash(path) || excluded(path, sources) {
         return false;
     }
     let Some(source) = sources
@@ -122,11 +124,25 @@ pub fn can_pin(path: &Path, sources: &[Source]) -> bool {
     else {
         return false;
     };
-    read_root(&source.path).is_ok_and(|(_, root)| {
-        sources.iter().any(|s| {
+    read_root(&source.path).is_ok_and(|(volume, root)| {
+        let online = sources.iter().any(|s| {
             s.enabled && !s.exclude && s.path == source.path && s.status(&root) == Status::Online
+        });
+        if !online || volume_path_in_trash(path, &volume) {
+            return false;
+        }
+        // A pinned file can sit on a nested mount. Check its own
+        // volume without following links to its parent folders.
+        path.parent().is_some_and(|parent| {
+            check_directories(parent).is_ok()
+                && Volume::read(path).is_ok_and(|volume| !volume_path_in_trash(path, &volume))
         })
     })
+}
+
+/// Recognize system Trash paths without reopening the observed file.
+pub fn in_trash(file: &Observation) -> bool {
+    home_trash(&file.path) || volume_trash(file.relative.components())
 }
 
 impl Source {
@@ -137,8 +153,18 @@ impl Source {
         }
     }
 
+    fn is_excluded(&self, sources: &[Source]) -> bool {
+        !self.enabled
+            || self.exclude
+            || home_trash(&self.path)
+            || volume_trash(self.relative.components())
+            || excluded(&self.path, sources)
+    }
+
     fn status(&self, root: &Observation) -> Status {
-        if self.volume != root.volume || self.relative != root.relative {
+        if in_trash(root) {
+            Status::Excluded
+        } else if self.volume != root.volume || self.relative != root.relative {
             Status::WrongVolume
         } else if self.object.is_some() && self.object != root.stamp.object {
             Status::Replaced
@@ -272,7 +298,11 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
             };
             // An explicit root checks its saved identity independently,
             // including when it sits on a mount beneath this root.
-            if excluded(&path, self.sources) || self.roots.contains(path.as_path()) {
+            if excluded(&path, self.sources)
+                || self.roots.contains(path.as_path())
+                || home_trash(&path)
+                || volume_path_in_trash(&path, &directory.volume)
+            {
                 continue;
             }
             let result = fs::symlink_metadata(&path)
@@ -306,7 +336,11 @@ impl<F: FnMut(Batch) -> bool> Scanner<'_, F> {
         }
         let mount = !parent_volume.contains(path, metadata);
         let volume = if mount {
-            Rc::new(Volume::read(path)?)
+            let volume = Volume::read(path)?;
+            if volume_path_in_trash(path, &volume) {
+                return Ok(None);
+            }
+            Rc::new(volume)
         } else {
             Rc::clone(parent_volume)
         };
@@ -355,6 +389,89 @@ fn excluded(path: &Path, sources: &[Source]) -> bool {
     sources
         .iter()
         .any(|source| source.enabled && source.exclude && path.starts_with(&source.path))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static HOME_TRASH: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
+    #[cfg(target_os = "linux")]
+    let (parent, name) = (dirs::data_dir(), "Trash");
+    #[cfg(target_os = "macos")]
+    let (parent, name) = (dirs::home_dir(), ".Trash");
+    let Some(parent) = parent else {
+        return Vec::new();
+    };
+    // A symlinked home or data directory can also be scanned under its
+    // physical name. Resolve the parent without opening Trash.
+    let mut paths = Vec::new();
+    if let Ok(physical) = fs::canonicalize(&parent)
+        && physical != parent
+    {
+        paths.push(physical.join(name));
+    }
+    paths.push(parent.join(name));
+    paths
+});
+
+fn home_trash(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        HOME_TRASH.iter().any(|trash| path.starts_with(trash))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // APFS exposes the data volume at both its mount and the root.
+        let path = path.strip_prefix("/System/Volumes/Data").unwrap_or(path);
+        HOME_TRASH.iter().any(|trash| {
+            let trash = trash.strip_prefix("/System/Volumes/Data").unwrap_or(trash);
+            let mut parts = path.components();
+            trash.components().all(|expected| {
+                parts
+                    .next()
+                    .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(expected.as_os_str()))
+            })
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn volume_path_in_trash(path: &Path, volume: &Volume) -> bool {
+    volume.relative_components(path).is_some_and(volume_trash)
+}
+
+fn volume_trash<'a>(mut relative: impl Iterator<Item = Component<'a>>) -> bool {
+    let Some(Component::Normal(first)) = relative.next() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        first == ".Trash"
+            || first
+                .as_encoded_bytes()
+                .strip_prefix(b".Trash-")
+                .is_some_and(|uid| !uid.is_empty() && uid.iter().all(u8::is_ascii_digit))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        first.eq_ignore_ascii_case(".Trashes")
+    }
+
+    #[cfg(windows)]
+    {
+        first.eq_ignore_ascii_case("$Recycle.Bin")
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = first;
+        false
+    }
 }
 
 fn read_root(path: &Path) -> io::Result<(Rc<Volume>, Observation)> {
@@ -407,6 +524,7 @@ fn known_file_status(file: &Observation, parent: &Path, available: Status) -> St
         volume => volume,
     };
     match volume {
+        Ok(volume) if volume_path_in_trash(&file.path, &volume) => Status::Excluded,
         Ok(volume) if volume.key == file.volume => available,
         Ok(_) => Status::WrongVolume,
         Err(error) => known_error_status(&error),
@@ -490,6 +608,13 @@ mod tests {
     use super::*;
     use crate::test_support::Fixture;
 
+    #[cfg(target_os = "linux")]
+    const VOLUME_TRASH: &str = ".Trash-123";
+    #[cfg(target_os = "macos")]
+    const VOLUME_TRASH: &str = ".tRaShEs";
+    #[cfg(windows)]
+    const VOLUME_TRASH: &str = "$recycle.bin";
+
     #[test]
     fn enabled_exclusions_match_components_at_any_depth() {
         let folder = Fixture::new();
@@ -519,6 +644,72 @@ mod tests {
         let batches = scan(&sources);
         assert_eq!(files(&batches), [second.as_path(), first.as_path()]);
         assert!(matches!(batches.last(), Some(Batch::Finished)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_volume_walk_prunes_system_trash_and_keeps_similarly_named_albums() {
+        let folder = Fixture::new();
+        let trash = directory(&folder.0, VOLUME_TRASH);
+        file(&trash, "discarded.jpg");
+        let album = directory(&folder.0, "Trash");
+        let nested = directory(&album, VOLUME_TRASH);
+        let kept = file(&nested, "kept.jpg");
+        let mut volume = Volume::read(&folder.0).unwrap();
+        volume.root = folder.0.clone();
+        let mut batches = Vec::new();
+        let mut send = |batch| {
+            batches.push(batch);
+            true
+        };
+        let mut scanner = Scanner {
+            roots: BTreeSet::new(),
+            sources: &[],
+            pending: Vec::new(),
+            last_batch: Instant::now(),
+            send: &mut send,
+        };
+
+        assert_eq!(scanner.walk(&folder.0, Rc::new(volume)), Some(true));
+        assert!(scanner.flush());
+        assert_eq!(files(&batches), [kept.as_path()]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_saved_root_inside_volume_trash_is_excluded() {
+        let folder = Fixture::new();
+        let nested = directory(&folder.0, &format!("{VOLUME_TRASH}/nested"));
+        let mut saved = source(1, &nested);
+        saved.relative = Path::new(VOLUME_TRASH).join("nested");
+        file(&nested, "discarded.jpg");
+
+        assert!(matches!(
+            scan(&[saved]).as_slice(),
+            [Batch::Status(1, Status::Excluded), Batch::Finished]
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_known_trash_file_is_excluded_even_under_a_saved_root() {
+        let folder = Fixture::new();
+        let photo = file(&folder.0, "discarded.jpg");
+        let mut observed = Observation::read(&photo).unwrap();
+        observed.relative = Path::new(VOLUME_TRASH).join("discarded.jpg");
+        let sources = [source(1, &folder.0)];
+
+        assert!(known_source(&observed, &sources).is_none());
+        assert_eq!(known_status(&observed, &sources), Status::Excluded);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_volume_trash_names_match_the_shared_and_numeric_user_directories() {
+        assert!(volume_trash(Path::new(".Trash/123/files").components()));
+        assert!(volume_trash(Path::new(".Trash-123/files").components()));
+        assert!(!volume_trash(Path::new(".Trash-/files").components()));
+        assert!(!volume_trash(Path::new(".Trash-album/files").components()));
     }
 
     #[test]

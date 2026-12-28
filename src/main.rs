@@ -13,6 +13,7 @@ mod review;
 mod scan;
 #[cfg(test)]
 mod test_support;
+mod trash;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
