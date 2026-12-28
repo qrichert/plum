@@ -21,6 +21,8 @@ pub(super) struct Hashing {
     pub playback_busy: Arc<AtomicBool>,
     limit_mib: Arc<AtomicU32>,
     bytes_read: Arc<AtomicU64>,
+    finished_reads: u64,
+    samples: VecDeque<Reading>,
     jobs: SyncSender<Job>,
     results: Receiver<(Job, Outcome)>,
     reading: bool,
@@ -31,6 +33,12 @@ pub(super) struct Hashing {
     focus: Option<i64>,
     after: i64,
     remaining: bool,
+}
+
+struct Reading {
+    at: Instant,
+    read: u64,
+    checked: u64,
 }
 
 enum Step {
@@ -78,6 +86,8 @@ impl Worker {
     pub(super) fn set_hash_speed(&mut self, speed: HashSpeed) -> Result<()> {
         self.catalog.set_hash_speed(speed)?;
         self.state.hashing.speed = speed;
+        self.state.hashing.clear_rate();
+        self.hashing.samples.clear();
         self.hashing
             .limit_mib
             .store(speed.limit_mib().unwrap_or_default(), Ordering::Relaxed);
@@ -91,6 +101,7 @@ impl Worker {
             self.hashing.cancel();
             self.state.hashing.active = false;
             self.state.hashing.file_bytes = None;
+            self.state.hashing.clear_rate();
         } else if !self.state.scanning {
             self.restart_hashing()?;
         }
@@ -100,6 +111,13 @@ impl Worker {
     /// Keep a stalled drive off the command thread. Yield between
     /// pages even when every pending file is currently inaccessible.
     pub(super) fn hash_step(&mut self) -> Result<bool> {
+        let changed = self.advance_hashing()?;
+        let progress = &mut self.state.hashing;
+        let updated = self.hashing.measure(progress, Instant::now());
+        Ok(changed || (updated && self.state.page == super::Page::Folders))
+    }
+
+    fn advance_hashing(&mut self) -> Result<bool> {
         if self.hashing.reading {
             let (job, outcome) = match self.hashing.results.recv_timeout(Duration::from_millis(10))
             {
@@ -116,8 +134,10 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => return Err("File reader stopped.".into()),
             };
             self.hashing.reading = false;
+            self.hashing.finished_reads += self.hashing.bytes_read.swap(0, Ordering::Relaxed);
             self.state.hashing.file_bytes = None;
             if job.cancelled.load(Ordering::Relaxed) {
+                self.hashing.samples.clear();
                 return Ok(false);
             }
             self.accept_hash(&job.item, outcome)?;
@@ -186,6 +206,8 @@ impl Hashing {
             playback_busy: Arc::default(),
             limit_mib: Arc::new(AtomicU32::new(speed.limit_mib().unwrap_or_default())),
             bytes_read: Arc::default(),
+            finished_reads: 0,
+            samples: VecDeque::new(),
             cancelled: Arc::default(),
             sources: Arc::default(),
             unavailable: HashSet::new(),
@@ -206,6 +228,7 @@ impl Hashing {
 
     fn restart(&mut self, sources: Vec<Source>) {
         self.cancel();
+        self.samples.clear();
         self.cancelled = Arc::default();
         self.sources = sources.into();
         self.unavailable.clear();
@@ -213,6 +236,54 @@ impl Hashing {
         self.focus = None;
         self.after = 0;
         self.remaining = false;
+    }
+
+    fn measure(&mut self, progress: &mut HashProgress, now: Instant) -> bool {
+        if !progress.active || progress.completed == progress.total {
+            progress.clear_rate();
+            return false;
+        }
+        if progress.waiting > 0 || progress.errors > 0 {
+            progress.eta = None;
+        }
+        // PERF: Two samples per second keep the display responsive
+        // without redrawing for every read. Smooth over five seconds.
+        if self
+            .samples
+            .back()
+            .is_some_and(|last| now - last.at < Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.samples
+            .retain(|sample| now - sample.at <= Duration::from_secs(5));
+        let read = self.finished_reads + self.bytes_read.load(Ordering::Relaxed);
+        let checked = progress.checked_bytes();
+        self.samples.push_back(Reading {
+            at: now,
+            read,
+            checked,
+        });
+        let first = &self.samples[0];
+        let elapsed = now - first.at;
+        progress.clear_rate();
+        if elapsed < Duration::from_secs(1) || read == first.read {
+            return true;
+        }
+        let rate = |bytes| u64::try_from(u128::from(bytes) * 1000 / elapsed.as_millis()).ok();
+        progress.bytes_per_second = rate(read - first.read);
+        // Samples use bandwidth but do not finish a file. Only net
+        // progress can predict how much longer the whole pass needs.
+        if progress.waiting == 0
+            && progress.errors == 0
+            && checked < progress.total_bytes
+            && let Some(speed) = rate(checked.saturating_sub(first.checked))
+            && speed > 0
+        {
+            let remaining = progress.total_bytes - checked;
+            progress.eta = Some(Duration::from_secs(remaining.div_ceil(speed)));
+        }
+        true
     }
 
     fn schedule(
@@ -249,8 +320,6 @@ impl Hashing {
                 continue;
             }
             // Avoid flashing progress for samples and short reads.
-            // One reader owns this counter until the result arrives.
-            self.bytes_read.store(0, Ordering::Relaxed);
             if mode == Mode::Full && item.file.stamp.size >= SHOW_PROGRESS_BYTES {
                 progress.file_bytes = Some((0, item.file.stamp.size));
             }
@@ -334,7 +403,13 @@ fn read_job(reader: &mut Reader, job: &Job, next: &mut Instant) -> Outcome {
         Ok(())
     });
     match result {
-        Ok(hash) => Outcome::Read(hash),
+        Ok(hash) => {
+            // A sample has no next chunk. Count its read here and
+            // exclude the final EOF probe on a full read.
+            job.bytes_read
+                .store(requested.min(job.item.file.stamp.size), Ordering::Relaxed);
+            Outcome::Read(hash)
+        }
         Err(error) => Outcome::Failed(error.kind()),
     }
 }
@@ -368,6 +443,59 @@ fn read_duration(bytes: usize, limit_mib: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_count_toward_speed_but_only_full_reads_predict_completion() {
+        let mut reader = Hashing::new(HashSpeed::Maximum);
+        let start = Instant::now();
+        let mut progress = HashProgress {
+            active: true,
+            total: 3,
+            total_bytes: 100_000_000,
+            ..HashProgress::default()
+        };
+        reader.measure(&mut progress, start);
+        reader.finished_reads = 1_000_000;
+        reader.measure(&mut progress, start + Duration::from_secs(1));
+        assert_eq!(progress.bytes_per_second, Some(1_000_000));
+        assert_eq!(progress.eta, None);
+
+        reader.bytes_read.store(20_000_000, Ordering::Relaxed);
+        progress.file_bytes = Some((20_000_000, 50_000_000));
+        reader.measure(&mut progress, start + Duration::from_secs(2));
+        assert_eq!(progress.bytes_per_second, Some(10_500_000));
+        assert_eq!(progress.eta, Some(Duration::from_secs(8)));
+
+        progress.waiting = 1;
+        reader.measure(&mut progress, start + Duration::from_secs(3));
+        assert!(progress.bytes_per_second.is_some());
+        assert_eq!(progress.eta, None);
+        reader.measure(&mut progress, start + Duration::from_secs(8));
+        assert_eq!(progress.bytes_per_second, None);
+    }
+
+    #[test]
+    fn the_recent_rate_replaces_earlier_slow_reads() {
+        let mut reader = Hashing::new(HashSpeed::Fast);
+        let mut progress = HashProgress {
+            active: true,
+            total: 10,
+            total_bytes: 1_000,
+            ..HashProgress::default()
+        };
+        let start = Instant::now();
+        reader.measure(&mut progress, start);
+        for seconds in 1..=6 {
+            reader.finished_reads = 10 + (seconds - 1) * 100;
+            progress.completed_bytes = reader.finished_reads;
+            reader.measure(&mut progress, start + Duration::from_secs(seconds));
+        }
+        assert_eq!(progress.bytes_per_second, Some(100));
+        assert_eq!(progress.eta, Some(Duration::from_secs(5)));
+        progress.active = false;
+        reader.measure(&mut progress, start + Duration::from_secs(7));
+        assert_eq!((progress.bytes_per_second, progress.eta), (None, None));
+    }
 
     #[test]
     fn throughput_budget_is_per_byte_and_caps_small_file_opens() {

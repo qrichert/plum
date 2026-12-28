@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use eframe::egui::{
     self, Align, Button, Color32, Frame, Layout, Margin, Rect, RichText, ScrollArea, Stroke,
     TextWrapMode, Ui, UiBuilder, vec2,
@@ -423,8 +425,7 @@ fn hash_progress(ui: &mut Ui, progress: &crate::library::HashProgress) {
     if progress.total_bytes > 0 {
         // The current read is provisional until the hash is accepted.
         // Never show completion while the last file is being verified.
-        let live = progress.file_bytes.map_or(0, |(read, _)| read);
-        let checked = progress.completed_bytes + live;
+        let checked = progress.checked_bytes();
         let total = progress.total_bytes;
         let percent = if progress.completed == progress.total {
             100
@@ -439,6 +440,14 @@ fn hash_progress(ui: &mut Ui, progress: &crate::library::HashProgress) {
             crate::catalog::format_size(checked),
             crate::catalog::format_size(total)
         ));
+    }
+    // Keep the file counts in place as measurements come and go.
+    if progress.active {
+        let rate = progress.bytes_per_second.map_or_else(
+            || "Measuring speed…".to_owned(),
+            |bytes| hash_rate_label(bytes, progress.eta),
+        );
+        ui.add(egui::Label::new(RichText::new(rate).color(SECONDARY)).wrap());
     }
     let status = if progress.paused {
         "Paused · "
@@ -459,6 +468,28 @@ fn hash_progress(ui: &mut Ui, progress: &crate::library::HashProgress) {
         let total = crate::catalog::format_size(total);
         ui.label(format!("Current file · {read} of {total}"));
     }
+}
+
+fn hash_rate_label(bytes_per_second: u64, eta: Option<Duration>) -> String {
+    // Keep decimal MB/s distinct from the binary speed cap.
+    let tenths = bytes_per_second / 100_000;
+    let rate = if tenths == 0 {
+        "< 0.1 MB/s".to_owned()
+    } else {
+        format!("{}.{} MB/s", tenths / 10, tenths % 10)
+    };
+    let Some(eta) = eta else {
+        return rate;
+    };
+    let seconds = eta.as_nanos().div_ceil(1_000_000_000).max(1);
+    let minutes = seconds.div_ceil(60);
+    let remaining = match (minutes / 60, minutes % 60) {
+        _ if seconds < 60 => format!("{seconds} s"),
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    };
+    format!("{rate} · ETA ≈ {remaining}")
 }
 
 fn source_group(
@@ -1285,6 +1316,69 @@ mod tests {
             click(&state, false, "Background"),
             Some(Command::HashSpeed(HashSpeed::Background))
         ));
+    }
+
+    #[test]
+    fn live_hash_speed_and_eta_fit_without_moving_file_progress() {
+        let context = egui::Context::default();
+        crate::desktop::configure(&context);
+        let mut state = Snapshot::default();
+        state.hashing.active = true;
+        state.hashing.speed = HashSpeed::Fast;
+        state.hashing.total = 1;
+        state.hashing.total_bytes = 2_000_000_000;
+        state.hashing.file_bytes = Some((51_000_000, state.hashing.total_bytes));
+        let mut initial = None;
+        for (rate, eta, expected) in [
+            (None, None, "Measuring speed…"),
+            (Some(12_300_000), None, "12.3 MB/s"),
+            (
+                Some(12_300_000),
+                Some(Duration::from_secs(11_641)),
+                "12.3 MB/s · ETA ≈ 3 h 15 min",
+            ),
+        ] {
+            state.hashing.bytes_per_second = rate;
+            state.hashing.eta = eta;
+            let frame = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    show_list(ui, &state, false, &mut Launcher::new());
+                },
+            );
+            let limit = has_text(&frame, "Up to 80 MiB/s");
+            let mut fits = false;
+            let mut current = None;
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    if text.galley.text() == expected {
+                        fits = text.galley.rows.len() == 1 && shape.clip_rect.contains_rect(rect);
+                    }
+                    if text.galley.text() == "Current file · 51.0 MB of 2.0 GB" {
+                        current = Some(rect);
+                    }
+                }
+            }
+            frame.drop_without_applying_deltas();
+            assert!(limit);
+            assert!(fits, "{expected}");
+            let current = current.expect("Current file progress should be visible");
+            assert_eq!(current, *initial.get_or_insert(current));
+        }
+    }
+
+    #[test]
+    fn hash_estimates_round_up_without_showing_zero_or_sixty_minutes() {
+        for (seconds, expected) in [(1, "1 s"), (61, "2 min"), (3599, "1 h")] {
+            assert_eq!(
+                hash_rate_label(32_000, Some(Duration::from_secs(seconds))),
+                format!("< 0.1 MB/s · ETA ≈ {expected}")
+            );
+        }
     }
 
     #[test]

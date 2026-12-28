@@ -136,6 +136,19 @@ pub struct HashProgress {
     pub completed_bytes: u64,
     pub total_bytes: u64,
     pub file_bytes: Option<(u64, u64)>,
+    pub bytes_per_second: Option<u64>,
+    pub eta: Option<Duration>,
+}
+
+impl HashProgress {
+    pub fn checked_bytes(&self) -> u64 {
+        self.completed_bytes + self.file_bytes.map_or(0, |(read, _)| read)
+    }
+
+    fn clear_rate(&mut self) {
+        self.bytes_per_second = None;
+        self.eta = None;
+    }
 }
 
 #[derive(Clone, Debug)]

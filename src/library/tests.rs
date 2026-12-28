@@ -2902,9 +2902,13 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
     assert_eq!(progress.unwrap().1, size);
     assert_eq!(worker.state.hashing.total_bytes, size);
     assert_eq!(worker.state.hashing.completed_bytes, 0);
+    worker.state.hashing.bytes_per_second = Some(15_000_000);
+    worker.state.hashing.eta = Some(Duration::from_secs(2));
     worker
         .handle(Command::HashSpeed(HashSpeed::Maximum))
         .unwrap();
+    assert_eq!(worker.state.hashing.bytes_per_second, None);
+    assert_eq!(worker.state.hashing.eta, None);
     assert_eq!(worker.state.hashing.file_bytes, progress);
     assert_eq!(worker.state.hashing.completed, 0);
     finish_hashing(&mut worker);
@@ -2927,7 +2931,11 @@ fn a_pause_while_playback_has_priority_survives_restart() {
     let mut worker = with_unchecked_copy(&dir);
     worker.hashing.playback_busy.store(true, Ordering::Relaxed);
     worker.hash_step().unwrap();
+    worker.state.hashing.bytes_per_second = Some(1_000_000);
+    worker.state.hashing.eta = Some(Duration::from_secs(4));
     worker.handle(Command::HashPause(true)).unwrap();
+    assert_eq!(worker.state.hashing.bytes_per_second, None);
+    assert_eq!(worker.state.hashing.eta, None);
     assert_eq!(worker.catalog.hash_totals().unwrap().files, (0, 3));
     drop(worker);
     let mut worker = open(&dir);
