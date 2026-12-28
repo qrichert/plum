@@ -10,6 +10,7 @@ mod identity;
 mod library;
 mod player;
 mod review;
+mod review_button;
 mod scan;
 #[cfg(test)]
 mod test_support;
@@ -18,9 +19,7 @@ mod trash;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use eframe::egui::{
-    self, Align2, Button, Color32, FontId, Key, Rect, RichText, ViewportCommand, pos2, vec2,
-};
+use eframe::egui::{self, Align2, Button, Color32, FontId, Key, Rect, ViewportCommand, pos2, vec2};
 
 use external::{Action as FileAction, Launcher};
 use library::{Command, Library, Page};
@@ -62,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 player,
                 launcher: Launcher::new(),
                 grid: folders::Grid::default(),
+                buttons: review_button::Buttons::new(&creation.egui_ctx),
                 last_interaction: 0.0,
                 requested_fullscreen: None,
                 fullscreen_ready_at: 0.0,
@@ -76,6 +76,7 @@ struct PlayerApp<'a> {
     player: Player<'a>,
     launcher: Launcher,
     grid: folders::Grid,
+    buttons: review_button::Buttons,
     last_interaction: f64,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
@@ -491,26 +492,11 @@ impl PlayerApp<'_> {
     fn actions(&self, ui: &mut egui::Ui, bounds: Rect, action: &mut Option<Action>) {
         let center = pos2(bounds.center().x, bounds.bottom() - 49.0);
         let width = ((bounds.width() - 54.0) / 4.0).min(118.0);
-        for (offset, label, command, background) in [
-            (-1.5, "Undo    U", Action::Undo, Color32::from_gray(56)),
-            (
-                -0.5,
-                "Delete    D",
-                Action::Decide(Decision::Delete),
-                Color32::from_rgb(137, 47, 60),
-            ),
-            (
-                0.5,
-                "Skip    S",
-                Action::Decide(Decision::Skip),
-                Color32::from_gray(56),
-            ),
-            (
-                1.5,
-                "Keep    K",
-                Action::Decide(Decision::Keep),
-                Color32::from_rgb(26, 101, 82),
-            ),
+        for (offset, label, command) in [
+            (-1.5, "Undo    U", Action::Undo),
+            (-0.5, "Delete    D", Action::Decide(Decision::Delete)),
+            (0.5, "Skip    S", Action::Decide(Decision::Skip)),
+            (1.5, "Keep    K", Action::Decide(Decision::Keep)),
         ] {
             if self.review.current().is_none() && !matches!(command, Action::Undo) {
                 continue;
@@ -524,14 +510,12 @@ impl PlayerApp<'_> {
                 center + vec2(offset * (width + 8.0), 0.0),
                 vec2(width, 32.0),
             );
-            let button = Button::new(RichText::new(label).color(Color32::WHITE))
-                .fill(background)
-                .corner_radius(8);
-            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            if matches!(command, Action::Undo) && !self.review.can_undo() {
-                slot.disable();
-            }
-            if slot.place(rect, button).clicked() {
+            let enabled = !matches!(command, Action::Undo) || self.review.can_undo();
+            if self
+                .buttons
+                .show(ui, rect, label, command, enabled)
+                .clicked()
+            {
                 *action = Some(command);
             }
         }

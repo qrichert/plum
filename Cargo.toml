@@ -40,6 +40,9 @@ rfd = "=0.18.0"
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Read Reduce Motion through `NSWorkspace`. Already pulled in by
+# `eframe` on macOS.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
 # Check for persistent file IDs and move individual files to Trash.
 # Also pulled in by `eframe` and `rfd` on macOS.
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue", "NSAutoreleasePool", "NSFileManager"] }
@@ -51,6 +54,7 @@ windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell
 # Already pulled in by `windows`. The progress sink macro names
 # `windows_core` directly when it vetoes permanent deletion.
 windows-core = "=0.62.2"
-# Read file IDs and use the Windows shell to open or reveal files.
+# Read file IDs and motion settings. Use the shell to open or
+# reveal files.
 # Also pulled in by `eframe` and `rfd` on Windows.
 windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
