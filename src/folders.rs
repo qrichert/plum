@@ -615,6 +615,9 @@ fn saved_row(
                     grid.show(ui, row, state.scanning);
                     saved_details(ui, row, state, busy, command);
                     ui.horizontal_wrapped(|ui| {
+                        // Wrap between buttons even when the path
+                        // above needs to wrap inside a long name.
+                        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                         saved_actions(ui, row, state, busy, launcher, command);
                     });
                     return;
@@ -731,43 +734,35 @@ fn kept_folder_menu(
     enabled: bool,
     command: &mut Option<Command>,
 ) {
-    let menu = ui
-        .add_enabled_ui(enabled, |ui| {
-            ui.menu_button("Select folder…", |ui| {
-                if !enabled {
-                    ui.disable();
+    let menu = crate::menu_button(ui, enabled, "Select folder…", |ui| {
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).min(440.0));
+        ui.label("Includes files in subfolders.");
+        // Leave room for the menu title and the invoking
+        // row when a deep path needs scrolling.
+        ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() * 0.43).min(320.0))
+            .show(ui, |ui| {
+                for folder in state.kept_folders(row) {
+                    let choice = ui.add(
+                        Button::new(folder.display().to_string())
+                            .frame_when_inactive(false)
+                            .wrap(),
+                    );
+                    if choice.gained_focus() {
+                        choice.scroll_to_me(None);
+                    }
+                    if choice.clicked() {
+                        *command = Some(Command::Kept(KeptAction::Folder(
+                            row.token,
+                            row.file.path.clone(),
+                            folder.to_owned(),
+                        )));
+                        ui.close();
+                    }
                 }
-                ui.set_width((ui.ctx().content_rect().width() - 48.0).min(440.0));
-                ui.label("Includes files in subfolders.");
-                // Leave room for the menu title and the invoking
-                // row when a deep path needs scrolling.
-                ScrollArea::vertical()
-                    .max_height((ui.ctx().content_rect().height() * 0.43).min(320.0))
-                    .show(ui, |ui| {
-                        for folder in state.kept_folders(row) {
-                            let choice = ui.add(
-                                Button::new(folder.display().to_string())
-                                    .frame_when_inactive(false)
-                                    .wrap(),
-                            );
-                            if choice.gained_focus() {
-                                choice.scroll_to_me(None);
-                            }
-                            if choice.clicked() {
-                                *command = Some(Command::Kept(KeptAction::Folder(
-                                    row.token,
-                                    row.file.path.clone(),
-                                    folder.to_owned(),
-                                )));
-                                ui.close();
-                            }
-                        }
-                    });
-            })
-        })
-        .inner
-        .response
-        .accessible_name(format!("Select folder for {}", row.file.path.display()));
+            });
+    })
+    .accessible_name(format!("Select folder for {}", row.file.path.display()));
     if menu.gained_focus() {
         menu.scroll_to_me(None);
     }
@@ -1130,6 +1125,68 @@ mod tests {
         });
         assert!(matches!(command, Some(Command::Reset(target, saved))
             if target == state.rows[0].token && saved == path));
+    }
+
+    #[test]
+    fn grid_actions_wrap_as_whole_buttons_inside_the_card() {
+        for page in [Page::Kept, Page::Rejected, Page::Skipped] {
+            let mut state = if page == Page::Rejected {
+                rejected_selection()
+            } else {
+                kept_selection_fixture()
+            };
+            state.page = page;
+            state.grid_view = true;
+            state.rows[0].available = true;
+            let mut grid = Grid::default();
+            for width in [185.0, 205.0, 220.0, 236.0, 280.0, 360.0] {
+                let context = egui::Context::default();
+                let mut cards = Vec::new();
+                let frame = context.run_ui(egui::RawInput::default(), |ui| {
+                    cards.clear();
+                    ui.set_width(width * 2.0 + ui.spacing().item_spacing.x);
+                    ui.columns(2, |columns| {
+                        for cell in columns {
+                            cards.push(cell.max_rect().shrink(10.0));
+                            saved_row(
+                                cell,
+                                &state.rows[0],
+                                &state,
+                                false,
+                                &mut Launcher::new(),
+                                Some(&mut grid),
+                                &mut None,
+                            );
+                        }
+                    });
+                });
+                let mut labels = Vec::new();
+                for shape in &frame.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let label = text.galley.text();
+                        if matches!(label, "Return to review" | "Select folder…" | "File ▾") {
+                            labels.push((
+                                label.to_owned(),
+                                text.galley.rows.len(),
+                                Rect::from_min_size(text.pos, text.galley.size()),
+                            ));
+                        }
+                    }
+                }
+                frame.drop_without_applying_deltas();
+                let per_card = if page == Page::Kept { 3 } else { 2 };
+                assert_eq!(labels.len(), 2 * per_card, "{page:?} {width} {labels:?}");
+                for (card, buttons) in cards.iter().zip(labels.chunks(per_card)) {
+                    for (label, lines, bounds) in buttons {
+                        assert_eq!(*lines, 1, "{page:?} {width} {label}");
+                        assert!(
+                            card.contains_rect(*bounds),
+                            "{page:?} {width} {label} {card:?} {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

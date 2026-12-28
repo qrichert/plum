@@ -587,25 +587,36 @@ fn file_menu(
     enabled: bool,
     shortcuts: bool,
 ) -> (egui::Response, Option<FileAction>) {
-    let menu = ui
-        .add_enabled_ui(enabled, |ui| {
-            ui.menu_button("File ▾", |ui| {
-                // The popup has its own layer. An outstanding request
-                // can disable the parent while this menu is open.
-                if !enabled {
-                    ui.disable();
-                }
-                for action in [FileAction::Open, FileAction::Reveal] {
-                    if ui.add(file_button(ui, action, shortcuts)).clicked() {
-                        ui.close();
-                        return Some(action);
-                    }
-                }
-                None
-            })
+    let mut selected = None;
+    let button = menu_button(ui, enabled, "File ▾", |ui| {
+        for action in [FileAction::Open, FileAction::Reveal] {
+            if ui.add(file_button(ui, action, shortcuts)).clicked() {
+                ui.close();
+                selected = Some(action);
+            }
+        }
+    });
+    (button, selected)
+}
+
+fn menu_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    // Let the parent wrap the entire button. A child scope starts
+    // in the remaining space and cannot wrap to the next full row.
+    ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        ui.menu_button(label, |ui| {
+            // A popup can outlive its enabled parent.
+            if !enabled {
+                ui.disable();
+            }
+            contents(ui);
         })
-        .inner;
-    (menu.response, menu.inner.flatten())
+        .response
+    })
 }
 
 fn failed_preview(ui: &mut egui::Ui, reason: &str, enabled: bool) -> Option<FileAction> {
