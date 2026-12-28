@@ -28,6 +28,10 @@ impl Decoder {
         // Never open the audio device or burn subtitles into a preview.
         mpv.set_property("aid", "no")?;
         mpv.set_property("sid", "no")?;
+        // The software renderer can crop unrotated pixels with a
+        // rotated rectangle and abort the process on a quarter turn.
+        // Disable rotation before even the first loading frame.
+        mpv.set_property("video-rotate", "no")?;
         let mut context = ptr::null_mut();
         let mut params = [
             Param {
@@ -76,22 +80,29 @@ impl Decoder {
             }
             // SAFETY: Only this thread uses the live render context.
             if unsafe { ffi::mpv_render_context_update(self.context) } != 0 {
-                self.render()?;
+                self.render(0)?;
             }
         }
-        self.render()?;
-        let mut image = ColorImage::filled([WIDTH, HEIGHT], eframe::egui::Color32::BLACK);
-        for (color, pixel) in image.pixels_mut().iter_mut().zip(&self.pixels) {
-            // The fourth byte of rgb0 is padding, not alpha.
-            let [r, g, b, _] = pixel.to_ne_bytes();
-            *color = eframe::egui::Color32::from_rgb(r, g, b);
-        }
-        Ok(image)
+        // Decoder metadata retains the original clockwise rotation
+        // even when the video output has rotation disabled.
+        let rotation = self
+            .mpv
+            .get_property::<i64>("video-dec-params/rotate")
+            .unwrap_or(0)
+            .rem_euclid(360);
+        self.render(rotation)?;
+        Ok(upright(&self.pixels, rotation))
     }
 
-    fn render(&mut self) -> Result<(), Error> {
-        let mut size = [i32::try_from(WIDTH)?, i32::try_from(HEIGHT)?];
-        let mut stride = WIDTH * size_of::<u32>();
+    fn render(&mut self, rotation: i64) -> Result<(), Error> {
+        // Fit the unrotated frame into the transposed target so the
+        // final thumbnail has the right aspect ratio and letterbox.
+        let (width, height) = match rotation {
+            90 | 270 => (HEIGHT, WIDTH),
+            _ => (WIDTH, HEIGHT),
+        };
+        let mut size = [i32::try_from(width)?, i32::try_from(height)?];
+        let mut stride = width * size_of::<u32>();
         let mut params = [
             Param {
                 type_: ffi::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
@@ -112,13 +123,31 @@ impl Decoder {
             END,
         ];
         // SAFETY: All parameters live through this synchronous call.
-        // The u32 buffer supplies four-byte pixel alignment and holds
-        // exactly stride times height bytes, including the final row.
+        // Both orientations fit the same aligned buffer of exactly
+        // stride times height bytes, including the final row.
         if unsafe { ffi::mpv_render_context_render(self.context, params.as_mut_ptr()) } < 0 {
             return Err("Could not render a preview".into());
         }
         Ok(())
     }
+}
+
+/// Convert padded RGB to an upright preview in one pass. For a
+/// clockwise quarter turn the first pixel lands at the top right.
+fn upright(pixels: &[u32], rotation: i64) -> ColorImage {
+    let mut image = ColorImage::filled([WIDTH, HEIGHT], eframe::egui::Color32::BLACK);
+    for (index, color) in image.pixels_mut().iter_mut().enumerate() {
+        let source = match rotation {
+            90 => (WIDTH - 1 - index % WIDTH) * HEIGHT + index / WIDTH,
+            180 => pixels.len() - 1 - index,
+            270 => (index % WIDTH) * HEIGHT + (HEIGHT - 1 - index / WIDTH),
+            _ => index,
+        };
+        // The fourth byte of rgb0 is padding, not alpha.
+        let [r, g, b, _] = pixels[source].to_ne_bytes();
+        *color = eframe::egui::Color32::from_rgb(r, g, b);
+    }
+    image
 }
 
 impl Drop for Decoder {
@@ -142,6 +171,48 @@ mod tests {
 
     use super::*;
     use crate::test_support::Fixture;
+
+    #[test]
+    fn a_rotated_movie_is_upright_and_does_not_rotate_the_next_thumbnail() {
+        let dir = Fixture::new();
+        let movie = dir.0.join("rotated.mov");
+        // A 32x16 PNG frame in a MOV container. The left half is
+        // red and the right half blue. A 90° counterclockwise
+        // display matrix puts blue above red with bars on the sides.
+        fs::write(&movie, include_bytes!("testdata/rotated.mov")).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let image = decoder
+            .thumbnail(&Observation::read(&movie).unwrap())
+            .unwrap();
+        assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
+        assert!(image[(WIDTH / 2, HEIGHT / 4)].b() > 230);
+        assert!(image[(WIDTH / 2, 3 * HEIGHT / 4)].r() > 230);
+        assert_eq!(image[(WIDTH / 4, HEIGHT / 4)], egui::Color32::BLACK);
+
+        let photo = dir.0.join("ordinary.ppm");
+        let mut green = b"P6\n16 9\n255\n".to_vec();
+        green.extend([0, 255, 0].repeat(16 * 9));
+        fs::write(&photo, green).unwrap();
+        let next = decoder
+            .thumbnail(&Observation::read(&photo).unwrap())
+            .unwrap();
+        assert!(next[(WIDTH / 4, HEIGHT / 4)].g() > 230);
+    }
+
+    #[test]
+    fn rotated_thumbnails_map_the_original_top_left_to_the_correct_corner() {
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        pixels[0] = u32::from_ne_bytes([255, 0, 0, 0]);
+        for (rotation, corner) in [
+            (0, (0, 0)),
+            (90, (WIDTH - 1, 0)),
+            (180, (WIDTH - 1, HEIGHT - 1)),
+            (270, (0, HEIGHT - 1)),
+        ] {
+            let image = upright(&pixels, rotation);
+            assert_eq!(image[corner], egui::Color32::RED);
+        }
+    }
 
     #[test]
     fn image_zoom_shows_the_selected_quadrant_then_resets_for_the_next_file() {
@@ -196,7 +267,7 @@ mod tests {
             decoder.mpv.wait_event(0.005);
             // SAFETY: This test exclusively owns the live decoder.
             if unsafe { ffi::mpv_render_context_update(decoder.context) } != 0 {
-                decoder.render().unwrap();
+                decoder.render(0).unwrap();
                 let pixel = decoder.pixels[sample.1 * WIDTH + sample.0].to_ne_bytes();
                 if pixel[2] > 230 {
                     break;
