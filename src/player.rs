@@ -49,7 +49,17 @@ pub struct Player<'a> {
     pub state: State,
     playheads: Playheads,
     seeks: Seeks,
+    transport: Option<Transport>,
     resume_video: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transport {
+    pub paused: bool,
+    pub muted: bool,
+    pub volume: f64,
+    pub speed: f64,
+    pub duration: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -132,6 +142,7 @@ impl<'a> Player<'a> {
             state: State::Idle,
             playheads: Playheads::default(),
             seeks: Seeks::Idle,
+            transport: None,
             resume_video: false,
         })
     }
@@ -145,6 +156,7 @@ impl<'a> Player<'a> {
         });
         let start = self.playheads.switch(preview.map(|(id, _)| id), outgoing);
         self.seeks = Seeks::Idle;
+        self.transport = None;
         // mpv keeps its crop across files, including videos.
         if let Some(mut view) = self.image.take()
             && let Err(error) = view.reset(self.mpv)
@@ -255,6 +267,27 @@ impl<'a> Player<'a> {
         self.state.loading_or_seeking(self.seeks.busy())
     }
 
+    pub fn transport(&mut self) -> Transport {
+        // PERF: During a seek mpv may be waiting for this UI thread
+        // to render a frame. Even reading volume can then block for
+        // its entire render timeout. Keep the last settings until
+        // the final seek finishes. The clock follows its own target.
+        if self.seeks.busy()
+            && let Some(settings) = self.transport
+        {
+            return settings;
+        }
+        let settings = Transport {
+            paused: self.paused(),
+            muted: self.muted(),
+            volume: self.number("volume").unwrap_or(100.0),
+            speed: self.number("speed").unwrap_or(1.0),
+            duration: self.number("duration"),
+        };
+        self.transport = Some(settings);
+        settings
+    }
+
     pub fn control(&mut self, action: Playback) -> libmpv2::Result<()> {
         match action {
             Playback::Toggle => self.mpv.command("cycle", &["pause"]),
@@ -272,16 +305,14 @@ impl<'a> Player<'a> {
                     |seek| Ok(seek.seconds()),
                 )?;
                 let target = (position + f64::from(seconds)).max(0.0);
-                self.seek(Seek::Exact(
-                    self.number("duration")
-                        .map_or(target, |end| target.min(end)),
-                ))
+                let end = self.duration().unwrap_or(target);
+                self.seek(Seek::Exact(target.min(end)))
             }
             Playback::Jump(percent) | Playback::Preview(percent) => {
-                let duration = self.mpv.get_property::<f64>("duration")?;
+                let duration = self.duration()?;
                 let seconds = duration * (percent / 100.0).clamp(0.0, 1.0);
                 if matches!(action, Playback::Preview(_)) {
-                    let origin = self.seeks.committed(self.number("time-pos"));
+                    let origin = self.seeks.committed(self.position());
                     self.seek(Seek::Preview { seconds, origin })
                 } else {
                     self.seek(Seek::Exact(seconds))
@@ -334,6 +365,12 @@ impl<'a> Player<'a> {
             .get_property::<f64>(property)
             .ok()
             .filter(|v| v.is_finite())
+    }
+
+    fn duration(&self) -> libmpv2::Result<f64> {
+        self.transport
+            .and_then(|settings| settings.duration)
+            .map_or_else(|| self.mpv.get_property("duration"), Ok)
     }
 
     fn seek(&mut self, seek: Seek) -> libmpv2::Result<()> {

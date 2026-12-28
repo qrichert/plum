@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use super::{Action, Playback, Player};
+use crate::player::Transport;
 
 #[derive(Default)]
 pub struct Panel {
@@ -24,7 +25,8 @@ pub fn show(
     panel: &mut Panel,
 ) -> Option<Action> {
     let bounds = panel.bounds(viewport);
-    let paused = player.paused();
+    let settings = player.transport();
+    let paused = settings.paused;
     if !panel.visible(ui, bounds, paused) {
         return None;
     }
@@ -34,7 +36,7 @@ pub fn show(
     let backdrop = player.blurred_backdrop(viewport, bounds, ui.ctx().pixels_per_point());
     panel_surface(ui, bounds, backdrop);
     let y = bounds.top() + 24.0;
-    let mut action = volume(ui, bounds.left() + 21.0, y, player);
+    let mut action = volume(ui, bounds.left() + 21.0, y, &settings);
     let middle = pos2(center.x, y);
     let play = icon_button(ui, middle, if paused { "Play" } else { "Pause" });
     if paused {
@@ -63,7 +65,7 @@ pub fn show(
             triangle(ui, point + vec2(x, 0.0), direction * 6.0);
         }
     }
-    let speed = player.number("speed").unwrap_or(1.0);
+    let speed = settings.speed;
     let speed_rect = Rect::from_center_size(pos2(bounds.right() - 69.0, y), vec2(48.0, 30.0));
     if ui
         .place(
@@ -98,7 +100,7 @@ pub fn show(
         ui,
         bounds,
         player.position(),
-        player.number("duration"),
+        settings.duration,
         player.previewing(),
     )
     .map(Action::Playback)
@@ -230,9 +232,9 @@ fn panel_surface(ui: &mut Ui, bounds: Rect, backdrop: Option<egui::TextureId>) {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.7, Color32::WHITE);
 }
 
-fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
+fn volume(ui: &mut Ui, x: f32, y: f32, settings: &Transport) -> Option<Action> {
     let point = pos2(x, y);
-    let muted = player.muted();
+    let muted = settings.muted;
     let pressed = icon_button(ui, point, if muted { "Unmute" } else { "Mute" }).clicked();
     let painter = ui.painter();
     painter.rect_filled(
@@ -271,7 +273,7 @@ fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
             painter.line(arc, stroke);
         }
     }
-    let mut level = player.number("volume").unwrap_or(100.0);
+    let mut level = settings.volume;
     let slider = Slider::new(&mut level, 0.0..=100.0)
         .handle_shape(egui::style::HandleShape::Circle)
         .show_value(false)
@@ -459,6 +461,39 @@ mod tests {
         let small = Rect::from_min_size(pos2(0.0, 125.0), vec2(430.0, 108.0));
         assert_eq!(panel.bounds(small).min, small.min);
         assert!(small.contains_rect(panel.bounds(small)));
+    }
+
+    #[test]
+    fn volume_still_responds_using_the_last_settings_during_a_seek() {
+        let context = egui::Context::default();
+        let settings = Transport {
+            muted: true,
+            paused: true,
+            speed: 1.0,
+            volume: 95.0,
+            duration: Some(12.0),
+        };
+        let middle = pos2(96.0, 40.0);
+        let mut action = None;
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(middle), button(middle, true)],
+        ] {
+            context
+                .run_ui(
+                    RawInput {
+                        events,
+                        ..RawInput::default()
+                    },
+                    |ui| {
+                        action = volume(ui, 40.0, 40.0, &settings);
+                    },
+                )
+                .drop_without_applying_deltas();
+        }
+        assert!(
+            matches!(action, Some(Action::Playback(Playback::Volume(v))) if (v - 50.0).abs() < 1.0)
+        );
     }
 
     #[test]
