@@ -3,6 +3,7 @@
 mod catalog;
 mod controls;
 mod copies;
+mod desktop;
 mod external;
 mod fingerprint;
 mod folders;
@@ -48,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Plum",
         options,
         Box::new(move |creation| {
-            creation.egui_ctx.set_theme(egui::Theme::Dark);
+            desktop::configure(&creation.egui_ctx);
             let review = if paths.is_empty() {
                 Session::Library(Box::new(Library::start(creation.egui_ctx.clone())))
             } else {
@@ -273,8 +274,13 @@ impl eframe::App for PlayerApp<'_> {
                     self.player.image_controls(ui, viewport, idle);
                 }
                 State::Video => {
-                    let controls =
-                        controls::show(ui, viewport, &self.player, fullscreen, &mut self.transport);
+                    let controls = controls::show(
+                        ui,
+                        viewport,
+                        &mut self.player,
+                        fullscreen,
+                        &mut self.transport,
+                    );
                     if !waiting && !copies_open {
                         action = controls.or(action);
                     }
@@ -521,7 +527,7 @@ impl PlayerApp<'_> {
             Align2::CENTER_CENTER,
             self.review.status(),
             FontId::proportional(12.0),
-            Color32::from_gray(192),
+            desktop::SECONDARY,
         );
     }
 
@@ -614,21 +620,26 @@ fn file_menu(
     shortcuts: bool,
 ) -> (egui::Response, Option<FileAction>) {
     let mut selected = None;
-    let button = menu_button(ui, enabled, "File ▾", |ui| {
-        for action in [FileAction::Open, FileAction::Reveal] {
-            if ui.add(file_button(ui, action, shortcuts)).clicked() {
-                ui.close();
-                selected = Some(action);
+    let button = menu_button(
+        ui,
+        enabled,
+        ("File", desktop::chevron(Color32::WHITE)),
+        |ui| {
+            for action in [FileAction::Open, FileAction::Reveal] {
+                if ui.add(file_button(ui, action, shortcuts)).clicked() {
+                    ui.close();
+                    selected = Some(action);
+                }
             }
-        }
-    });
+        },
+    );
     (button, selected)
 }
 
-fn menu_button(
+fn menu_button<'a>(
     ui: &mut egui::Ui,
     enabled: bool,
-    label: &str,
+    label: impl egui::IntoAtoms<'a>,
     contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     // Let the parent wrap the entire button. A child scope starts
@@ -843,7 +854,7 @@ mod tests {
                 let shortcut = egui::Context::default()
                     .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
                 let label = format!("{} {shortcut}", action.label());
-                let selected = click_widgets(size, &["File ▾", &label], |ui| {
+                let selected = click_widgets(size, &["File", &label], |ui| {
                     show_path(ui, ui.max_rect(), Path::new("Album/clip.mp4"), None, true).1
                 });
                 assert_eq!(selected, Some(action));
@@ -876,7 +887,7 @@ mod tests {
                 .unwrap()
         };
         let file = text_bounds(path.to_str().unwrap());
-        let menu = text_bounds("File ▾");
+        let menu = text_bounds("File");
         assert!(file.right() < menu.left());
         assert!(menu.right() <= 430.0);
         assert!(file.bottom() < 360.0 - 65.0);

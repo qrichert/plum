@@ -19,7 +19,7 @@ pub struct Panel {
 pub fn show(
     ui: &mut Ui,
     viewport: Rect,
-    player: &Player<'_>,
+    player: &mut Player<'_>,
     fullscreen: bool,
     panel: &mut Panel,
 ) -> Option<Action> {
@@ -31,21 +31,14 @@ pub fn show(
     let bounds = panel.interact(ui, viewport, bounds);
     let center = bounds.center();
     let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt("transport").max_rect(bounds));
-    ui.painter()
-        .rect_filled(bounds, 12, Color32::from_rgba_unmultiplied(44, 44, 50, 222));
-    let grip = Rect::from_center_size(bounds.center_top() + vec2(0.0, 5.0), vec2(36.0, 3.0));
-    ui.painter()
-        .rect_filled(grip, 2, Color32::from_white_alpha(110));
-    ui.spacing_mut().slider_rail_height = 4.0;
-    ui.visuals_mut().selection.bg_fill = Color32::from_rgb(35, 122, 246);
-    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(110);
-    ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::new(1.7, Color32::WHITE);
+    let backdrop = player.blurred_backdrop(viewport, bounds, ui.ctx().pixels_per_point());
+    panel_surface(ui, bounds, backdrop);
     let y = bounds.top() + 24.0;
     let mut action = volume(ui, bounds.left() + 21.0, y, player);
     let middle = pos2(center.x, y);
     let play = icon_button(ui, middle, if paused { "Play" } else { "Pause" });
     if paused {
-        triangle(ui, middle + vec2(1.0, 0.0), 11.0);
+        triangle(ui, middle + vec2(1.0, 0.0), 12.5);
     } else {
         for x in [-4.5, 4.5] {
             ui.painter().rect_filled(
@@ -67,7 +60,7 @@ pub fn show(
             action = Some(Action::Playback(Playback::Seek(seconds)));
         }
         for x in [-4.5, 4.5] {
-            triangle(ui, point + vec2(x, 0.0), direction * 5.3);
+            triangle(ui, point + vec2(x, 0.0), direction * 6.0);
         }
     }
     let speed = player.number("speed").unwrap_or(1.0);
@@ -207,6 +200,36 @@ impl Panel {
     }
 }
 
+fn panel_surface(ui: &mut Ui, bounds: Rect, backdrop: Option<egui::TextureId>) {
+    // Let the image tint the transport while keeping its icons legible.
+    ui.painter().add(
+        egui::epaint::RectShape::filled(
+            bounds.translate(vec2(0.0, 3.0)),
+            13,
+            Color32::from_black_alpha(54),
+        )
+        .with_blur_width(10.0),
+    );
+    if let Some(texture) = backdrop {
+        ui.painter().add(
+            egui::epaint::RectShape::filled(bounds, 13, Color32::WHITE)
+                .with_texture(texture, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))),
+        );
+    }
+    ui.painter().rect(
+        bounds,
+        13,
+        Color32::from_rgba_unmultiplied(44, 44, 51, 166),
+        Stroke::new(1.0, Color32::from_white_alpha(30)),
+        egui::StrokeKind::Inside,
+    );
+    ui.spacing_mut().slider_rail_height = 3.0;
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = Color32::from_rgb(30, 124, 255);
+    visuals.widgets.inactive.bg_fill = Color32::from_white_alpha(60);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.7, Color32::WHITE);
+}
+
 fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
     let point = pos2(x, y);
     let muted = player.muted();
@@ -250,10 +273,16 @@ fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
     }
     let mut level = player.number("volume").unwrap_or(100.0);
     let slider = Slider::new(&mut level, 0.0..=100.0)
+        .handle_shape(egui::style::HandleShape::Circle)
         .show_value(false)
         .trailing_fill(true);
     let rect = Rect::from_center_size(pos2(x + 56.0, y), vec2(78.0, 22.0));
-    if place_slider(ui, rect, slider, "Volume").changed() {
+    let mut volume = ui.new_child(egui::UiBuilder::new().id_salt("volume").max_rect(rect));
+    volume.spacing_mut().interact_size.y = 19.0;
+    let handle = &mut volume.visuals_mut().widgets.inactive;
+    handle.bg_fill = Color32::from_rgb(178, 181, 190);
+    handle.fg_stroke = Stroke::new(0.75, Color32::from_black_alpha(65));
+    if place_slider(&mut volume, rect, slider, "Volume").changed() {
         return Some(Action::Playback(Playback::Volume(level)));
     }
     pressed.then_some(Action::Playback(Playback::Mute))
@@ -270,7 +299,7 @@ fn timeline(
     let position = position?.clamp(0.0, duration);
     let y = bounds.bottom() - 19.0;
     let font = FontId::proportional(13.0);
-    let color = Color32::from_gray(226);
+    let color = Color32::from_gray(234);
     let elapsed = ui
         .painter()
         .layout_no_wrap(clock(position), font.clone(), color);
@@ -382,6 +411,23 @@ fn clock(seconds: f64) -> String {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn the_blurred_video_stays_inside_the_moved_panel() {
+        let context = egui::Context::default();
+        let panel = Rect::from_min_size(pos2(38.0, 115.0), vec2(520.0, 78.0));
+        let video = egui::TextureId::User(1);
+        let output = context.run_ui(RawInput::default(), |ui| {
+            panel_surface(ui, panel, Some(video));
+        });
+        let backdrop = output
+            .shapes
+            .iter()
+            .find(|paint| paint.shape.texture_id() == video)
+            .unwrap();
+        assert_eq!(backdrop.shape.visual_bounding_rect(), panel);
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn dragging_the_panel_clamps_it_and_preserves_placement_on_resize() {

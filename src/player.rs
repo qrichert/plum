@@ -183,6 +183,62 @@ impl<'a> Player<'a> {
         }
     }
 
+    /// Sample only the video behind the visible playback controls.
+    pub fn blurred_backdrop(
+        &mut self,
+        viewport: Rect,
+        bounds: Rect,
+        scale: f32,
+    ) -> Option<TextureId> {
+        let surface = self.target.as_mut()?;
+        let backdrop = surface.backdrop.as_mut()?;
+        if !viewport.contains_rect(bounds) {
+            return None;
+        }
+        // The mpv texture is drawn with its first row at the top.
+        // Round both edges like the viewport to stay inside the
+        // framebuffer when the panel touches a fractional edge.
+        let origin = ((bounds.min - viewport.min) * scale).round();
+        let size = ((bounds.max - viewport.min) * scale).round() - origin;
+        #[expect(clippy::cast_possible_truncation)]
+        let (x, y, width, height) = (
+            origin.x as i32,
+            origin.y as i32,
+            size.x as i32,
+            size.y as i32,
+        );
+        // Magnify a mip level averaging about 16 points per texel.
+        // The physical sample size follows the display scale.
+        #[expect(clippy::cast_possible_truncation)]
+        let level = (16.0 * scale).log2().round() as i32;
+        let gl = &surface.gl;
+        // SAFETY: Both textures belong to the current context. Only
+        // the video is attached while we copy into the backdrop.
+        // PERF: Keep the crop and all filtering on the GPU.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(surface.framebuffer));
+            gl.bind_texture(glow::TEXTURE_2D, Some(backdrop.texture));
+            let parameter = |key, value| gl.tex_parameter_i32(glow::TEXTURE_2D, key, value);
+            parameter(glow::TEXTURE_BASE_LEVEL, 0);
+            parameter(glow::TEXTURE_MAX_LEVEL, level);
+            if backdrop.size == (width, height) {
+                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, x, y, width, height);
+            } else {
+                parameter(glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE.cast_signed());
+                parameter(glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE.cast_signed());
+                parameter(glow::TEXTURE_MIN_FILTER, glow::LINEAR.cast_signed());
+                parameter(glow::TEXTURE_MAG_FILTER, glow::LINEAR.cast_signed());
+                gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8, x, y, width, height, 0);
+                backdrop.size = (width, height);
+            }
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            parameter(glow::TEXTURE_BASE_LEVEL, level);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        Some(backdrop.id)
+    }
+
     pub fn image_controls(&mut self, ui: &mut egui::Ui, viewport: Rect, enabled: bool) {
         if self.image.is_none() {
             self.image = image::View::from_image(self.mpv).ok();
@@ -557,11 +613,18 @@ fn resolve_symbol(resolve: &Resolve, name: &str) -> *mut c_void {
     CString::new(name).map_or(std::ptr::null_mut(), |name| resolve(&name).cast_mut())
 }
 
-// PERF: Reuse a single GPU texture. Reading frames back through
+// PERF: Reuse the video texture. Reading frames back through
 // system memory would put a full image copy on every repaint.
 struct Surface {
     gl: Arc<glow::Context>,
     framebuffer: glow::Framebuffer,
+    texture: glow::Texture,
+    id: TextureId,
+    size: (i32, i32),
+    backdrop: Option<Backdrop>,
+}
+
+struct Backdrop {
     texture: glow::Texture,
     id: TextureId,
     size: (i32, i32),
@@ -576,12 +639,25 @@ impl Surface {
             let texture = gl.create_texture()?;
             let id = frame.register_native_glow_texture(texture);
             let framebuffer = gl.create_framebuffer()?;
+            // OpenGL ES 2 lacks mip level selection, so use tint
+            // alone there. Eframe owns both registered textures.
+            let version = gl.version();
+            let backdrop = if version.is_embedded && version.major < 3 {
+                None
+            } else {
+                gl.create_texture().ok().map(|texture| Backdrop {
+                    texture,
+                    id: frame.register_native_glow_texture(texture),
+                    size: (0, 0),
+                })
+            };
             Ok(Self {
                 gl,
                 framebuffer,
                 texture,
                 id,
                 size: (0, 0),
+                backdrop,
             })
         }
     }

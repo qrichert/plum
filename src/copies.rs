@@ -34,9 +34,9 @@ pub fn show(
     let details_origin = viewport.left_bottom() + vec2(20.0, 10.0);
     let label = match state.copy_marker {
         CopyMarker::None => String::new(),
-        CopyMarker::Available(1) => "1 duplicate ▾".to_owned(),
-        CopyMarker::Available(n) => format!("{n} duplicates ▾"),
-        CopyMarker::Reviewing(n) => format!("Reviewing {n} ▾"),
+        CopyMarker::Available(1) => "1 duplicate".to_owned(),
+        CopyMarker::Available(n) => format!("{n} duplicates"),
+        CopyMarker::Reviewing(n) => format!("Reviewing {n}"),
     };
     let width = 126.0;
     let rect = Rect::from_min_size(
@@ -53,7 +53,7 @@ pub fn show(
         Align2::LEFT_TOP,
         &item.details,
         FontId::proportional(12.0),
-        Color32::from_gray(190),
+        crate::desktop::SECONDARY,
     );
     if !has_marker {
         close(ui.ctx());
@@ -69,11 +69,11 @@ pub fn show(
     if busy && !was_open {
         slot.disable();
     }
-    let badge = Button::new(
-        RichText::new(label)
-            .strong()
-            .color(Color32::from_rgb(50, 35, 10)),
-    )
+    let ink = Color32::from_rgb(50, 35, 10);
+    let badge = Button::new((
+        RichText::new(label).strong().color(ink),
+        crate::desktop::chevron(ink),
+    ))
     .fill(Color32::from_rgb(255, 202, 109))
     .corner_radius(11)
     .wrap_mode(egui::TextWrapMode::Truncate);
@@ -363,7 +363,7 @@ mod tests {
         let mut state = snapshot();
         state.copy_marker = CopyMarker::Available(1);
         let mut launcher = Launcher::new();
-        let action = click_widgets(vec2(430.0, 360.0), &["1 duplicate ▾"], |ui| {
+        let action = click_widgets(vec2(430.0, 360.0), &["1 duplicate"], |ui| {
             let viewport = preview(ui, state.current.as_ref().unwrap());
             show(ui, viewport, &state, false, &mut launcher)
         });
@@ -379,7 +379,7 @@ mod tests {
         let origin = state.current.as_ref().unwrap();
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut launcher = Launcher::new();
-            let command = click_widgets(size, &["67 duplicates ▾"], |ui| {
+            let command = click_widgets(size, &["67 duplicates"], |ui| {
                 let viewport = preview(ui, origin);
                 let mut failed = ui.new_child(UiBuilder::new().max_rect(viewport));
                 assert!(crate::failed_preview(&mut failed, "Damaged media", true).is_none());
@@ -408,10 +408,10 @@ mod tests {
                     })
                     .unwrap()
             };
-            let marker = label("67 duplicates ▾");
+            let marker = label("67 duplicates");
             let details = label(&origin.details);
             let path = label(origin.path.to_str().unwrap());
-            let file = label("File ▾");
+            let file = label("File");
             assert!(details.right() < marker.left());
             assert!(marker.bottom() < path.top());
             assert!(path.right() < file.left());
@@ -714,9 +714,9 @@ mod tests {
         let mut launcher = Launcher::new();
         let mut opened = false;
         let marker = if matches!(state.copy_marker, CopyMarker::Reviewing(_)) {
-            "Reviewing 67 ▾"
+            "Reviewing 67"
         } else {
-            "67 duplicates ▾"
+            "67 duplicates"
         };
         click_widgets(vec2(430.0, 360.0), &[marker, label], |ui| {
             let viewport = preview(ui, state.current.as_ref().unwrap());

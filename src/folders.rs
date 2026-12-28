@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::catalog::{Saved, Sort};
+use crate::desktop::{BORDER, CANVAS, SECONDARY, SURFACE};
 use crate::external::Launcher;
 use crate::library::{Command, Inspection, KeptAction, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
@@ -16,10 +17,6 @@ pub use filters::is_open as filters_open;
 pub use grid::Grid;
 
 const SORT_WIDTH: f32 = 130.0;
-const CANVAS: Color32 = Color32::from_rgb(25, 25, 29);
-const SURFACE: Color32 = Color32::from_rgb(34, 34, 40);
-const BORDER: Color32 = Color32::from_rgb(57, 57, 64);
-const SECONDARY: Color32 = Color32::from_rgb(187, 187, 197);
 const WARNING: Color32 = Color32::from_rgb(244, 191, 131);
 
 /// Show the library controls and return the space below them on Review.
@@ -144,6 +141,12 @@ fn navigation(
     busy: bool,
     command: &mut Option<Command>,
 ) -> egui::Response {
+    // Keep all five tabs and Refresh together at minimum width.
+    ui.spacing_mut().button_padding.x = if ui.available_width() < 520.0 {
+        4.0
+    } else {
+        7.0
+    };
     ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().interact_size.y = 27.0;
@@ -225,7 +228,12 @@ fn navigation(
             } else {
                 SECONDARY
             });
-            if state.page == Page::Review && room >= 90.0 {
+            if state.page != Page::Review {
+                // Wrap the status as one unit so a count cannot sit
+                // alone beside Refresh at the end of the first row.
+                ui.add(egui::Label::new(status).extend())
+                    .on_hover_text(full);
+            } else if room >= 90.0 {
                 ui.horizontal(|ui| ui.add(egui::Label::new(status).wrap()).on_hover_text(full));
             } else {
                 ui.label(status).on_hover_text(full);
@@ -290,6 +298,10 @@ fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Comma
                 // Round down so 100% requires a decision on every file.
                 let percent = 100 * u128::from(progress.treated) / u128::from(progress.total);
                 ui.heading("Library progress");
+                // Only the visual fill uses a floating-point ratio.
+                #[expect(clippy::cast_precision_loss)]
+                let fraction = progress.treated as f32 / progress.total as f32;
+                ui.add(egui::ProgressBar::new(fraction).desired_height(5.0));
                 ui.add(
                     egui::Label::new(format!(
                         "{left} of {} left · {} skipped · {percent}% treated",
@@ -329,8 +341,8 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(8)
-        .inner_margin(12)
+        .corner_radius(12)
+        .inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -405,8 +417,8 @@ fn source_group(
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(8)
-        .inner_margin(12)
+        .corner_radius(12)
+        .inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (title, description) = if exclude {
@@ -651,7 +663,8 @@ fn saved_row(
     ui.push_id((row.token.id, row.token.revision, &row.file.path), |ui| {
         Frame::new()
             .fill(SURFACE)
-            .corner_radius(6)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(10)
             .inner_margin(10)
             .show(ui, |ui| {
                 if let Some(grid) = grid {
@@ -1361,8 +1374,9 @@ mod tests {
             state.grid_view = true;
             state.rows[0].available = true;
             let mut grid = Grid::default();
+            let context = egui::Context::default();
+            crate::desktop::configure(&context);
             for width in [185.0, 205.0, 220.0, 236.0, 280.0, 360.0] {
-                let context = egui::Context::default();
                 let mut cards = Vec::new();
                 let frame = context.run_ui(egui::RawInput::default(), |ui| {
                     cards.clear();
@@ -1386,7 +1400,7 @@ mod tests {
                 for shape in &frame.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label = text.galley.text();
-                        if matches!(label, "Return to review" | "Select folder…" | "File ▾") {
+                        if matches!(label, "Return to review" | "Select folder…" | "File") {
                             labels.push((
                                 label.to_owned(),
                                 text.galley.rows.len(),
@@ -2196,6 +2210,103 @@ mod tests {
             page: Page::Kept,
             rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn desktop_tabs_do_not_move_on_press_or_selection() {
+        for width in [430.0, 900.0] {
+            let context = egui::Context::default();
+            crate::desktop::configure(&context);
+            context.enable_accesskit();
+            let tabs = |page, events| {
+                let state = Snapshot {
+                    page,
+                    ..Snapshot::default()
+                };
+                let frame = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(width, 360.0),
+                        )),
+                        ..input(events)
+                    },
+                    |ui| {
+                        show_list(ui, &state, false, &mut Launcher::new());
+                    },
+                );
+                let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+                let rects = [
+                    "Review", "Folders", "Kept", "Skipped", "Rejected", "Refresh",
+                ]
+                .map(|label| {
+                    tree.nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .unwrap()
+                        .1
+                        .bounds()
+                        .unwrap()
+                });
+                frame.drop_without_applying_deltas();
+                rects
+            };
+            let initial = tabs(Page::Review, vec![]);
+            assert!(
+                initial[5].y0 < initial[0].y1,
+                "Refresh must fit beside the tabs"
+            );
+            for page in [Page::Folders, Page::Kept, Page::Skipped, Page::Rejected] {
+                assert_eq!(tabs(page, vec![]), initial);
+            }
+            let skipped = initial[3];
+            #[expect(clippy::cast_possible_truncation)]
+            let pos = egui::pos2(skipped.x0 as f32 + 5.0, skipped.y0 as f32 + 5.0);
+            let press = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(
+                tabs(Page::Review, vec![egui::Event::PointerMoved(pos), press]),
+                initial
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_toolbar_preserves_the_preview_with_active_filters_and_scan_progress() {
+        let state = Snapshot {
+            page: Page::Review,
+            sort: Sort::Newest,
+            scanning: true,
+            found: 100_000,
+            problems: 100,
+            filters: ReviewFilters::parse(None, "1", "5", true).unwrap(),
+            error: Some("A very long path in an error message/".repeat(90)),
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        crate::desktop::configure(&context);
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            let frame = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| {
+                    let viewport = show_list(ui, &state, false, &mut Launcher::new())
+                        .0
+                        .unwrap();
+                    assert!(viewport.height() >= 230.0, "Review bounds are {viewport:?}");
+                },
+            );
+            for label in ["Review", "Folders", "Skipped", "Filters active", "First"] {
+                assert!(has_text(&frame, label), "Missing {label}");
+            }
+            frame.drop_without_applying_deltas();
         }
     }
 
