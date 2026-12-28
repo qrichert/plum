@@ -38,8 +38,6 @@ impl CheckFailure {
 
 #[derive(Clone, Debug)]
 pub struct Rejection {
-    pub volume: String,
-    pub mount: Option<PathBuf>,
     pub drive: Totals,
     pub folder: Totals,
     pub size: u64,
@@ -231,14 +229,16 @@ impl Catalog {
         let mut folder = Totals::default();
         while let Some(row) = rows.next()? {
             let file = read_observation(row)?;
-            let volume = file.volume.clone();
             let parent = row.get::<_, Vec<u8>>(12)?;
-            let key = (volume.clone(), parent);
-            if previous.as_ref().is_none_or(|(last, _)| *last != volume) {
-                drive = drive_query.query_row([&volume], totals)?;
+            let key = (file.volume.clone(), parent);
+            if previous
+                .as_ref()
+                .is_none_or(|(last, _)| *last != file.volume)
+            {
+                drive = drive_query.query_row([&file.volume], totals)?;
             }
             if previous.as_ref() != Some(&key) {
-                folder = folder_query.query_row(params![volume, key.1], totals)?;
+                folder = folder_query.query_row(params![file.volume, key.1], totals)?;
                 previous = Some(key);
             }
             let issue: Option<String> = row.get(14)?;
@@ -253,16 +253,7 @@ impl Catalog {
             } else {
                 None
             };
-            // A Linux bind mount can hide part of the relative path.
-            let mount = file
-                .path
-                .ancestors()
-                .nth(file.relative.components().count())
-                .filter(|root| root.join(&file.relative) == file.path)
-                .map(std::path::Path::to_path_buf);
             let rejection = Rejection {
-                volume,
-                mount,
                 drive,
                 folder,
                 size: file.stamp.size,

@@ -912,10 +912,11 @@ pub(super) fn reset_selected_rows(tx: &Connection, expected: usize) -> Result<()
 
 // PERF: Use the same partial index predicates for pages and totals.
 fn saved_query(decision: Decision) -> (&'static str, &'static str) {
+    let grouped = "f.volume,substr(f.path,1,f.parent_bytes),f.path,f.id";
     match decision {
-        Decision::Keep => ("f.mark<0 AND f.mark=-1", "f.path,f.id"),
+        Decision::Keep => ("f.mark=-1", grouped),
         Decision::Delete => ("f.mark<0 AND f.mark=-2", "f.path,f.id"),
-        Decision::Skip => ("f.mark>0", "f.mark,f.id"),
+        Decision::Skip => ("f.mark>0", grouped),
     }
 }
 

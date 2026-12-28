@@ -44,7 +44,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=11 => {
+            0..=12 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -79,10 +79,14 @@ impl Catalog {
                 if version < 11 {
                     tx.execute_batch(include_str!("catalog/maximum_speed.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/moves.sql"))?;
+                if version < 12 {
+                    tx.execute_batch(include_str!("catalog/moves.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/saved_folders.sql"))?;
+                backfill_parents(&tx)?;
                 tx.commit()?;
             }
-            12 => {}
+            13 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."
@@ -93,7 +97,10 @@ impl Catalog {
         // PERF: Saved skips include unavailable files outside the
         // review queue. This index also works with existing catalogs.
         db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS skipped ON files(mark) WHERE missing=0 AND mark>0",
+            "CREATE INDEX IF NOT EXISTS skipped ON files(mark) WHERE missing=0 AND mark>0;
+             CREATE INDEX IF NOT EXISTS saved_folders
+             ON files(volume,substr(path,1,parent_bytes),path,id)
+             WHERE missing=0 AND (mark=-1 OR mark>0);",
         )?;
         db.execute_batch(include_str!("catalog/selection.sql"))?;
         load_folder_rules(&db)?;
@@ -360,6 +367,18 @@ fn load_folder_rules(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Offline files must sort into their folders before the next scan.
+fn backfill_parents(db: &Connection) -> Result<()> {
+    let mut files = db.prepare("SELECT id,path FROM files ORDER BY id")?;
+    let mut update = db.prepare("UPDATE files SET parent_bytes=?1 WHERE id=?2")?;
+    let mut rows = files.query([])?;
+    while let Some(row) = rows.next()? {
+        let path = decode(row.get(1)?);
+        update.execute(params![parent_bytes(&path), row.get_ref(0)?])?;
+    }
+    Ok(())
+}
+
 fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
     let relative = encode(&file.relative);
     let path = encode(&file.path);
@@ -399,15 +418,16 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
     let id = db
         .prepare_cached(
             "INSERT INTO files
-            (id,volume,relative,path,reliable,object,size,modified,created,changed,links)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            (id,volume,relative,path,reliable,object,size,modified,created,changed,links,parent_bytes)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
             ON CONFLICT(id) DO UPDATE SET relative=excluded.relative,path=excluded.path,
+            parent_bytes=excluded.parent_bytes,
             reliable=excluded.reliable,object=excluded.object,size=excluded.size,
             modified=excluded.modified,created=excluded.created,changed=excluded.changed,
-            links=excluded.links,missing=0,apple_double=0,revision=revision+(NOT ?12),
-            sample=CASE WHEN ?12 AND changed IS excluded.changed THEN sample END,
-            digest=CASE WHEN ?12 AND changed IS excluded.changed THEN digest END,
-            mark=CASE WHEN ?12 THEN mark ELSE 0 END RETURNING id",
+            links=excluded.links,missing=0,apple_double=0,revision=revision+(NOT ?13),
+            sample=CASE WHEN ?13 AND changed IS excluded.changed THEN sample END,
+            digest=CASE WHEN ?13 AND changed IS excluded.changed THEN digest END,
+            mark=CASE WHEN ?13 THEN mark ELSE 0 END RETURNING id",
         )?
         .query_row(
             params![
@@ -422,6 +442,7 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
                 stamp.created,
                 stamp.changed,
                 stamp.links,
+                parent_bytes(&file.path),
                 unchanged
             ],
             |row| row.get(0),
@@ -434,6 +455,10 @@ fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
             .execute(params![id, unchanged, path])?;
     }
     Ok(id)
+}
+
+fn parent_bytes(path: &Path) -> usize {
+    path.parent().map_or(0, |parent| encode(parent).len())
 }
 
 fn move_candidate(db: &Connection, file: &Observation) -> Result<Option<i64>> {

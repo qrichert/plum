@@ -1592,9 +1592,9 @@ fn saved_grid_view_is_shared_across_tabs_and_restarts() {
 }
 
 #[test]
-fn skipped_tab_browses_in_queue_order_without_starting_a_pass() {
+fn skipped_tab_browses_by_path_without_starting_a_pass() {
     let dir = Fixture::new();
-    media(&dir, "three.jpg", 3);
+    media(&dir, "z.jpg", 3);
     let mut worker = review(&dir);
     let first = path(&worker).to_owned();
     decide(&mut worker, Decision::Skip);
@@ -1604,9 +1604,9 @@ fn skipped_tab_browses_in_queue_order_without_starting_a_pass() {
     worker.handle(Command::Show(Page::Skipped)).unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.rows.len(), 2);
-    assert_eq!(worker.state.rows[0].file.path, first);
-    assert_eq!(worker.state.rows[1].file.path, second);
-    let token = worker.state.rows[1].token;
+    assert_eq!(worker.state.rows[0].file.path, second);
+    assert_eq!(worker.state.rows[1].file.path, first);
+    let token = worker.state.rows[0].token;
     assert!(worker.external_file(Page::Skipped, token, &second).is_ok());
     assert!(worker.handle(Command::Reset(token, first)).is_err());
     worker.handle(Command::Show(Page::Review)).unwrap();
@@ -1642,7 +1642,7 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     let dir = Fixture::new();
     let total_bytes = (1..=PAGE_SIZE as u64 + 1).sum::<u64>();
     for index in 0..=PAGE_SIZE {
-        media(&dir, &format!("{index}.jpg"), index + 1);
+        media(&dir, &format!("{index:03}.jpg"), index + 1);
     }
     let mut worker = start_review(&dir);
     for _ in 0..=PAGE_SIZE {
@@ -1665,14 +1665,14 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     assert_eq!(worker.state.rows.len(), 1);
     assert_eq!(worker.state.saved_bytes, total_bytes);
     let last = worker.state.rows[0].clone();
-    assert_eq!(last.file.path, dir.0.join("0.jpg"));
+    assert_eq!(last.file.path, dir.0.join(format!("{PAGE_SIZE:03}.jpg")));
     worker
         .handle(Command::Reset(last.token, last.file.path))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.offset, 0);
     assert_eq!(worker.state.rows.len(), PAGE_SIZE);
-    assert_eq!(worker.state.saved_bytes, total_bytes - 1);
+    assert_eq!(worker.state.saved_bytes, total_bytes - PAGE_SIZE as u64 - 1);
 }
 
 #[test]
@@ -2060,9 +2060,6 @@ fn saved_path_export_uses_the_whole_tab_order_despite_a_selection() {
         for index in 0..PAGE_SIZE {
             let file = media(&dir, &format!("checked/{index:03} photo.jpg"), index + 3);
             expected.push(file.path);
-        }
-        if page == Page::Skipped {
-            expected.reverse();
         }
         media(&dir, "checked/private/omit.jpg", 2);
         let unchecked_name = if cfg!(unix) {

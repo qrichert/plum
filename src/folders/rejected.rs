@@ -435,45 +435,15 @@ pub(super) fn warnings(ui: &mut Ui, warnings: Warnings) {
     }
 }
 
-pub(super) fn group(
+pub(super) fn folder(
     ui: &mut Ui,
     row: &Saved,
     details: &Rejection,
-    previous: Option<(&str, Option<&Path>)>,
+    parent: &Path,
     busy: bool,
     inspecting: bool,
     command: &mut Option<Command>,
 ) {
-    let Some(parent) = row.file.path.parent() else {
-        return;
-    };
-    if previous == Some((&details.volume, Some(parent))) {
-        return;
-    }
-    if previous.is_none_or(|(volume, _)| volume != details.volume) {
-        let drive = group_size(details.drive, inspecting);
-        let name = details.mount.as_ref().map_or_else(
-            || details.volume.clone(),
-            |mount| {
-                format!(
-                    "{} · {}",
-                    mount.display(),
-                    details
-                        .volume
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(8)
-                        .collect::<String>()
-                )
-            },
-        );
-        ui.add(
-            egui::Label::new(RichText::new(format!("Drive {name}  ·  {drive}")).strong()).wrap(),
-        )
-        .on_hover_text(&details.volume);
-    }
     let folder = details.folder;
     let path = parent.display();
     let title = format!("{path}  ·  {}", group_size(folder, inspecting));
@@ -585,7 +555,7 @@ fn selected_size(totals: Totals) -> String {
     )
 }
 
-fn group_size(totals: Totals, inspecting: bool) -> String {
+pub(super) fn group_size(totals: Totals, inspecting: bool) -> String {
     if inspecting {
         return selected_size(totals);
     }

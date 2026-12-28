@@ -661,19 +661,29 @@ fn saved_files(
         if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
             rejected::warnings(ui, warnings);
         }
-        let mut previous = None;
-        // A folder checkbox always spans the full width of its group.
+        // Deleted has no folder totals or selection during a scan.
+        let grouped = state.page != Page::Rejected || !state.scanning;
+        let mut previous_volume = None;
+        // Folder headings span the full width, including in the grid.
         for group in state.rows.chunk_by(|left, right| {
-            left.rejection.is_none()
+            !grouped
                 || (left.file.volume == right.file.volume
                     && left.file.path.parent() == right.file.path.parent())
         }) {
             let first = &group[0];
-            if let Some(details) = &first.rejection {
-                ui.push_id((&first.file.volume, first.file.path.parent()), |ui| {
-                    rejected::group(ui, first, details, previous, busy, inspecting, command);
+            if grouped && let Some(parent) = first.file.path.parent() {
+                let volume = first.file.volume.as_str();
+                ui.push_id((volume, parent), |ui| {
+                    if previous_volume != Some(volume) {
+                        drive_heading(ui, first, inspecting);
+                    }
+                    if let Some(details) = &first.rejection {
+                        rejected::folder(ui, first, details, parent, busy, inspecting, command);
+                    } else {
+                        ui.add(egui::Label::new(parent.display().to_string()).wrap());
+                    }
                 });
-                previous = Some((details.volume.as_str(), first.file.path.parent()));
+                previous_volume = Some(volume);
             }
             if tiled {
                 // Leave room for both actions on narrow cards.
@@ -699,6 +709,40 @@ fn saved_files(
             }
         }
     });
+}
+
+fn drive_heading(ui: &mut Ui, row: &Saved, inspecting: bool) {
+    let file = &row.file;
+    // A Linux bind mount can hide part of the relative path.
+    let mount = file
+        .path
+        .ancestors()
+        .nth(file.relative.components().count())
+        .filter(|root| root.join(&file.relative) == file.path);
+    let name = mount.map_or_else(
+        || file.volume.clone(),
+        |mount| {
+            format!(
+                "{} · {}",
+                mount.display(),
+                file.volume
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(8)
+                    .collect::<String>()
+            )
+        },
+    );
+    let title = if let Some(details) = &row.rejection {
+        let drive = rejected::group_size(details.drive, inspecting);
+        format!("Drive {name}  ·  {drive}")
+    } else {
+        format!("Drive {name}")
+    };
+    ui.add(egui::Label::new(RichText::new(title).strong()).wrap())
+        .on_hover_text(&file.volume);
 }
 
 fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
@@ -1671,6 +1715,85 @@ mod tests {
     }
 
     #[test]
+    fn saved_pages_show_each_drive_and_immediate_parent_above_their_files() {
+        let mut state = kept_selection_fixture();
+        let first = state.rows.pop().unwrap();
+        state.offset = PAGE_SIZE;
+        // The page can start inside a folder, and two drives can
+        // have used the same mount point at different times.
+        for (id, volume, relative) in [
+            (1, "disk:123456789", "Trip/a.jpg"),
+            (2, "disk:123456789", "Trip/b.jpg"),
+            (3, "disk:123456789", "Trip/Day/c.jpg"),
+            (4, "disk:abcdefghi", "Trip/Day/d.jpg"),
+        ] {
+            let mut row = first.clone();
+            row.token.id = id;
+            row.file.volume = volume.into();
+            row.file.relative = relative.into();
+            row.file.path = format!("Media/{relative}").into();
+            state.rows.push(row);
+        }
+        for page in [Page::Kept, Page::Skipped] {
+            state.page = page;
+            for grid in [false, true] {
+                state.grid_view = grid;
+                let frame = egui::Context::default().run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(900.0, 1200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        show_list(ui, &state, false, &mut Launcher::new());
+                    },
+                );
+                let mut labels = Vec::new();
+                for shape in &frame.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let label = text.galley.text();
+                        if label.starts_with("Drive ") || label.starts_with("Media/") {
+                            labels.push(label.to_owned());
+                        }
+                    }
+                }
+                frame.drop_without_applying_deltas();
+                assert_eq!(
+                    labels,
+                    [
+                        "Drive Media · 12345678",
+                        "Media/Trip",
+                        "Media/Trip/a.jpg",
+                        "Media/Trip/b.jpg",
+                        "Media/Trip/Day",
+                        "Media/Trip/Day/c.jpg",
+                        "Drive Media · abcdefgh",
+                        "Media/Trip/Day",
+                        "Media/Trip/Day/d.jpg",
+                    ],
+                    "{page:?} grid {grid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_headings_keep_totals_when_the_mount_is_unknown() {
+        let mut state = rejected_selection();
+        let file = &mut state.rows[0].file;
+        file.volume = "linux:external".into();
+        file.path = "Share/photo.jpg".into();
+        file.relative = "Albums/Share/photo.jpg".into();
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        let drive = has_text(&frame, "Drive linux:external  ·  1 file · 42 B");
+        let folder = has_text(&frame, "Share  ·  1 file · 42 B");
+        frame.drop_without_applying_deltas();
+        assert!(drive && folder);
+    }
+
+    #[test]
     fn grid_keeps_rejection_checkboxes_bound_to_the_file_and_folder() {
         let mut state = rejected_selection();
         state.grid_view = true;
@@ -1837,20 +1960,24 @@ mod tests {
             assert!(
                 matches!(command, Some(Command::Reset(token, path)) if token==row.token && path==row.file.path)
             );
+            // Each folder starts a grid row. Paint both rows at the
+            // tested width, including the second path below the fold.
             let frame = egui::Context::default().run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(size.x, 960.0))),
                     ..Default::default()
                 },
                 |ui| {
                     show(ui, &state, false, &mut Launcher::new(), &mut grid);
                 },
             );
-            for file in &state.rows {
-                assert!(has_text(&frame, file.file.path.to_str().unwrap()));
-            }
-            assert!(has_text(&frame, "Unavailable"));
+            let paths = state
+                .rows
+                .iter()
+                .all(|row| has_text(&frame, row.file.path.to_str().unwrap()));
+            let unavailable = has_text(&frame, "Unavailable");
             frame.drop_without_applying_deltas();
+            assert!(paths && unavailable);
         }
     }
 

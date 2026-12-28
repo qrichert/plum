@@ -1216,7 +1216,9 @@ fn maximum_speed_migration_preserves_fast_and_pause() {
     catalog
         .db
         .execute_batch(
-            "DROP TABLE move_candidates;
+            "DROP INDEX saved_folders;
+         ALTER TABLE files DROP COLUMN parent_bytes;
+         DROP TABLE move_candidates;
          ALTER TABLE settings RENAME COLUMN hash_speed TO fast_hashing;
          UPDATE settings SET fast_hashing=1;
          PRAGMA user_version=10;",
@@ -1229,15 +1231,48 @@ fn maximum_speed_migration_preserves_fast_and_pause() {
 }
 
 #[test]
+fn saved_folders_migration_groups_offline_paths_by_parent_before_filename() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    for (id, name) in (1..).zip(["mid-été/1.jpg", "z.jpg", "a.jpg"]) {
+        let mut file = observation(id);
+        file.relative = Path::new("trip").join(name);
+        file.path = Path::new("/drive").join(&file.relative);
+        catalog.merge(&[file]).unwrap();
+        let token = catalog
+            .current(i64::try_from(id).unwrap())
+            .unwrap()
+            .unwrap();
+        catalog.change(token, Some(Decision::Keep)).unwrap();
+    }
+    catalog
+        .db
+        .execute_batch(
+            "DROP INDEX saved_folders;
+         ALTER TABLE files DROP COLUMN parent_bytes;
+         PRAGMA user_version=12;",
+        )
+        .unwrap();
+    drop(catalog);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    let rows = catalog.saved(Decision::Keep, 0, 3).unwrap();
+    assert!(rows.iter().all(|row| !row.available));
+    assert_eq!(
+        rows.iter().map(|row| row.token.id).collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
+}
+
+#[test]
 fn newer_schemas_are_left_alone() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
-    db.execute_batch("PRAGMA user_version=13").unwrap();
+    db.execute_batch("PRAGMA user_version=14").unwrap();
     assert!(Catalog::open(&dir.database()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        13
+        14
     );
 }
 
