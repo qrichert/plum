@@ -1356,7 +1356,9 @@ fn maximum_speed_migration_preserves_fast_and_pause() {
     catalog
         .db
         .execute_batch(
-            "DROP INDEX saved_folders;
+            "DROP INDEX folder_batch;
+         ALTER TABLE actions DROP COLUMN folder_batch;
+         DROP INDEX saved_folders;
          ALTER TABLE files DROP COLUMN parent_bytes;
          DROP TABLE move_candidates;
          ALTER TABLE settings RENAME COLUMN hash_speed TO fast_hashing;
@@ -1388,7 +1390,9 @@ fn saved_folders_migration_groups_offline_paths_by_parent_before_filename() {
     catalog
         .db
         .execute_batch(
-            "DROP INDEX saved_folders;
+            "DROP INDEX folder_batch;
+         ALTER TABLE actions DROP COLUMN folder_batch;
+         DROP INDEX saved_folders;
          ALTER TABLE files DROP COLUMN parent_bytes;
          PRAGMA user_version=12;",
         )
@@ -1404,15 +1408,105 @@ fn saved_folders_migration_groups_offline_paths_by_parent_before_filename() {
 }
 
 #[test]
+fn folder_decision_migration_keeps_earlier_actions_independent() {
+    let dir = Fixture::new();
+    let (mut catalog, files) = folder_catalog(&dir);
+    for id in [1, 2] {
+        let item = catalog.current(id).unwrap().unwrap();
+        catalog.decide(item, Decision::Keep).unwrap();
+    }
+    catalog
+        .db
+        .execute_batch(
+            "DROP INDEX folder_batch;
+         ALTER TABLE actions DROP COLUMN folder_batch;
+         PRAGMA user_version=13;",
+        )
+        .unwrap();
+    drop(catalog);
+
+    let mut reopened = Catalog::open(&dir.database()).unwrap();
+    reopened.merge(&files).unwrap();
+    let last = reopened.undo_target().unwrap().unwrap();
+    assert_eq!(last.id, 2);
+    reopened.undo(last).unwrap();
+    assert_eq!(reopened.undo_target().unwrap().unwrap().id, 1);
+    assert_eq!(reopened.saved(Decision::Keep, 0, 3).unwrap().len(), 1);
+}
+
+#[test]
+fn folder_delete_undo_survives_reopening_between_individual_actions() {
+    let dir = Fixture::new();
+    let (mut catalog, files) = folder_catalog(&dir);
+    let first = catalog.current(1).unwrap().unwrap();
+    let outside = catalog.current(3).unwrap().unwrap();
+    catalog.decide(outside, Decision::Skip).unwrap();
+    let skipped = catalog.current(3).unwrap().unwrap();
+    let batch = catalog
+        .prepare_folder(first, Decision::Delete, true)
+        .unwrap();
+    assert_eq!(batch.files.len(), 2);
+    catalog.decide_folder(&batch).unwrap();
+    catalog.decide(skipped, Decision::Keep).unwrap();
+    drop(catalog);
+
+    let mut reopened = Catalog::open(&dir.database()).unwrap();
+    reopened.merge(&files).unwrap();
+    assert_eq!(reopened.saved(Decision::Delete, 0, 3).unwrap().len(), 2);
+    let last = reopened.undo_target().unwrap().unwrap();
+    assert_eq!(reopened.undo(last).unwrap(), skipped);
+    let target = reopened.undo_target().unwrap().unwrap();
+    assert_eq!(target.id, first.id);
+    assert_eq!(reopened.undo(target).unwrap(), first);
+    assert!(reopened.saved(Decision::Delete, 0, 3).unwrap().is_empty());
+    assert_eq!(reopened.undo_target().unwrap(), Some(skipped));
+    for file in files {
+        assert_eq!(Observation::read(&file.path).unwrap(), file);
+    }
+}
+
+#[test]
+fn folder_undo_never_restores_a_partial_batch_when_a_member_disappears() {
+    let dir = Fixture::new();
+    let (mut catalog, files) = folder_catalog(&dir);
+    let outside = catalog.current(3).unwrap().unwrap();
+    catalog.decide(outside, Decision::Keep).unwrap();
+    let previous = catalog.undo_target().unwrap();
+    let origin = catalog.current(1).unwrap().unwrap();
+    let batch = catalog
+        .prepare_folder(origin, Decision::Keep, false)
+        .unwrap();
+    catalog.decide_folder(&batch).unwrap();
+    let target = catalog.undo_target().unwrap().unwrap();
+    fs::remove_file(&files[1].path).unwrap();
+    assert!(catalog.undo(target).is_err());
+    assert_eq!(catalog.saved(Decision::Keep, 0, 3).unwrap().len(), 3);
+    assert_eq!(catalog.undo_target().unwrap(), previous);
+}
+
+fn folder_catalog(dir: &Fixture) -> (Catalog, [Observation; 3]) {
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
+    let files = ["Trip/a.jpg", "Trip/b.jpg", "Trip 2/c.jpg"].map(|name| {
+        let path = dir.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, name).unwrap();
+        Observation::read(&path).unwrap()
+    });
+    catalog.merge(&files).unwrap();
+    (catalog, files)
+}
+
+#[test]
 fn newer_schemas_are_left_alone() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
-    db.execute_batch("PRAGMA user_version=14").unwrap();
+    db.execute_batch("PRAGMA user_version=15").unwrap();
     assert!(Catalog::open(&dir.database()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        14
+        15
     );
 }
 

@@ -1141,6 +1141,160 @@ fn keeping_after_browsing_continues_forward_then_wraps_to_pending_files() {
 }
 
 #[test]
+fn folder_decision_scope_ignores_review_filters_and_continues_from_the_origin() {
+    let dir = Fixture::new();
+    let album = dir.0.join("album");
+    let excluded = album.join("private");
+    fs::create_dir_all(album.join("nested")).unwrap();
+    fs::create_dir(&excluded).unwrap();
+    media(&dir, "deferred.jpg", 14);
+    media(&dir, "before.mp4", 13);
+    media(&dir, "album/kept.mp4", 12);
+    media(&dir, "album/deleted.mp4", 11);
+    let skipped = media(&dir, "album/skipped.jpg", 9);
+    let origin = media(&dir, "album/current.mp4", 8);
+    let after = media(&dir, "after.mp4", 7);
+    let nested = media(&dir, "album/nested/photo.jpg", 3);
+    let peer = media(&dir, "album/photo.jpg", 2);
+    media(&dir, "album/private/hidden.jpg", 1);
+    let mut worker = start_review(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![excluded],
+            exclude: true,
+        })
+        .unwrap();
+    finish(&mut worker);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::Next);
+    decide(&mut worker, Decision::Keep);
+    decide(&mut worker, Decision::Delete);
+    assert_eq!(path(&worker), skipped.path);
+    decide(&mut worker, Decision::Skip);
+    let original_skips = worker.catalog.saved(Decision::Skip, 0, 3).unwrap();
+    let images_hidden = ReviewFilters::parse(Some(MediaKind::Video), ".000007", "", false).unwrap();
+    filter(&mut worker, images_hidden);
+    assert_eq!(path(&worker), origin.path);
+    let token = worker.state.current.as_ref().unwrap().token;
+
+    let direct = prepare_folder(&mut worker, Decision::Keep, false);
+    assert_eq!(direct.origin, token);
+    assert_eq!(direct.folder, album);
+    assert_eq!(direct.decision, Decision::Keep);
+    assert!(!direct.recursive);
+    assert_eq!((direct.files.len(), direct.bytes), (3, 19));
+    assert!(direct.files.contains(&original_skips[1].token));
+    assert!(
+        direct
+            .files
+            .iter()
+            .any(|token| { worker.catalog.lookup(*token).unwrap().unwrap().path == peer.path })
+    );
+    worker.handle(Command::CancelFolder).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.folder_decision.is_none());
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(worker.catalog.saved_skips().unwrap(), 2);
+    assert_eq!(path(&worker), origin.path);
+
+    let recursive = prepare_folder(&mut worker, Decision::Keep, true);
+    assert!(recursive.recursive);
+    assert_eq!((recursive.files.len(), recursive.bytes), (4, 22));
+    assert!(
+        recursive
+            .files
+            .iter()
+            .any(|token| { worker.catalog.lookup(*token).unwrap().unwrap().path == nested.path })
+    );
+    worker.handle(Command::ConfirmFolder(recursive)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.folder_decision.is_none());
+    assert_eq!(worker.state.kept, 5);
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(worker.catalog.saved_skips().unwrap(), 1);
+    assert_eq!(path(&worker), after.path);
+
+    act(&mut worker, Action::Undo);
+    assert_eq!(path(&worker), origin.path);
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(worker.state.rejected, 1);
+    let restored = worker.catalog.saved(Decision::Skip, 0, 3).unwrap();
+    assert!(
+        restored
+            .iter()
+            .map(|row| row.token)
+            .eq(original_skips.iter().map(|row| row.token))
+    );
+}
+
+#[test]
+fn folder_skip_moves_existing_skips_to_the_back_and_undo_restores_their_order() {
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("album")).unwrap();
+    media(&dir, "album/first.jpg", 6);
+    let outside = media(&dir, "elsewhere.jpg", 5);
+    media(&dir, "album/current.jpg", 4);
+    let after = media(&dir, "next.jpg", 1);
+    let mut worker = start_review(&dir);
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Skip);
+    let before = worker.catalog.saved(Decision::Skip, 0, 3).unwrap();
+    let prepared = prepare_folder(&mut worker, Decision::Skip, false);
+    worker.handle(Command::ConfirmFolder(prepared)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), after.path);
+    let skipped = worker.catalog.saved(Decision::Skip, 0, 4).unwrap();
+    assert_eq!(skipped.len(), 3);
+    assert_eq!(skipped[0].file.path, outside.path);
+
+    act(&mut worker, Action::Undo);
+    let restored = worker.catalog.saved(Decision::Skip, 0, 4).unwrap();
+    assert!(
+        restored
+            .iter()
+            .map(|row| row.token)
+            .eq(before.iter().map(|row| row.token))
+    );
+}
+
+#[test]
+fn folder_confirmation_refuses_a_replaced_preview_or_changed_member() {
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("album")).unwrap();
+    let peer = media(&dir, "album/peer.jpg", 1);
+    let origin = media(&dir, "album/current.jpg", 2);
+    let mut worker = start_review(&dir);
+    let stale = prepare_folder(&mut worker, Decision::Delete, false);
+    let _ = prepare_folder(&mut worker, Decision::Delete, true);
+    assert!(worker.handle(Command::ConfirmFolder(stale)).is_err());
+    assert_eq!(path(&worker), origin.path);
+    assert!(worker.catalog.undo_target().unwrap().is_none());
+
+    let current = prepare_folder(&mut worker, Decision::Delete, true);
+    fs::write(&peer.path, b"replacement").unwrap();
+    assert!(worker.handle(Command::ConfirmFolder(current)).is_err());
+    assert!(
+        worker
+            .catalog
+            .saved(Decision::Delete, 0, 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(worker.catalog.undo_target().unwrap().is_none());
+    assert_eq!(fs::read(origin.path).unwrap(), [0; 2]);
+    assert_eq!(fs::read(peer.path).unwrap(), b"replacement");
+}
+
+fn prepare_folder(worker: &mut Worker, decision: Decision, recursive: bool) -> Arc<PreparedFolder> {
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::PrepareFolder(origin, decision, recursive))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    Arc::clone(worker.state.folder_decision.as_ref().unwrap())
+}
+
+#[test]
 fn kept_video_is_only_in_correction_history_and_stays_out_of_the_reopened_queue() {
     let dir = Fixture::new();
     let first = media(&dir, "first.mp4", 3);

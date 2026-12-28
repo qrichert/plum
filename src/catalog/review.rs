@@ -118,6 +118,16 @@ pub struct Token {
     pub(super) mark: Mark,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedFolder {
+    pub origin: Token,
+    pub folder: PathBuf,
+    pub decision: Decision,
+    pub recursive: bool,
+    pub files: Vec<Token>,
+    pub bytes: u64,
+}
+
 impl Token {
     pub const fn decision(self) -> Option<Decision> {
         match self.mark {
@@ -787,6 +797,84 @@ impl Catalog {
         self.change(item, Some(decision))
     }
 
+    /// Take the checked selection before applying Review filters.
+    pub fn prepare_folder(
+        &self,
+        origin: Token,
+        decision: Decision,
+        recursive: bool,
+    ) -> Result<PreparedFolder> {
+        let current = self
+            .verify(origin)?
+            .ok_or("The current file changed. Refresh to try again.")?;
+        if !self.in_selection(origin.id)? {
+            return Err("Choose a file in a checked folder.".into());
+        }
+        let folder = current
+            .path
+            .parent()
+            .ok_or("The file has no parent folder.")?;
+        // A trailing separator keeps siblings out of recursive matches.
+        // Record the origin last so Undo returns to it when possible.
+        let mut query = self.db.prepare(
+            "SELECT f.id,f.revision,f.mark,f.size FROM eligible e
+             JOIN visible_files f ON f.id=e.id
+             WHERE f.volume=?1 AND f.mark>=0
+             AND substr(f.path,1,length(?2))=?2 AND (?3 OR f.parent_bytes=?4)
+             ORDER BY f.id=?5,f.mark,f.path,f.id",
+        )?;
+        let mut rows = query.query(params![
+            current.volume,
+            encode(&folder.join("")),
+            recursive,
+            encode(folder).len(),
+            origin.id
+        ])?;
+        let mut files = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            files.push(token(row)?);
+            bytes += row.get::<_, u64>(3)?;
+        }
+        Ok(PreparedFolder {
+            origin,
+            decision,
+            folder: folder.to_path_buf(),
+            recursive,
+            files,
+            bytes,
+        })
+    }
+
+    /// Apply only the exact pending files shown in the confirmation.
+    pub fn decide_folder(&mut self, prepared: &PreparedFolder) -> Result<()> {
+        let current =
+            self.prepare_folder(prepared.origin, prepared.decision, prepared.recursive)?;
+        if current.files.is_empty() || current != *prepared {
+            return Err("The folder contents changed. Check the folder again.".into());
+        }
+        for &item in &prepared.files {
+            if self.verify(item)?.is_none() {
+                return Err("A file changed or is unavailable. Refresh before deciding.".into());
+            }
+        }
+        let tx = self.db.transaction()?;
+        // Only this transaction can append to the history. Group the
+        // new rows without changing how individual skips are numbered.
+        let previous: i64 = tx.query_row("SELECT coalesce(max(id),0) FROM actions", [], |row| {
+            row.get(0)
+        })?;
+        for &item in &prepared.files {
+            record_change(&tx, item, Some(prepared.decision))?;
+        }
+        tx.execute(
+            "UPDATE actions SET folder_batch=(SELECT max(id) FROM actions) WHERE id>?1",
+            [previous],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A scan can rename a file without changing its revision. Check
     /// the saved path as well, even when the drive is offline.
     pub fn reset(&mut self, item: Token, path: &Path) -> Result<()> {
@@ -835,38 +923,59 @@ impl Catalog {
     }
 
     pub fn undo_target(&self) -> Result<Option<Token>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT f.id,f.revision,f.mark FROM actions a
-                JOIN actionable f ON f.id=a.file AND f.revision=a.revision
-                AND f.mark=a.after_mark ORDER BY a.id DESC LIMIT 1",
-                [],
-                token,
-            )
-            .optional()?)
+        Ok(self.undo_action()?.map(|(item, _)| item))
     }
 
     pub fn undo(&mut self, item: Token) -> Result<Token> {
-        if self.undo_target()? != Some(item) || self.verify(item)?.is_none() {
-            return Err(
-                "The last reviewed file changed or is unavailable. Refresh to continue.".into(),
-            );
+        let unavailable = "A reviewed file changed or is unavailable. Refresh to continue.";
+        let (target, id) = self.undo_action()?.ok_or(unavailable)?;
+        if target != item {
+            return Err(unavailable.into());
+        }
+        let mut query = self.db.prepare(
+            "SELECT file,revision,after_mark,before_mark FROM actions
+             WHERE id=?1 OR folder_batch=?1 ORDER BY id DESC",
+        )?;
+        let changes = query
+            .query_map([id], |row| Ok((token(row)?, Mark::read(row.get(3)?)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for &(file, _) in &changes {
+            if self.verify(file)?.is_none() {
+                return Err(unavailable.into());
+            }
         }
         let tx = self.db.transaction()?;
-        let (id, previous) = tx.query_row(
-            "SELECT id,before_mark FROM actions
-            WHERE file=?1 AND revision=?2 AND after_mark=?3 ORDER BY id DESC LIMIT 1",
-            params![item.id, item.revision, item.mark.value()],
-            |row| Ok((row.get::<_, i64>(0)?, Mark::read(row.get(1)?)?)),
-        )?;
-        write_mark(&tx, item, previous)?;
-        tx.execute("DELETE FROM actions WHERE id=?1", [id])?;
+        for &(file, previous) in &changes {
+            write_mark(&tx, file, previous)?;
+        }
+        tx.execute("DELETE FROM actions WHERE id=?1 OR folder_batch=?1", [id])?;
         tx.commit()?;
         Ok(Token {
-            mark: previous,
+            mark: changes[0].1,
             ..item
         })
+    }
+
+    fn undo_action(&self) -> Result<Option<(Token, i64)>> {
+        // Offer a batch only as a whole. A missing member must not
+        // leave its peers as separate actions or block older history.
+        Ok(self
+            .db
+            .query_row(
+                "SELECT f.id,f.revision,f.mark,a.id FROM actions a
+             JOIN actionable f ON f.id=a.file AND f.revision=a.revision
+             AND f.mark=a.after_mark
+             WHERE a.folder_batch IS NULL OR (a.folder_batch=a.id AND NOT EXISTS (
+                 SELECT 1 FROM actions m WHERE m.folder_batch=a.id AND NOT EXISTS (
+                     SELECT 1 FROM actionable p WHERE p.id=m.file
+                     AND p.revision=m.revision AND p.mark=m.after_mark
+                 )
+             )) ORDER BY a.id DESC LIMIT 1",
+                [],
+                |row| Ok((token(row)?, row.get(3)?)),
+            )
+            .optional()?)
     }
 }
 

@@ -15,8 +15,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, CopyAction, DuplicateExport, DuplicateTotals, HashSpeed, LibraryProgress, Result,
-    ReviewFilters, Saved, Selection, Sort, Token, Totals, Warnings,
+    Catalog, CopyAction, DuplicateExport, DuplicateTotals, HashSpeed, LibraryProgress,
+    PreparedFolder, Result, ReviewFilters, Saved, Selection, Sort, Token, Totals, Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -88,6 +88,7 @@ pub struct Snapshot {
     pub undo: Option<Token>,
     pub copy_marker: CopyMarker,
     pub copies: Option<CopyPage>,
+    pub folder_decision: Option<Arc<PreparedFolder>>,
     pub hashing: HashProgress,
     pub duplicate_totals: Option<DuplicateTotals>,
     pub library_progress: Option<LibraryProgress>,
@@ -238,6 +239,9 @@ pub enum Command {
     Copies(Token, CopyDirection),
     PrepareCopies(Token, CopyAction),
     ConfirmCopies(Token, Arc<PreparedCopies>),
+    PrepareFolder(Token, Decision, bool),
+    ConfirmFolder(Arc<PreparedFolder>),
+    CancelFolder,
     ReviewCopies(Token),
     EndCopies,
     RevealCopy {
@@ -461,8 +465,10 @@ impl Worker {
         loop {
             // Freeze evidence during inspection. A pending hash result
             // can wait without changing the saved pause preference.
-            let hashing =
-                self.state.hashing.active && self.scan.is_none() && self.state.inspection.is_none();
+            let hashing = self.state.hashing.active
+                && self.scan.is_none()
+                && self.state.inspection.is_none()
+                && self.state.folder_decision.is_none();
             let moving = matches!(self.state.inspection, Some(Inspection::Moving { .. }));
             let request = if moving || self.check.is_some() {
                 match commands.try_recv() {
@@ -566,6 +572,11 @@ impl Worker {
         {
             return Err("Stop the move before changing the library.".into());
         }
+        // A preview is valid only until the next command. Changing
+        // scope replaces it and dismissing it leaves no live handle.
+        if !matches!(command, Command::ConfirmFolder(_)) {
+            self.state.folder_decision = None;
+        }
         match command {
             Command::Shutdown(position, volume) => self.save_session(position, volume)?,
             Command::Show(page) => self.show_page(page)?,
@@ -620,12 +631,16 @@ impl Worker {
             Command::CloseInspection => self.close_inspection()?,
             Command::MoveToTrash(id) => self.confirm_trash(id)?,
             Command::StopTrash => self.finish_trash()?,
-            Command::DismissError => {}
+            Command::DismissError | Command::CancelFolder => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
             Command::HashSpeed(speed) => self.set_hash_speed(speed)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
             Command::PrepareCopies(origin, action) => self.prepare_copies(origin, action)?,
             Command::ConfirmCopies(origin, prepared) => self.confirm_copies(origin, &prepared)?,
+            Command::PrepareFolder(origin, decision, recursive) => {
+                self.prepare_folder(origin, decision, recursive)?;
+            }
+            Command::ConfirmFolder(prepared) => self.confirm_folder(&prepared)?,
             Command::ReviewCopies(origin) => self.start_copies(origin)?,
             Command::EndCopies => self.copy_review = None,
             Command::RevealCopy {
@@ -1001,6 +1016,37 @@ impl Worker {
             _ => {}
         }
         Ok(())
+    }
+
+    fn prepare_folder(&mut self, origin: Token, decision: Decision, recursive: bool) -> Result<()> {
+        if self.state.page != Page::Review
+            || self.scan.is_some()
+            || self.state.current.as_ref().map(|item| item.token) != Some(origin)
+        {
+            return Err("Choose a file in Review after scanning to decide a folder.".into());
+        }
+        let prepared = self.catalog.prepare_folder(origin, decision, recursive)?;
+        self.state.folder_decision = Some(Arc::new(prepared));
+        Ok(())
+    }
+
+    fn confirm_folder(&mut self, prepared: &Arc<PreparedFolder>) -> Result<()> {
+        if !self
+            .state
+            .folder_decision
+            .take()
+            .is_some_and(|shown| Arc::ptr_eq(&shown, prepared))
+        {
+            return Err("Check the folder again before confirming.".into());
+        }
+        if let Err(error) = self.catalog.decide_folder(prepared) {
+            self.withdraw_offline_sources()?;
+            return Err(error);
+        }
+        self.state.copies = None;
+        self.copy_review = None;
+        self.state.current = None;
+        self.continue_after(prepared.origin)
     }
 
     fn jump(&mut self, current: Option<Token>, random: bool) -> Result<()> {

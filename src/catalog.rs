@@ -21,7 +21,8 @@ use crate::scan::{Source, Status, media_kind};
 
 pub use copies::{CopyGroup, DuplicateTotals, HashSpeed, HashUpdate, IndexedFile};
 pub use review::{
-    CopyAction, DuplicateExport, LibraryProgress, ReviewFilters, Saved, Sort, Token, format_size,
+    CopyAction, DuplicateExport, LibraryProgress, PreparedFolder, ReviewFilters, Saved, Sort,
+    Token, format_size,
 };
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
@@ -46,7 +47,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=12 => {
+            0..=13 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -84,11 +85,14 @@ impl Catalog {
                 if version < 12 {
                     tx.execute_batch(include_str!("catalog/moves.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/saved_folders.sql"))?;
-                backfill_parents(&tx)?;
+                if version < 13 {
+                    tx.execute_batch(include_str!("catalog/saved_folders.sql"))?;
+                    backfill_parents(&tx)?;
+                }
+                tx.execute_batch(include_str!("catalog/folder_decisions.sql"))?;
                 tx.commit()?;
             }
-            13 => {}
+            14 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."

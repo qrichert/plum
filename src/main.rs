@@ -6,6 +6,7 @@ mod copies;
 mod desktop;
 mod external;
 mod fingerprint;
+mod folder_decision;
 mod folders;
 mod identity;
 mod library;
@@ -165,11 +166,18 @@ impl Session {
                 } else {
                     library.state.current.as_ref().map(|item| item.token)
                 };
-                library.send(Command::Review(action, target));
+                if let Action::DecideFolder(decision) = action {
+                    if let Some(origin) = target {
+                        library.send(Command::PrepareFolder(origin, decision, false));
+                    }
+                } else {
+                    library.send(Command::Review(action, target));
+                }
                 false
             }
             Self::Files(review) => match action {
                 Action::Decide(decision) => review.decide(decision),
+                Action::DecideFolder(_) => false,
                 Action::Next => review.next(),
                 Action::First => review.jump_first(),
                 Action::Random => review.jump_random(),
@@ -193,6 +201,7 @@ fn library_preview(state: &library::Snapshot) -> Option<(PreviewId, &Path)> {
 #[derive(Clone, Copy)]
 enum Action {
     Decide(Decision),
+    DecideFolder(Decision),
     Next,
     First,
     Random,
@@ -237,7 +246,7 @@ impl eframe::App for PlayerApp<'_> {
         self.launcher.poll();
         let popup = egui::Popup::is_any_open(ui.ctx());
         let mut copies_open = copies::is_open(ui.ctx());
-        let mut editing_filters = folders::filters_open(ui.ctx());
+        let mut blocking = folders::filters_open(ui.ctx());
         let Some((bounds, busy)) = self.review_area(ui) else {
             self.held_key = None;
             if !popup && ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -249,14 +258,15 @@ impl eframe::App for PlayerApp<'_> {
             self.update_fullscreen(ui.ctx());
             return;
         };
-        editing_filters |= folders::filters_open(ui.ctx());
-        let busy = busy || editing_filters;
+        blocking |= folders::filters_open(ui.ctx())
+            || matches!(&self.review, Session::Library(library) if library.state.folder_decision.is_some());
+        let busy = busy || blocking;
         let loading = self.player.state.loading();
         let waiting = loading || busy;
         let fullscreen = self
             .requested_fullscreen
             .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
-        let menu = popup || copies_open || editing_filters;
+        let menu = popup || copies_open || blocking;
         let mut action = self.keyboard(ui, fullscreen, menu, busy);
         let mut copy_command = None;
         if let Some((id, path)) = self.review.preview() {
@@ -317,18 +327,18 @@ impl eframe::App for PlayerApp<'_> {
             self.finished(ui, bounds, &mut action);
         }
 
-        let modal = copies_open || editing_filters;
-        self.review_actions(ui, bounds, waiting, modal, &mut action);
+        self.review_actions(ui, bounds, waiting, copies_open || blocking, &mut action);
         if loading && !self.player.state.loading() {
             ui.ctx().request_repaint();
         }
-        if let Some(command) = copy_command
+        if !blocking
+            && let Some(command) = copy_command
             && let Session::Library(library) = &mut self.review
         {
             library.send(command);
         }
-        // Dismissing Filters over a control must never activate it.
-        if !editing_filters && let Some(action) = action {
+        // Dismissing a popup over a control must never activate it.
+        if !blocking && let Some(action) = action {
             self.apply(ui.ctx(), action);
         }
         if let Session::Library(library) = &self.review {
@@ -402,10 +412,15 @@ impl PlayerApp<'_> {
         let (area, command) = folders::show(
             ui,
             &library.state,
-            library.busy(),
+            library.busy() || library.state.folder_decision.is_some(),
             &mut self.launcher,
             &mut self.grid,
         );
+        let command = if let Some(prepared) = &library.state.folder_decision {
+            folder_decision::show(ui, prepared, library.busy())
+        } else {
+            command
+        };
         if let Some(command) = command {
             library.send(command);
         }
@@ -570,12 +585,16 @@ impl PlayerApp<'_> {
                 vec2(width, 32.0),
             );
             let enabled = available && (!matches!(command, Action::Undo) || self.review.can_undo());
-            if self
-                .buttons
-                .show(ui, rect, label, command, enabled)
-                .clicked()
-            {
-                *action = Some(command);
+            let response = self.buttons.show(ui, rect, label, command, enabled);
+            if let Some(clicked) = button_action(&response, command) {
+                *action = Some(clicked);
+            }
+            if matches!(command, Action::Decide(_)) && matches!(self.review, Session::Library(_)) {
+                response.on_hover_text(if cfg!(target_os = "macos") {
+                    "Option-click or hold Option with the shortcut to review the whole folder."
+                } else {
+                    "Alt-click or hold Alt with the shortcut to review the whole folder."
+                });
             }
         }
         let status = ui.painter().layout(
@@ -769,6 +788,38 @@ fn message(ui: &egui::Ui, bounds: Rect, text: &str) {
     );
 }
 
+fn button_action(response: &egui::Response, command: Action) -> Option<Action> {
+    if !response.clicked() {
+        return None;
+    }
+    let Action::Decide(decision) = command else {
+        return Some(command);
+    };
+    // Option can be released in the same frame as the click. Use
+    // the click's own modifiers before falling back to keyboard input.
+    let modifiers = response.ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(input.modifiers)
+    });
+    Some(if modifiers == egui::Modifiers::ALT {
+        Action::DecideFolder(decision)
+    } else {
+        command
+    })
+}
+
 fn review_shortcut(ui: &egui::Ui, fullscreen: bool, loading: bool, busy: bool) -> Option<Action> {
     if egui::Popup::is_any_open(ui.ctx()) {
         return None;
@@ -862,7 +913,7 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
     else {
         return None;
     };
-    if modifiers.alt {
+    if modifiers.alt && *modifiers != egui::Modifiers::ALT {
         return None;
     }
     if modifiers.command || modifiers.ctrl || modifiers.mac_cmd {
@@ -873,11 +924,17 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
             _ => None,
         };
     }
+    let decide = if modifiers.alt {
+        Action::DecideFolder
+    } else {
+        Action::Decide
+    };
     let step = if modifiers.shift { 30 } else { 5 };
     Some(match key {
-        Key::K => Action::Decide(Decision::Keep),
-        Key::D => Action::Decide(Decision::Delete),
-        Key::S => Action::Decide(Decision::Skip),
+        Key::K => decide(Decision::Keep),
+        Key::D => decide(Decision::Delete),
+        Key::S => decide(Decision::Skip),
+        _ if modifiers.alt => return None,
         Key::N if modifiers.shift => Action::Previous,
         Key::N => Action::Next,
         Key::Home if !modifiers.shift => Action::First,
@@ -1267,6 +1324,59 @@ mod tests {
                 })
                 .drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn folder_shortcuts_require_alt_alone_and_an_idle_preview() {
+        for (key, expected) in [
+            (Key::K, Decision::Keep),
+            (Key::S, Decision::Skip),
+            (Key::D, Decision::Delete),
+        ] {
+            let mut event = press(key, Modifiers::ALT);
+            assert!(
+                matches!(shortcut(&event, false), Some(Action::DecideFolder(decision)) if decision == expected)
+            );
+            assert!(keyboard_action(std::slice::from_ref(&event), false, true).is_none());
+            assert!(shortcut(&press(key, Modifiers::ALT | Modifiers::COMMAND), false).is_none());
+            if let Event::Key { repeat, .. } = &mut event {
+                *repeat = true;
+            }
+            assert!(shortcut(&event, false).is_none());
+        }
+        assert!(shortcut(&press(Key::N, Modifiers::ALT), false).is_none());
+        let mut temporary = Session::Files(Review::new(vec!["photo.jpg".into()]));
+        assert!(!temporary.apply(Action::DecideFolder(Decision::Delete)));
+        assert!(!temporary.can_undo());
+    }
+
+    #[test]
+    fn folder_click_uses_alt_at_release_even_if_lifted_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        let mut button = egui::Pos2::ZERO;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            button = ui.button("Delete").rect.center();
+        })
+        .drop_without_applying_deltas();
+        let click = |pressed| Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::ALT,
+        };
+        let input = egui::RawInput {
+            events: vec![Event::PointerMoved(button), click(true), click(false)],
+            ..Default::default()
+        };
+        let mut action = None;
+        ctx.run_ui(input, |ui| {
+            action = button_action(&ui.button("Delete"), Action::Decide(Decision::Delete));
+        })
+        .drop_without_applying_deltas();
+        assert!(matches!(
+            action,
+            Some(Action::DecideFolder(Decision::Delete))
+        ));
     }
 
     #[test]
