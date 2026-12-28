@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::identity::{Observation, Stamp, Volume, classify_change, decode, encode, is_link};
-use crate::scan::{Source, media_kind, selected};
+use crate::identity::{
+    Observation, Stamp, Volume, check_directories, classify_change, decode, encode, is_link,
+};
+use crate::scan::{Source, Status, media_kind};
 
 pub use copies::{CopyGroup, DuplicateTotals, IndexedFile};
 pub use review::{LibraryProgress, ReviewFilters, Saved, Sort, Token, format_size};
@@ -207,19 +209,40 @@ impl Catalog {
         Ok(())
     }
 
-    /// Check only unseen names after an error-free walk. Excluded and
-    /// offline paths must keep their decisions for a later scan.
-    pub fn finish_scan(&mut self, sources: &[Source]) -> Result<()> {
+    /// Reconcile each completed walk independently. A nested root
+    /// owns its subtree even when only its parent finished scanning.
+    pub fn finish_scan(&mut self, sources: &[(Source, Option<Status>)]) -> Result<()> {
+        let roots: Vec<_> = sources
+            .iter()
+            .filter(|(source, _)| source.enabled && !source.exclude)
+            .map(|(source, status)| {
+                let complete =
+                    *status == Some(Status::Online) && source.known_root_status() == Status::Online;
+                (source, complete)
+            })
+            .collect();
+        if !roots.iter().any(|(_, complete)| *complete) {
+            return Ok(());
+        }
         let tx = self.db.transaction()?;
         {
             let mut query = tx.prepare(
-                "SELECT id,path,volume FROM files
-                WHERE missing=0 AND id NOT IN (SELECT id FROM eligible)",
+                "SELECT id,path,volume FROM visible_files
+                WHERE id NOT IN (SELECT id FROM eligible)",
             )?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let path = decode(row.get(1)?);
-                if selected(&path, sources) && confirmed_absent(&path, &row.get::<_, String>(2)?) {
+                let volume: String = row.get(2)?;
+                let root = roots
+                    .iter()
+                    .filter(|(source, _)| path.starts_with(&source.path))
+                    .max_by_key(|(source, _)| {
+                        (source.path.as_os_str().len(), source.volume == volume)
+                    });
+                if let Some((source, true)) = root
+                    && missing_under_root(&path, &source.path, &volume)
+                {
                     tx.execute(
                         "UPDATE files SET missing=1 WHERE id=?1",
                         [row.get::<_, i64>(0)?],
@@ -381,6 +404,20 @@ fn move_candidate(db: &Connection, file: &Observation) -> Result<Option<i64>> {
         return Ok(Some(id));
     }
     Ok(None)
+}
+
+/// A whole album can disappear. Only the nearest existing parent
+/// can identify its drive, and a missing mount must never count as
+/// proof that files on the disconnected drive have gone.
+fn missing_under_root(mut path: &Path, root: &Path, volume: &str) -> bool {
+    while let Some(parent) = path.parent().filter(|parent| parent.starts_with(root)) {
+        match check_directories(parent) {
+            Ok(()) => return confirmed_absent(path, volume),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path = parent,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn confirmed_absent(path: &Path, volume: &str) -> bool {

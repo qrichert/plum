@@ -2,7 +2,7 @@ use super::*;
 use crate::fingerprint::Fingerprint;
 use crate::identity::Stamp;
 use crate::review::Decision;
-use crate::scan::MediaKind;
+use crate::scan::{MediaKind, selected};
 use crate::test_support::Fixture;
 
 #[test]
@@ -901,6 +901,30 @@ fn replacement_loses_completed_evidence_and_rejects_late_results() {
     assert!(!catalog.record_fingerprint(&old, &hash).unwrap());
     let replacement = catalog.pending_file(1).unwrap().unwrap();
     assert_ne!(replacement.token.revision, old.token.revision);
+}
+
+#[test]
+fn missing_album_does_not_cross_a_drive_or_source_boundary() {
+    let dir = Fixture::new();
+    let album = dir.0.join("album");
+    let file = album.join("day/photo.jpg");
+    let volume = Volume::read(&dir.0).unwrap();
+    assert!(!missing_under_root(&file, &dir.0, "offline drive"));
+    assert!(!missing_under_root(&file, &album, &volume.key));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_album_cannot_be_confirmed_through_a_link() {
+    let dir = Fixture::new();
+    let album = dir.0.join("album");
+    std::os::unix::fs::symlink(&dir.0, &album).unwrap();
+    let volume = Volume::read(&dir.0).unwrap();
+    assert!(!missing_under_root(
+        &album.join("day/photo.jpg"),
+        &dir.0,
+        &volume.key
+    ));
 }
 
 #[test]

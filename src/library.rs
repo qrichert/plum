@@ -771,22 +771,7 @@ impl Worker {
             Batch::Finished => {
                 self.scan = None;
                 self.state.scanning = false;
-                if self.state.problems == 0
-                    && self.state.sources.iter().all(|(_, status)| {
-                        matches!(
-                            status,
-                            Some(Status::Online | Status::Uncertain | Status::Excluded)
-                        )
-                    })
-                {
-                    let sources = self
-                        .state
-                        .sources
-                        .iter()
-                        .map(|(s, _)| s.clone())
-                        .collect::<Vec<_>>();
-                    self.catalog.finish_scan(&sources)?;
-                }
+                self.catalog.finish_scan(&self.state.sources)?;
                 self.revalidate()?;
                 if self.state.page == Page::Rejected {
                     self.catalog.begin_rejections()?;

@@ -1798,9 +1798,16 @@ fn an_interrupted_scan_does_not_forget_a_missing_entry() {
     let original = path(&worker).to_owned();
     decide(&mut worker, Decision::Delete);
     fs::remove_file(original).unwrap();
-    worker.catalog.begin_scan().unwrap();
+    worker.refresh().unwrap();
+    let source = worker.state.sources[0].0.id;
+    worker
+        .receive(Batch::Status(source, Status::Online))
+        .unwrap();
     worker
         .receive(Batch::Problem(dir.0.clone(), "unreadable".into()))
+        .unwrap();
+    worker
+        .receive(Batch::Status(source, Status::Unreadable))
         .unwrap();
     worker.receive(Batch::Finished).unwrap();
     worker.handle(Command::Show(Page::Rejected)).unwrap();
@@ -1958,6 +1965,129 @@ fn replacing_a_saved_root_requires_choosing_it_again() {
         .unwrap();
     finish(&mut worker);
     assert_eq!(worker.state.found, 1);
+}
+
+#[test]
+fn startup_forgets_the_original_of_a_moved_album() {
+    let dir = Fixture::new();
+    let old_album = dir.0.join("old/album");
+    fs::create_dir_all(&old_album).unwrap();
+    let original = media(&dir, "old/album/photo.jpg", 4);
+    if !original.reliable {
+        return;
+    }
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.completed, 1);
+    decide(&mut worker, Decision::Keep);
+    drop(worker);
+
+    let new_album = dir.0.join("new/album");
+    fs::create_dir_all(&new_album).unwrap();
+    let relocated = new_album.join("photo.jpg");
+    fs::copy(&original.path, &relocated).unwrap();
+    assert_ne!(
+        original.stamp.object,
+        Observation::read(&relocated).unwrap().stamp.object
+    );
+    fs::remove_dir_all(old_album).unwrap();
+
+    let mut resumed = open(&dir);
+    resumed.handle(Command::Show(Page::Review)).unwrap();
+    finish_hashing(&mut resumed);
+    assert_eq!(path(&resumed), relocated);
+    assert_eq!(resumed.state.copy_marker, CopyMarker::None);
+    resumed.handle(Command::Show(Page::Kept)).unwrap();
+    resumed.update_snapshot().unwrap();
+    assert!(resumed.state.rows.is_empty());
+}
+
+#[test]
+fn an_offline_source_does_not_prevent_a_healthy_source_from_forgetting_a_file() {
+    let dir = Fixture::new();
+    let online = dir.0.join("online");
+    let offline = dir.0.join("offline");
+    fs::create_dir(&online).unwrap();
+    fs::create_dir(&offline).unwrap();
+    let missing = media(&dir, "online/missing.jpg", 2);
+    let retained = media(&dir, "offline/retained.jpg", 1);
+    if !missing.reliable {
+        return;
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![online, offline.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    decide(&mut worker, Decision::Keep);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.kept, 2);
+
+    fs::remove_file(missing.path).unwrap();
+    fs::rename(&offline, dir.0.join("disconnected")).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert!(
+        worker
+            .state
+            .sources
+            .iter()
+            .any(|(source, status)| { source.path == offline && *status == Some(Status::Offline) })
+    );
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rows.len(), 1);
+    assert_eq!(worker.state.rows[0].file.path, retained.path);
+    assert!(!worker.state.rows[0].available);
+}
+
+#[test]
+fn an_offline_explicit_nested_source_retains_its_known_copy() {
+    let dir = Fixture::new();
+    let source = dir.0.join("library");
+    let nested = source.join("album");
+    fs::create_dir_all(&nested).unwrap();
+    let online = media(&dir, "library/photo.jpg", 4);
+    let retained = media(&dir, "library/album/copy.jpg", 4);
+    if !online.reliable {
+        return;
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![source, nested.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
+
+    fs::rename(&nested, dir.0.join("disconnected")).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    assert!(
+        worker
+            .state
+            .sources
+            .iter()
+            .any(|(source, status)| { source.path == nested && *status == Some(Status::Offline) })
+    );
+    assert_eq!(path(&worker), online.path);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    let rows = &worker.state.copies.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, retained.path);
+    assert_eq!(rows[0].status, Status::Offline);
 }
 
 #[test]
