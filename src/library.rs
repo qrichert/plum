@@ -120,8 +120,8 @@ pub struct TrashReport {
 pub enum CopyMarker {
     #[default]
     None,
-    Available,
-    Reviewing,
+    Available(usize),
+    Reviewing(usize),
 }
 
 #[derive(Clone, Debug, Default)]

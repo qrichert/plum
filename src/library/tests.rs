@@ -2173,7 +2173,7 @@ fn unchecked_copies_are_hashed_without_discovering_more_files() {
     finish_hashing(&mut worker);
     assert_eq!(worker.state.hashing.total, 3);
     assert_eq!(worker.state.hashing.completed, 3);
-    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
     assert_eq!(worker.state.remaining, 2);
     assert_eq!(worker.state.current.as_ref().unwrap().token, origin);
     worker
@@ -2214,7 +2214,7 @@ fn changing_filters_ends_copy_detours_and_replaces_their_history_edges() {
         ))
         .unwrap();
     filter(&mut worker, ReviewFilters::default());
-    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
     assert!(path(&worker).ends_with("main/origin.jpg"));
     act(&mut worker, Action::Next);
     assert!(path(&worker).ends_with("main/next.jpg"));
@@ -2276,14 +2276,17 @@ fn a_copy_detour_preserves_the_queue_and_allows_undo_and_correction() {
     let origin = worker.state.current.clone().unwrap();
     worker.handle(Command::ReviewCopies(origin.token)).unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Reviewing(1));
     assert_eq!(path(&worker), origin.path);
     decide(&mut worker, Decision::Keep);
     let copy = dir.0.join("other/copy.jpg");
     assert_eq!(path(&worker), copy);
     assert_eq!(worker.state.remaining, 1);
     decide(&mut worker, Decision::Delete);
-    assert_ne!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert!(!matches!(
+        worker.state.copy_marker,
+        CopyMarker::Reviewing(_)
+    ));
     assert_eq!(path(&worker), dir.0.join("main/next.jpg"));
     assert_eq!(worker.state.rejected, 1);
     assert_eq!(worker.state.kept, 1);
@@ -2395,7 +2398,10 @@ fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
         .unwrap();
     finish(&mut worker);
     finish_hashing(&mut worker);
-    assert_ne!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert!(!matches!(
+        worker.state.copy_marker,
+        CopyMarker::Reviewing(_)
+    ));
     assert_eq!(worker.state.copy_marker, CopyMarker::None);
     assert_eq!(worker.state.hashing.total, 2);
     let origin = worker.state.current.as_ref().unwrap().token;
@@ -2421,7 +2427,7 @@ fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
     finish(&mut worker);
     // The disabled include is still known and needs no new read.
     assert_eq!(worker.state.hashing.completed, 3);
-    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
     assert_eq!(worker.state.remaining, 1);
     assert_eq!(worker.state.current.as_ref().unwrap().token, origin);
 }
@@ -2507,7 +2513,10 @@ fn hash_updates_cannot_acknowledge_commands_or_restart_the_preview() {
     for state in &updates {
         assert_eq!(initial.preview(), state.preview());
     }
-    assert_eq!(updates.last().unwrap().copy_marker, CopyMarker::Available);
+    assert_eq!(
+        updates.last().unwrap().copy_marker,
+        CopyMarker::Available(1)
+    );
 }
 
 #[test]
@@ -2543,7 +2552,7 @@ fn duplicate_filter_wakes_up_when_an_unchecked_peer_finishes_hashing() {
     let last = updates.last().unwrap();
     assert_eq!(last.remaining, 1);
     assert_eq!(last.current.as_ref().unwrap().token, origin);
-    assert_eq!(last.copy_marker, CopyMarker::Available);
+    assert_eq!(last.copy_marker, CopyMarker::Available(1));
 }
 
 fn hash_updates(mut worker: Worker) -> (Snapshot, Vec<Snapshot>) {
@@ -2762,6 +2771,10 @@ fn copy_pages_have_no_gaps_and_only_visible_rows_can_be_revealed() {
             .unwrap();
     }
     worker.update_snapshot().unwrap();
+    assert_eq!(
+        worker.state.copy_marker,
+        CopyMarker::Available(PAGE_SIZE + 1)
+    );
     let origin = worker.state.current.as_ref().unwrap().token;
     worker.show_copies(origin, CopyDirection::First).unwrap();
     let first = worker.state.copies.clone().unwrap();

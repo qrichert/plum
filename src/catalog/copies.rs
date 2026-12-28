@@ -246,6 +246,17 @@ impl Catalog {
             .optional()?)
     }
 
+    pub fn peer_count(&self, group: CopyGroup) -> Result<usize> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT count(*) FROM visible_files WHERE size=?1 AND digest=?2 AND id<>?3",
+            )?
+            .query_row(params![group.size, group.digest, group.origin.id], |row| {
+                row.get(0)
+            })?)
+    }
+
     pub fn peers(
         &self,
         group: CopyGroup,

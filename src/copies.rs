@@ -32,14 +32,16 @@ pub fn show(
 ) -> Option<Command> {
     let item = state.current.as_ref()?;
     let details_origin = viewport.left_bottom() + vec2(20.0, 10.0);
-    let (label, width) = if state.copy_marker == CopyMarker::Reviewing {
-        ("Reviewing copies ▾", 126.0)
-    } else {
-        ("Copies ▾", 74.0)
+    let label = match state.copy_marker {
+        CopyMarker::None => String::new(),
+        CopyMarker::Available(1) => "1 duplicate ▾".to_owned(),
+        CopyMarker::Available(n) => format!("{n} duplicates ▾"),
+        CopyMarker::Reviewing(n) => format!("Reviewing {n} ▾"),
     };
+    let width = 126.0;
     let rect = Rect::from_min_size(
-        pos2(viewport.right() - 20.0 - width, details_origin.y - 3.0),
-        vec2(width, 20.0),
+        pos2(viewport.right() - 20.0 - width, details_origin.y - 5.0),
+        vec2(width, 22.0),
     );
     let has_marker = state.copy_marker != CopyMarker::None;
     let mut details_clip = ui.clip_rect();
@@ -67,7 +69,17 @@ pub fn show(
     if busy && !was_open {
         slot.disable();
     }
-    let marker = slot.place(rect, Button::new(label));
+    let badge = Button::new(
+        RichText::new(label)
+            .strong()
+            .color(Color32::from_rgb(50, 35, 10)),
+    )
+    .fill(Color32::from_rgb(255, 202, 109))
+    .corner_radius(11)
+    .wrap_mode(egui::TextWrapMode::Truncate);
+    let marker = slot
+        .place(rect, badge)
+        .on_hover_text("Compare identical files and their paths");
     if was_open && ui.input(|input| input.key_pressed(Key::Escape)) {
         close(ui.ctx());
         marker.request_focus();
@@ -151,7 +163,7 @@ fn copy_list(
             })
     });
     ui.horizontal_wrapped(|ui| {
-        if state.copy_marker == CopyMarker::Reviewing {
+        if matches!(state.copy_marker, CopyMarker::Reviewing(_)) {
             if ui
                 .add_enabled(!busy, Button::new("End copies review"))
                 .clicked()
@@ -347,12 +359,27 @@ mod tests {
     use crate::test_support::{Fixture, click_widgets};
 
     #[test]
+    fn one_duplicate_opens_the_same_comparison() {
+        let mut state = snapshot();
+        state.copy_marker = CopyMarker::Available(1);
+        let mut launcher = Launcher::new();
+        let action = click_widgets(vec2(430.0, 360.0), &["1 duplicate ▾"], |ui| {
+            let viewport = preview(ui, state.current.as_ref().unwrap());
+            show(ui, viewport, &state, false, &mut launcher)
+        });
+        assert!(matches!(
+            action,
+            Some(Command::Copies(_, CopyDirection::First))
+        ));
+    }
+
+    #[test]
     fn marker_loads_the_current_revision_without_hiding_file_controls() {
         let mut state = snapshot();
         let origin = state.current.as_ref().unwrap();
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut launcher = Launcher::new();
-            let command = click_widgets(size, &["Copies ▾"], |ui| {
+            let command = click_widgets(size, &["67 duplicates ▾"], |ui| {
                 let viewport = preview(ui, origin);
                 let mut failed = ui.new_child(UiBuilder::new().max_rect(viewport));
                 assert!(crate::failed_preview(&mut failed, "Damaged media", true).is_none());
@@ -381,7 +408,7 @@ mod tests {
                     })
                     .unwrap()
             };
-            let marker = label("Copies ▾");
+            let marker = label("67 duplicates ▾");
             let details = label(&origin.details);
             let path = label(origin.path.to_str().unwrap());
             let file = label("File ▾");
@@ -390,7 +417,7 @@ mod tests {
             assert!(path.right() < file.left());
             frame.drop_without_applying_deltas();
         }
-        state.copy_marker = CopyMarker::Reviewing;
+        state.copy_marker = CopyMarker::Reviewing(67);
         let origin = state.current.as_mut().unwrap();
         origin.details = "9223372.0 TB   ·   Modified 2262-04-11 23:47".into();
         let frame = egui::Context::default().run_ui(input(vec2(430.0, 360.0), vec![]), |ui| {
@@ -428,7 +455,7 @@ mod tests {
         let command = click_in_popup(&state, false, "Review copies next");
         assert!(matches!(command, Some(Command::ReviewCopies(token)) if token == origin));
 
-        state.copy_marker = CopyMarker::Reviewing;
+        state.copy_marker = CopyMarker::Reviewing(67);
         assert!(matches!(
             click_in_popup(&state, false, "End copies review"),
             Some(Command::EndCopies)
@@ -686,10 +713,10 @@ mod tests {
     fn click_in_popup(state: &Snapshot, busy: bool, label: &str) -> Option<Command> {
         let mut launcher = Launcher::new();
         let mut opened = false;
-        let marker = if state.copy_marker == CopyMarker::Reviewing {
-            "Reviewing copies ▾"
+        let marker = if matches!(state.copy_marker, CopyMarker::Reviewing(_)) {
+            "Reviewing 67 ▾"
         } else {
-            "Copies ▾"
+            "67 duplicates ▾"
         };
         click_widgets(vec2(430.0, 360.0), &[marker, label], |ui| {
             let viewport = preview(ui, state.current.as_ref().unwrap());
@@ -751,7 +778,7 @@ mod tests {
         let origin_token = origin.token;
         Snapshot {
             page: Page::Review,
-            copy_marker: CopyMarker::Available,
+            copy_marker: CopyMarker::Available(67),
             current: Some(origin),
             copies: Some(CopyPage {
                 origin: origin_token,

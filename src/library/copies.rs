@@ -43,12 +43,12 @@ impl Worker {
         {
             self.copy_review = None;
         }
-        self.state.copy_marker = if self.copy_review.is_some() {
-            CopyMarker::Reviewing
-        } else if group.is_some() {
-            CopyMarker::Available
-        } else {
-            CopyMarker::None
+        self.state.copy_marker = match group {
+            Some(group) if self.copy_review.is_some() => {
+                CopyMarker::Reviewing(self.catalog.peer_count(group)?)
+            }
+            Some(group) => CopyMarker::Available(self.catalog.peer_count(group)?),
+            None => CopyMarker::None,
         };
         if group.is_none()
             || self
