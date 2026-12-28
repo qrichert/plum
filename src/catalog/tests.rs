@@ -633,6 +633,63 @@ fn sort_order_is_stable_and_saved() {
 }
 
 #[test]
+fn successors_follow_the_same_order_as_the_queue_including_ties_and_missing_dates() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files = [
+        observation(3),
+        observation(2),
+        observation(4),
+        observation(1),
+        observation(5),
+    ];
+    files[0].stamp.size = 4;
+    files[1].stamp.modified = None;
+    files[3].stamp.modified = Some(i64::MIN);
+    files[4].stamp.modified = None;
+    catalog.merge(&files).unwrap();
+    for (sort, order) in [
+        (Sort::Largest, [5, 1, 3, 2, 4]),
+        (Sort::Newest, [1, 3, 4, 2, 5]),
+        (Sort::Path, [4, 2, 1, 3, 5]),
+    ] {
+        let mut next = catalog.next_candidate(sort, None, false).unwrap();
+        for id in order {
+            let current = next.unwrap();
+            assert_eq!(current.id, id, "{sort:?}");
+            next = catalog.pending_after(current, sort, None).unwrap();
+        }
+        assert!(next.is_none());
+    }
+}
+
+#[test]
+fn successor_lookup_seeks_the_ordered_index() {
+    let dir = Fixture::new();
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
+        let mut query = catalog
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", sort.after()))
+            .unwrap();
+        let values = vec![1; query.parameter_count()];
+        let plan = query
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        println!("{plan:?}");
+        assert!(
+            plan[0].contains("SEARCH eligible") && plan[0].contains(",id)>"),
+            "{plan:?}"
+        );
+        assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")));
+    }
+}
+
+#[test]
 #[ignore = "Measures a large catalog separately from the fast suite."]
 fn large_index_uses_ordered_lookups() {
     use std::time::Instant;

@@ -9,7 +9,7 @@ use crate::review::Decision;
 use crate::scan::{self, Source, Status};
 
 pub(super) struct CopyReview {
-    group: CopyGroup,
+    pub(super) group: CopyGroup,
     after: i64,
     through: i64,
 }

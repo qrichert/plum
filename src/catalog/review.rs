@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 
 use super::{Catalog, Rejection, Result};
 use crate::identity::{decode, encode};
@@ -178,6 +178,56 @@ impl Catalog {
         }
     }
 
+    /// Use the outgoing skip number even when a re-skip moved the
+    /// file beyond this pass. New arrivals always precede skips.
+    pub fn pending_after(
+        &self,
+        item: Token,
+        sort: Sort,
+        pass: Option<i64>,
+    ) -> Result<Option<Token>> {
+        let id = if let (Mark::Skipped(sequence), Some(limit)) = (item.mark, pass) {
+            self.db
+                .query_row(
+                    "SELECT id FROM eligible WHERE mark>0 AND mark>?1 AND mark<=?2
+                     AND NOT EXISTS (SELECT 1 FROM eligible WHERE mark=0)
+                     ORDER BY mark LIMIT 1",
+                    params![sequence, limit],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            self.next_fresh_after(sort, item.id)?
+        };
+        match id {
+            Some(id) => self.current(id),
+            None => Ok(None),
+        }
+    }
+
+    fn next_fresh_after(&self, sort: Sort, id: i64) -> Result<Option<i64>> {
+        // PERF: Bind each component. A tuple subquery only seeks
+        // the first column, which for dates is just a missing flag.
+        let sql = format!("SELECT {} FROM eligible WHERE id=?1", sort.key());
+        let key = self
+            .db
+            .prepare_cached(&sql)?
+            .query_row([id], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect::<rusqlite::Result<Vec<Value>>>()
+            })
+            .optional()?;
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .prepare_cached(&sort.after())?
+            .query_row(params_from_iter(key), |row| row.get(0))
+            .optional()?)
+    }
+
     pub fn current(&self, id: i64) -> Result<Option<Token>> {
         Ok(self
             .db
@@ -302,15 +352,28 @@ pub fn format_size(size: u64) -> String {
 
 impl Sort {
     pub(super) fn next_fresh(self) -> String {
-        let order = match self {
-            Self::Largest => "size DESC,id",
-            Self::Newest => "modified DESC,id",
-            Self::Path => "path,id",
-        };
+        let order = self.key();
         format!(
             "SELECT id FROM eligible WHERE mark=0 AND (NOT ?1 OR visited=0)
             ORDER BY {order} LIMIT 1"
         )
+    }
+
+    pub(super) fn after(self) -> String {
+        let key = self.key();
+        let values = if self == Self::Newest { "?,?,?" } else { "?,?" };
+        format!(
+            "SELECT id FROM eligible WHERE mark=0 AND ({key}) > ({values})
+             ORDER BY {key} LIMIT 1"
+        )
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Largest => "size_order,id",
+            Self::Newest => "undated,date_order,id",
+            Self::Path => "path,id",
+        }
     }
 }
 

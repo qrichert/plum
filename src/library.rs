@@ -658,6 +658,7 @@ impl Worker {
                 if let Some(token) = target {
                     self.catalog.decide(token, decision)?;
                     self.state.current = None;
+                    self.continue_after(token)?;
                 }
             }
             Action::Undo => {
@@ -675,6 +676,29 @@ impl Worker {
             Action::Next => self.browse(true)?,
             Action::Previous => self.browse(false)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn continue_after(&mut self, token: Token) -> Result<()> {
+        let anchor = self
+            .copy_review
+            .as_ref()
+            .map_or(token, |review| review.group.origin);
+        if self.advance_copy()? {
+            return Ok(());
+        }
+        // A bypassed file is still pending, even if already visited.
+        // Leave the preview empty at the end so the snapshot wraps
+        // to the first pending file.
+        while let Some(next) = self
+            .catalog
+            .pending_after(anchor, self.state.sort, self.pass)?
+        {
+            if let Some(file) = self.catalog.verify(next)? {
+                return self.present(next, &file);
+            }
+            self.withdraw_offline_sources()?;
         }
         Ok(())
     }

@@ -5,10 +5,18 @@ CREATE TEMP TABLE eligible (
     modified INTEGER,
     path BLOB NOT NULL,
     mark INTEGER NOT NULL,
-    visited INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX largest ON eligible(size DESC, id) WHERE mark = 0;
-CREATE INDEX newest ON eligible(modified DESC, id) WHERE mark = 0;
+    visited INTEGER NOT NULL DEFAULT 0,
+    -- PERF: Ascending keys let SQLite seek a whole tuple, including
+    -- the ID tie-breaker. Bitwise inversion reverses every signed
+    -- timestamp exactly, even the smallest one. Undated files go last.
+    size_order INTEGER AS (-size),
+    undated INTEGER AS (modified IS NULL),
+    date_order INTEGER AS (coalesce(~modified, 0))
+-- PERF: An alias for SQLite's rowid would exclude the ID from
+-- tuple seeks and force a scan through ties.
+) WITHOUT ROWID;
+CREATE INDEX largest ON eligible(size_order, id) WHERE mark = 0;
+CREATE INDEX newest ON eligible(undated, date_order, id) WHERE mark = 0;
 CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0;
 CREATE INDEX deferred ON eligible(mark) WHERE mark > 0;
 

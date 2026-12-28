@@ -605,6 +605,112 @@ fn browsing_forward_preserves_bypassed_files() {
 }
 
 #[test]
+fn keeping_after_browsing_continues_forward_then_wraps_to_pending_files() {
+    let dir = Fixture::new();
+    let files: Vec<_> = (1..=6)
+        .map(|number| media(&dir, &format!("{number}.jpg"), 7 - number).path)
+        .collect();
+    let mut worker = start_review(&dir);
+    assert_eq!(worker.state.sort, Sort::Largest);
+    assert_eq!(path(&worker), files[0]);
+    for next in &files[1..4] {
+        act(&mut worker, Action::Next);
+        assert_eq!(path(&worker), next);
+    }
+    assert_eq!(worker.state.remaining, 6);
+    assert!(worker.state.undo.is_none());
+
+    let fourth = worker.state.current.as_ref().unwrap().token;
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), files[4]);
+    let kept = worker.state.undo.unwrap();
+    assert_eq!(kept.id, fourth.id);
+    assert_eq!(kept.decision(), Some(Decision::Keep));
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), files[5]);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), files[0]);
+    assert_eq!(worker.state.remaining, 3);
+}
+
+#[test]
+fn kept_video_is_only_in_correction_history_and_stays_out_of_the_reopened_queue() {
+    let dir = Fixture::new();
+    let first = media(&dir, "first.mp4", 3);
+    let kept = media(&dir, "kept.mp4", 2);
+    let last = media(&dir, "last.mp4", 1);
+    let mut worker = start_review(&dir);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), kept.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.state.kept, 1);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), kept.path);
+    assert_eq!(
+        worker.state.current.as_ref().unwrap().token.decision(),
+        Some(Decision::Keep)
+    );
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), last.path);
+    drop(worker);
+
+    let mut worker = open(&dir);
+    if !kept.reliable {
+        assert_eq!(worker.state.remaining, 3);
+        return;
+    }
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(path(&worker), first.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), last.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), first.path);
+    decide(&mut worker, Decision::Keep);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.remaining, 0);
+}
+
+#[test]
+fn deciding_after_going_back_offers_the_visited_undecided_successor() {
+    for decision in [Decision::Delete, Decision::Skip] {
+        let dir = Fixture::new();
+        media(&dir, "first.jpg", 3);
+        let second = media(&dir, "second.jpg", 2);
+        let third = media(&dir, "third.jpg", 1);
+        let mut worker = start_review(&dir);
+        act(&mut worker, Action::Next);
+        act(&mut worker, Action::Next);
+        assert_eq!(path(&worker), third.path);
+        act(&mut worker, Action::Previous);
+        assert_eq!(path(&worker), second.path);
+
+        decide(&mut worker, decision);
+        assert_eq!(path(&worker), third.path, "{decision:?}");
+    }
+}
+
+#[test]
+fn browsing_skipped_files_preserves_their_skip_positions_and_undo() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    let first_skip = worker.state.undo.unwrap();
+    let second = worker.state.current.as_ref().unwrap().token;
+    decide(&mut worker, Decision::Skip);
+    let second_skip = worker.state.undo.unwrap();
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, first_skip);
+    act(&mut worker, Action::Next);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, second_skip);
+    act(&mut worker, Action::Previous);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, first_skip);
+    assert_eq!(worker.state.undo, Some(second_skip));
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, second);
+}
+
+#[test]
 fn skipped_pass_stops_after_reskipping_and_new_files_take_priority() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
@@ -663,6 +769,8 @@ fn restart_retains_rejections_skip_order_and_undo() {
 fn refreshing_respects_new_exclusions_while_preserving_the_other_file() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
+    // Pin the smallest file so deciding it wraps to the new largest.
+    act(&mut worker, Action::Next);
     let hidden = dir.0.join("private");
     fs::create_dir(&hidden).unwrap();
     fs::write(hidden.join("x.jpg"), [0; 20]).unwrap();
@@ -1084,6 +1192,25 @@ fn a_copy_detour_preserves_the_queue_and_allows_undo_and_correction() {
             .enabled
     );
     assert_eq!(fs::read(copy).unwrap(), [0; 4]);
+}
+
+#[test]
+fn a_copy_detour_after_browsing_returns_to_the_ordinary_successor() {
+    let dir = Fixture::new();
+    drop(with_unchecked_copy(&dir));
+    let bypassed = media(&dir, "main/bypassed.jpg", 5);
+    let mut worker = open(&dir);
+    finish_hashing(&mut worker);
+    assert_eq!(path(&worker), bypassed.path);
+    act(&mut worker, Action::Next);
+    assert!(path(&worker).ends_with("main/origin.jpg"));
+    let origin = worker.state.current.as_ref().unwrap().token;
+
+    worker.handle(Command::ReviewCopies(origin)).unwrap();
+    decide(&mut worker, Decision::Keep);
+    assert!(path(&worker).ends_with("other/copy.jpg"));
+    decide(&mut worker, Decision::Delete);
+    assert!(path(&worker).ends_with("main/next.jpg"));
 }
 
 #[test]
