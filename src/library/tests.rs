@@ -719,7 +719,7 @@ fn browsing_forward_preserves_bypassed_files() {
 }
 
 #[test]
-fn filters_keep_a_matching_preview_and_reset_only_on_reopen() {
+fn filters_keep_a_matching_preview_and_survive_reopening() {
     let dir = Fixture::new();
     let video = media(&dir, "movie.mp4", 3);
     let mut worker = review(&dir);
@@ -744,8 +744,8 @@ fn filters_keep_a_matching_preview_and_reset_only_on_reopen() {
     drop(worker);
 
     let reopened = open(&dir);
-    assert_eq!(reopened.state.filters, ReviewFilters::default());
-    assert_eq!(reopened.state.remaining, 3);
+    assert_eq!(reopened.state.filters, videos);
+    assert_eq!(reopened.state.remaining, 1);
     assert_eq!(reopened.state.sort, Sort::Path);
 }
 
@@ -1136,6 +1136,164 @@ fn random_never_readmits_a_reskip_to_the_current_pass() {
     act(&mut worker, Action::Random);
     assert_eq!(path(&worker), remaining);
     assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
+fn resume_restores_the_same_video_before_scanning_and_after_switching_tabs() {
+    let dir = Fixture::new();
+    let video = media(&dir, "movie.mp4", 2);
+    if !video.reliable {
+        return;
+    }
+    media(&dir, "other.mp4", 5);
+    let mut worker = start_review(&dir);
+    act(&mut worker, Action::Next);
+    let token = worker.state.current.as_ref().unwrap().token;
+    assert_eq!(path(&worker), video.path);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker
+        .handle(Command::Shutdown(Some((token, 12.5))))
+        .unwrap();
+    drop(worker);
+
+    media(&dir, "largest.mp4", 7);
+    let mut worker = Worker::new(Catalog::open(&dir.database()).unwrap()).unwrap();
+    assert!(worker.state.scanning);
+    assert_eq!(worker.state.page, Page::Kept);
+    assert!(worker.state.preview().is_none());
+    assert_eq!(worker.state.resume, Some((token, 12.5)));
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), video.path);
+    finish(&mut worker);
+    assert_eq!(path(&worker), video.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), dir.0.join("other.mp4"));
+}
+
+#[test]
+fn resume_discards_a_replaced_or_missing_preview_and_its_position() {
+    for replacement in [true, false] {
+        let dir = Fixture::new();
+        let video = media(&dir, "movie.mp4", 2);
+        media(&dir, "other.mp4", 5);
+        let mut worker = start_review(&dir);
+        act(&mut worker, Action::Next);
+        let token = worker.state.current.as_ref().unwrap().token;
+        worker
+            .handle(Command::Shutdown(Some((token, 11.0))))
+            .unwrap();
+        drop(worker);
+        fs::remove_file(video.path).unwrap();
+        if replacement {
+            media(&dir, "movie.mp4", 3);
+        }
+        let worker = open(&dir);
+        assert_eq!(path(&worker), dir.0.join("other.mp4"));
+        assert!(worker.state.resume.is_none());
+    }
+}
+
+#[test]
+fn resume_never_reopens_a_kept_correction_or_a_filtered_preview() {
+    for kept in [false, true] {
+        let dir = Fixture::new();
+        media(&dir, "other.mp4", 4);
+        let mut worker = review(&dir);
+        let token = worker.state.current.as_ref().unwrap().token;
+        if kept {
+            decide(&mut worker, Decision::Keep);
+            act(&mut worker, Action::Previous);
+        } else {
+            let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
+            worker.handle(Command::Filter(images)).unwrap();
+        }
+        worker
+            .handle(Command::Shutdown(Some((token, 11.0))))
+            .unwrap();
+        drop(worker);
+        let worker = open(&dir);
+        if !kept || Observation::read(path(&worker)).unwrap().reliable {
+            assert_eq!(path(&worker), dir.0.join("two.jpg"));
+        }
+        assert!(worker.state.resume.is_none());
+    }
+}
+
+#[test]
+fn resume_preserves_the_skipped_pass_cutoff() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable {
+        return;
+    }
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::ReviewSkipped);
+    decide(&mut worker, Decision::Skip);
+    let current = path(&worker).to_owned();
+    worker.handle(Command::Shutdown(None)).unwrap();
+    drop(worker);
+    let mut worker = open(&dir);
+    assert_eq!(path(&worker), current);
+    decide(&mut worker, Decision::Keep);
+    assert!(worker.state.current.is_none());
+    assert_eq!(worker.state.skipped, 1);
+}
+
+#[test]
+fn resume_opens_rejected_without_restoring_selection_or_inspection() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Delete);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    if worker.state.selection.selected > 0 {
+        worker.handle(Command::Inspect).unwrap();
+        finish_inspection(&mut worker);
+    }
+    worker.handle(Command::Shutdown(None)).unwrap();
+    drop(worker);
+    let worker = open(&dir);
+    assert_eq!(worker.state.page, Page::Rejected);
+    assert_eq!(worker.state.selection.selected, 0);
+    assert!(worker.state.inspection.is_none());
+}
+
+#[test]
+fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let outgoing = worker.state.current.as_ref().unwrap().token;
+    let (commands, requests) = mpsc::channel();
+    let (updates, receiver) = mpsc::sync_channel(1);
+    let library = Library {
+        commands,
+        updates: receiver,
+        state: worker.state.clone(),
+        failed: false,
+        busy: true,
+        playback_busy: Arc::new(AtomicBool::new(false)),
+    };
+    library
+        .commands
+        .send(Command::Review(Action::Next, Some(outgoing)))
+        .unwrap();
+    let thread = thread::spawn(move || {
+        worker
+            .run(&requests, &updates, &egui::Context::default())
+            .unwrap();
+    });
+    library.shutdown(Some((outgoing, 42.0)));
+    thread.join().unwrap();
+    let worker = open(&dir);
+    if Observation::read(path(&worker)).unwrap().reliable {
+        assert_eq!(path(&worker), dir.0.join("one.jpg"));
+    }
+    assert!(worker.state.resume.is_none());
 }
 
 #[test]

@@ -140,6 +140,22 @@ impl<'a> Player<'a> {
             .unwrap_or_else(|error| State::Failed(error.to_string()));
     }
 
+    pub fn restore_playhead(&mut self, id: PreviewId, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.playheads.saved.insert(id, seconds);
+        }
+    }
+
+    /// Leaving Review parks the current video in the session cache.
+    /// A preview seek during a drag is never a committed position.
+    pub fn committed_position(&self, id: PreviewId) -> Option<f64> {
+        if self.playheads.current == Some(id) && matches!(self.state, State::Video) {
+            self.seeks.committed(self.number("time-pos"))
+        } else {
+            self.playheads.saved.get(&id).copied()
+        }
+    }
+
     pub fn reset_session(&mut self) {
         self.open(None);
         self.playheads = Playheads::default();

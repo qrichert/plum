@@ -52,21 +52,12 @@ CREATE TEMP VIEW duplicates AS
         AND c.id<>f.id
     );
 
--- Filters live for one connection. Keep the complete scan available
--- for saved files, Undo, and Trash even when Review hides a file.
-CREATE TEMP TABLE review_filters (
-    id INTEGER PRIMARY KEY,
-    kind INTEGER,
-    minimum INTEGER NOT NULL DEFAULT 0,
-    maximum INTEGER,
-    duplicates_only INTEGER NOT NULL DEFAULT 0
-);
-INSERT INTO review_filters(id) VALUES (1);
-
+-- Keep the complete scan available for saved files, Undo and Trash
+-- even when Review hides a file.
 CREATE TEMP VIEW review_queue AS
-    SELECT eligible.* FROM review_filters r CROSS JOIN eligible
+    SELECT eligible.* FROM settings r CROSS JOIN eligible
     WHERE r.id=1 AND (r.kind IS NULL OR eligible.kind=r.kind)
-      AND size>=r.minimum AND (r.maximum IS NULL OR size<=r.maximum)
+      AND size>=coalesce(r.minimum,0) AND (r.maximum IS NULL OR size<=r.maximum)
       AND (NOT r.duplicates_only OR EXISTS (
           SELECT 1 FROM duplicates WHERE id=eligible.id
       ));

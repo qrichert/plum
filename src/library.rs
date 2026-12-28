@@ -77,6 +77,7 @@ pub struct Snapshot {
     pub offset: usize,
     pub has_more: bool,
     pub current: Option<Item>,
+    pub resume: Option<(Token, f64)>,
     pub undo: Option<Token>,
     pub copy_marker: CopyMarker,
     pub copies: Option<CopyPage>,
@@ -166,6 +167,7 @@ pub enum KeptAction {
 }
 
 pub enum Command {
+    Shutdown(Option<(Token, f64)>),
     Show(Page),
     Refresh,
     Sort(Sort),
@@ -247,24 +249,38 @@ impl Library {
 
     /// Only a response to a command can unlock input. A scan update
     /// might already have been in flight when the user made a decision.
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self) -> (bool, Option<(Token, f64)>) {
         let mut changed = false;
+        let mut resume = None;
         loop {
             match self.updates.try_recv() {
-                Ok((state, ack)) => {
+                Ok((mut state, ack)) => {
                     changed |= self.state.preview() != state.preview();
+                    resume = state.resume.take().or(resume);
                     self.state = state;
                     if ack {
                         self.busy = false;
                     }
                 }
-                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Empty) => return (changed, resume),
                 Err(TryRecvError::Disconnected) => {
                     self.failed = true;
                     self.state
                         .error
                         .get_or_insert_with(|| "Library worker stopped.".into());
-                    return changed;
+                    return (changed, resume);
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&self, position: Option<(Token, f64)>) {
+        // A command may still be in flight. Drain the bounded update
+        // channel so the worker can reach the final save and exit.
+        if self.commands.send(Command::Shutdown(position)).is_ok() {
+            while let Ok((state, _)) = self.updates.recv() {
+                if let Some(error) = state.error {
+                    eprintln!("Library error during shutdown: {error}");
                 }
             }
         }
@@ -313,11 +329,13 @@ impl Worker {
     fn new(catalog: Catalog) -> Result<Self> {
         let sort = catalog.sort()?;
         let grid_view = catalog.grid_view()?;
+        let filters = catalog.filters()?;
         let mut worker = Self {
             catalog,
             state: Snapshot {
                 sort,
                 grid_view,
+                filters,
                 ..Snapshot::default()
             },
             scan: None,
@@ -341,13 +359,19 @@ impl Worker {
                 path.display(),
             ));
         }
-        if worker
-            .state
-            .sources
-            .iter()
-            .any(|(s, _)| s.enabled && !s.exclude)
-        {
-            worker.state.page = Page::Review;
+        let sources = worker.catalog.sources()?;
+        worker.state.page = match worker.catalog.saved_tab()?.as_deref() {
+            Some("review") => Page::Review,
+            Some("kept") => Page::Kept,
+            Some("skipped") => Page::Skipped,
+            Some("rejected") => Page::Rejected,
+            None if sources.iter().any(|s| s.enabled && !s.exclude) => Page::Review,
+            _ => Page::Folders,
+        };
+        if let Some(point) = worker.catalog.resume_point(&sources)? {
+            worker.pass = point.pass;
+            worker.present(point.item.token, &point.item.file, VisitKind::Queue)?;
+            worker.state.resume = point.seconds.map(|seconds| (point.item.token, seconds));
         }
         Ok(worker)
     }
@@ -360,6 +384,7 @@ impl Worker {
     ) -> Result<()> {
         self.update_snapshot()?;
         updates.send((self.state.clone(), true))?;
+        self.state.resume = None;
         context.request_repaint();
         let mut last_update = Instant::now();
         let mut pending = false;
@@ -431,6 +456,9 @@ impl Worker {
             };
             let ack = request.is_some();
             if let Some(command) = request {
+                if matches!(command, Command::Shutdown(_)) {
+                    return self.handle(command);
+                }
                 self.state.error = None;
                 if let Err(error) = self.handle(command) {
                     self.state.error = Some(error.to_string());
@@ -464,11 +492,12 @@ impl Worker {
 
     fn handle(&mut self, command: Command) -> Result<()> {
         if matches!(self.state.inspection, Some(Inspection::Moving { .. }))
-            && !matches!(command, Command::StopTrash)
+            && !matches!(command, Command::StopTrash | Command::Shutdown(_))
         {
             return Err("Stop the move before changing the library.".into());
         }
         match command {
+            Command::Shutdown(position) => self.save_session(position)?,
             Command::Show(page) => {
                 self.clear_selections()?;
                 if page == Page::Rejected && self.scan.is_none() {
@@ -556,6 +585,23 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    fn save_session(&self, position: Option<(Token, f64)>) -> Result<()> {
+        let tab = match self.state.page {
+            Page::Review => "review",
+            Page::Folders => "folders",
+            Page::Kept => "kept",
+            Page::Skipped => "skipped",
+            Page::Rejected => "rejected",
+        };
+        let current = self.state.current.as_ref().map(|item| item.token);
+        // A navigation command can finish after the last painted
+        // frame. Never apply the outgoing time to its successor.
+        let seconds = position
+            .filter(|(token, time)| Some(*token) == current && time.is_finite() && *time > 0.0)
+            .map(|(_, time)| time);
+        self.catalog.save_session(tab, current, self.pass, seconds)
     }
 
     fn clear_selections(&mut self) -> Result<()> {

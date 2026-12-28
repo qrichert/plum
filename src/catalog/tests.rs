@@ -392,6 +392,35 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
 }
 
 #[test]
+fn session_migration_preserves_layout_and_sort_and_distinguishes_zero_from_blank() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("fingerprints.sql")).unwrap();
+    db.execute_batch(include_str!("trash.sql")).unwrap();
+    db.execute_batch(include_str!("grid.sql")).unwrap();
+    db.execute_batch("UPDATE settings SET ordering='path',grid_view=1")
+        .unwrap();
+    drop(db);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert!(catalog.grid_view().unwrap());
+    assert_eq!(catalog.sort().unwrap(), Sort::Path);
+    assert_eq!(catalog.saved_tab().unwrap(), None);
+    assert_eq!(catalog.filters().unwrap(), ReviewFilters::default());
+    let filters = ReviewFilters::parse(Some(MediaKind::Image), "0", "7.001", true).unwrap();
+    catalog.set_filters(filters).unwrap();
+    drop(catalog);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(catalog.filters().unwrap(), filters);
+    catalog.set_filters(ReviewFilters::default()).unwrap();
+    drop(catalog);
+    assert_eq!(
+        Catalog::open(&dir.database()).unwrap().filters().unwrap(),
+        ReviewFilters::default()
+    );
+}
+
+#[test]
 fn grid_migration_defaults_to_list_and_preserves_version_three_settings() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();

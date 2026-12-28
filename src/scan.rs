@@ -39,8 +39,9 @@ pub enum Status {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
-    Image,
-    Video,
+    // These values persist in the library's review filters.
+    Image = 0,
+    Video = 1,
 }
 
 #[derive(Debug)]

@@ -4,10 +4,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 
-use super::{Catalog, Rejection, Result, copies::indexed_file};
+use super::{Catalog, IndexedFile, Rejection, Result, copies::indexed_file};
 use crate::identity::{Observation, encode};
 use crate::review::Decision;
-use crate::scan::MediaKind;
+use crate::scan::{self, MediaKind, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {
@@ -138,6 +138,12 @@ pub struct Counts {
     pub rejected: usize,
 }
 
+pub struct ResumePoint {
+    pub item: IndexedFile,
+    pub pass: Option<i64>,
+    pub seconds: Option<f64>,
+}
+
 impl Catalog {
     pub fn sort(&self) -> Result<Sort> {
         let ordering: String =
@@ -178,17 +184,97 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn filters(&self) -> Result<ReviewFilters> {
+        Ok(self.db.query_row(
+            "SELECT kind,minimum,maximum,duplicates_only FROM settings WHERE id=1",
+            [],
+            |row| {
+                let kind = match row.get::<_, Option<i64>>(0)? {
+                    Some(0) => Some(MediaKind::Image),
+                    Some(1) => Some(MediaKind::Video),
+                    None => None,
+                    Some(value) => return Err(rusqlite::Error::IntegralValueOutOfRange(0, value)),
+                };
+                Ok(ReviewFilters {
+                    kind,
+                    minimum: row.get(1)?,
+                    maximum: row.get(2)?,
+                    duplicates_only: row.get(3)?,
+                })
+            },
+        )?)
+    }
+
     pub fn set_filters(&self, filters: ReviewFilters) -> Result<()> {
         self.db.execute(
-            "UPDATE review_filters SET kind=?1,minimum=?2,maximum=?3,duplicates_only=?4 WHERE id=1",
+            "UPDATE settings SET kind=?1,minimum=?2,maximum=?3,duplicates_only=?4 WHERE id=1",
             params![
                 filters.kind.map(|kind| kind as i64),
-                filters.minimum.unwrap_or(0),
+                filters.minimum,
                 filters.maximum,
                 filters.duplicates_only,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn save_session(
+        &self,
+        tab: &str,
+        current: Option<Token>,
+        pass: Option<i64>,
+        seconds: Option<f64>,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE settings SET tab=?1,current_file=?2,current_revision=?3,
+             skip_limit=?4,playhead=?5 WHERE id=1",
+            params![
+                tab,
+                current.map(|t| t.id),
+                current.map(|t| t.revision),
+                pass,
+                seconds
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn saved_tab(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT tab FROM settings WHERE id=1", [], |row| row.get(0))?)
+    }
+
+    /// Validate one pending preview before the scan reaches its folder.
+    /// A saved position never grants access to an unchecked source.
+    pub fn resume_point(&self, sources: &[Source]) -> Result<Option<ResumePoint>> {
+        let point = self
+            .db
+            .query_row(
+                "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
+                f.created,f.changed,f.links,f.id,f.revision,f.mark,s.skip_limit,s.playhead
+             FROM settings s JOIN visible_files f
+             ON f.id=s.current_file AND f.revision=s.current_revision
+             WHERE s.id=1 AND f.reliable AND (f.mark=0 OR f.mark BETWEEN 1 AND s.skip_limit)",
+                [],
+                |row| {
+                    Ok(ResumePoint {
+                        item: indexed_file(row)?,
+                        pass: row.get(13)?,
+                        seconds: row.get(14)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(point) = point else { return Ok(None) };
+        let file = &point.item.file;
+        if !scan::can_pin(&file.path, sources)
+            || !Observation::read(&file.path).is_ok_and(|now| now == *file)
+        {
+            return Ok(None);
+        }
+        super::admit(&self.db, point.item.token.id, &file.path)?;
+        Ok(self.matches_filters(point.item.token.id)?.then_some(point))
     }
 
     pub fn matches_filters(&self, id: i64) -> Result<bool> {

@@ -154,6 +154,21 @@ enum Action {
 }
 
 impl eframe::App for PlayerApp<'_> {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Session::Library(library) = &self.review {
+            let position = library.state.current.as_ref().and_then(|item| {
+                let id = PreviewId::Library {
+                    id: item.token.id,
+                    revision: item.token.revision,
+                };
+                self.player
+                    .committed_position(id)
+                    .map(|seconds| (item.token, seconds))
+            });
+            library.shutdown(position);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.launcher.poll();
         let popup = egui::Popup::is_any_open(ui.ctx());
@@ -276,7 +291,17 @@ impl PlayerApp<'_> {
             }
             return Some((bounds, false));
         };
-        if library.poll() {
+        let (changed, resume) = library.poll();
+        if let Some((token, seconds)) = resume {
+            self.player.restore_playhead(
+                PreviewId::Library {
+                    id: token.id,
+                    revision: token.revision,
+                },
+                seconds,
+            );
+        }
+        if changed {
             copies::close(ui.ctx());
             let preview = library_preview(&library.state);
             library.set_playback_busy(preview.is_some());
