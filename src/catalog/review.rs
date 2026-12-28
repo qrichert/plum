@@ -1,7 +1,8 @@
 //! Update decisions, undo history and the current queue atomically.
 
+use std::cmp::Ordering;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 
@@ -14,6 +15,13 @@ use crate::scan::{self, MediaKind, Source};
 pub enum CopyAction {
     KeepCurrent,
     DeleteAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateExport {
+    All,
+    OmitFirst,
+    OmitShallowest,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -457,16 +465,32 @@ impl Catalog {
         let mut statement = self.db.prepare(&query)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let path = decode(row.get(0)?);
-            let line = path
-                .to_str()
-                .ok_or("Cannot export a path that isn’t valid UTF-8.")?;
-            if line.contains(['\n', '\r']) {
-                return Err("Cannot export a path containing a line break.".into());
-            }
-            writeln!(output, "{line}")?;
+            write_path(output, &decode(row.get(0)?))?;
         }
         Ok(())
+    }
+
+    /// Export exact matches without applying Review filters or marks.
+    pub fn export_duplicates(&self, mode: DuplicateExport, output: &mut impl Write) -> Result<()> {
+        // PERF: Walk the digest index and sort just one group of
+        // native paths at a time. Both peers must still be visible.
+        let mut statement = self.db.prepare(
+            "SELECT d.size,d.digest,f.path FROM duplicates d
+             JOIN files f ON f.id=d.id ORDER BY d.size,d.digest",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut previous = None;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key = (row.get::<_, u64>(0)?, row.get::<_, [u8; 32]>(1)?);
+            if previous.is_some_and(|group| group != key) {
+                write_duplicate_group(output, mode, &mut paths)?;
+                paths.clear();
+            }
+            previous = Some(key);
+            paths.push(decode(row.get(2)?));
+        }
+        write_duplicate_group(output, mode, &mut paths)
     }
 
     pub fn saved(&self, decision: Decision, offset: usize, limit: usize) -> Result<Vec<Saved>> {
@@ -923,6 +947,73 @@ pub(super) fn reset_selected_rows(tx: &Connection, expected: usize) -> Result<()
          UPDATE eligible SET mark=0,visited=0 WHERE id IN (SELECT id FROM saved_selection);
          DELETE FROM saved_selection;",
     )?;
+    Ok(())
+}
+
+fn write_duplicate_group(
+    output: &mut impl Write,
+    mode: DuplicateExport,
+    paths: &mut [PathBuf],
+) -> Result<()> {
+    paths.sort_unstable_by(|a, b| natural_path_order(a, b));
+    let omit = match mode {
+        DuplicateExport::All => None,
+        DuplicateExport::OmitFirst => Some(0),
+        // The first minimum breaks ties in natural path order.
+        DuplicateExport::OmitShallowest => {
+            (0..paths.len()).min_by_key(|&i| paths[i].components().count())
+        }
+    };
+    for (index, path) in paths.iter().enumerate() {
+        if Some(index) != omit {
+            write_path(output, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compare full paths in natural order, so `roll2/9` comes before
+/// `roll2/10` and both come before `roll10/1`.
+fn natural_path_order(left: &Path, right: &Path) -> Ordering {
+    let mut left = left.as_os_str().as_encoded_bytes();
+    let mut right = right.as_os_str().as_encoded_bytes();
+    while let ([a, rest_a @ ..], [b, rest_b @ ..]) = (left, right) {
+        let order = if a.is_ascii_digit() && b.is_ascii_digit() {
+            take_number(&mut left).cmp(&take_number(&mut right))
+        } else {
+            left = rest_a;
+            right = rest_b;
+            a.cmp(b)
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Compare numbers without parsing or overflowing. Significant
+/// length comes first, then digits, then fewer leading zeros.
+fn take_number<'a>(input: &mut &'a [u8]) -> (usize, &'a [u8], usize) {
+    let length = input
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let (digits, rest) = input.split_at(length);
+    *input = rest;
+    let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
+    let value = &digits[zeros..];
+    (value.len(), value, length)
+}
+
+fn write_path(output: &mut impl Write, path: &Path) -> Result<()> {
+    let line = path
+        .to_str()
+        .ok_or("Cannot export a path that isn’t valid UTF-8.")?;
+    if line.contains(['\n', '\r']) {
+        return Err("Cannot export a path containing a line break.".into());
+    }
+    writeln!(output, "{line}")?;
     Ok(())
 }
 

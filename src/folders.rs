@@ -5,10 +5,11 @@ use eframe::egui::{
     TextWrapMode, Ui, UiBuilder, vec2,
 };
 
-use crate::catalog::{HashSpeed, Saved, Sort};
+use crate::catalog::{DuplicateExport, HashSpeed, Saved, Sort};
 use crate::desktop::{BORDER, CANVAS, LibraryUi, SECONDARY, SURFACE};
 use crate::external::Launcher;
-use crate::library::{Command, Inspection, PAGE_SIZE, Page, SavedAction, Snapshot};
+use crate::library::{Command, Inspection, PAGE_SIZE, Page, PathExport, SavedAction, Snapshot};
+use crate::review::Decision;
 use crate::scan::{Source, Status};
 
 mod filters;
@@ -409,6 +410,11 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                     totals,
                     &format!("{} extra {files}", totals.extra_files),
                 );
+                if let Some(mode) =
+                    duplicate_export_menu(ui, !busy && !state.scanning && totals.extra_files > 0)
+                {
+                    *command = save_paths(PathExport::Duplicates(mode));
+                }
             }
             if progress.waiting > 0 {
                 ui.add(
@@ -429,6 +435,64 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 );
             }
         });
+}
+
+fn duplicate_export_menu(ui: &mut Ui, enabled: bool) -> Option<DuplicateExport> {
+    let mut choice = None;
+    crate::menu_button(ui, enabled, "Export duplicates…", |ui| {
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).min(282.0));
+        ui.add(
+            egui::Label::new(
+                "One full path per line, including offline and unchecked folders. Marks stay unchanged.",
+            )
+            .wrap(),
+        );
+        ui.separator();
+        if ui.button("All duplicate paths").clicked() {
+            choice = Some(DuplicateExport::All);
+            ui.close();
+        }
+        ui.separator();
+        ui.weak("Leave one path out of each group");
+        for (mode, label, hint) in [
+            (
+                DuplicateExport::OmitFirst,
+                "Omit the first path in natural order",
+                "Compare full paths, including folders. Sort 2 before 10.",
+            ),
+            (
+                DuplicateExport::OmitShallowest,
+                "Omit the shallowest path",
+                "Prefer the fewest folders. Break ties by full path in natural order.",
+            ),
+        ] {
+            if ui.button(label).on_hover_text(hint).clicked() {
+                choice = Some(mode);
+                ui.close();
+            }
+        }
+    });
+    choice
+}
+
+fn save_paths(source: PathExport) -> Option<Command> {
+    let name = match source {
+        PathExport::Saved(Decision::Keep) => "kept.txt",
+        PathExport::Saved(Decision::Skip) => "skipped.txt",
+        PathExport::Saved(Decision::Delete) => "deleted.txt",
+        PathExport::Duplicates(DuplicateExport::All) => "duplicates.txt",
+        PathExport::Duplicates(_) => "extra-copies.txt",
+    };
+    let title = match source {
+        PathExport::Saved(_) => "Export all paths in this tab",
+        PathExport::Duplicates(_) => "Export duplicate paths",
+    };
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Plain text", &["txt"])
+        .set_file_name(name)
+        .save_file()
+        .map(|path| Command::ExportPaths(source, path))
 }
 
 fn hash_progress(ui: &mut Ui, progress: &crate::library::HashProgress) {
@@ -774,20 +838,13 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
                 .on_hover_text("Save all paths in this tab, one per line")
                 .clicked()
             {
-                let name = match state.page {
-                    Page::Kept => "kept.txt",
-                    Page::Skipped => "skipped.txt",
-                    Page::Rejected => "deleted.txt",
+                let decision = match state.page {
+                    Page::Kept => Decision::Keep,
+                    Page::Skipped => Decision::Skip,
+                    Page::Rejected => Decision::Delete,
                     Page::Review | Page::Folders => unreachable!(),
                 };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export all paths in this tab")
-                    .add_filter("Plain text", &["txt"])
-                    .set_file_name(name)
-                    .save_file()
-                {
-                    *command = Some(Command::ExportPaths(state.page, path));
-                }
+                *command = save_paths(PathExport::Saved(decision));
             }
             ui.label(
                 RichText::new(format!(
@@ -1023,7 +1080,6 @@ mod tests {
     use super::*;
     use crate::catalog::{Catalog, ReviewFilters, Selection};
     use crate::identity::Observation;
-    use crate::review::Decision;
     use crate::scan::MediaKind;
     use crate::test_support::{Fixture, click_widgets};
 
@@ -1432,6 +1488,23 @@ mod tests {
             click(&state, false, "Resume"),
             Some(Command::HashPause(false))
         ));
+    }
+
+    #[test]
+    fn duplicate_export_offers_all_paths_or_one_of_two_omission_rules() {
+        for (label, mode) in [
+            ("All duplicate paths", DuplicateExport::All),
+            (
+                "Omit the first path in natural order",
+                DuplicateExport::OmitFirst,
+            ),
+            ("Omit the shallowest path", DuplicateExport::OmitShallowest),
+        ] {
+            let choice = click_widgets(vec2(430.0, 360.0), &["Export duplicates…", label], |ui| {
+                duplicate_export_menu(ui, true)
+            });
+            assert_eq!(choice, Some(mode));
+        }
     }
 
     #[test]

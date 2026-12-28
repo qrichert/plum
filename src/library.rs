@@ -15,8 +15,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, CopyAction, DuplicateTotals, HashSpeed, LibraryProgress, Result, ReviewFilters, Saved,
-    Selection, Sort, Token, Totals, Warnings,
+    Catalog, CopyAction, DuplicateExport, DuplicateTotals, HashSpeed, LibraryProgress, Result,
+    ReviewFilters, Saved, Selection, Sort, Token, Totals, Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -200,13 +200,19 @@ pub enum SavedAction {
     ReturnSelected,
 }
 
+#[derive(Clone, Copy)]
+pub enum PathExport {
+    Saved(Decision),
+    Duplicates(DuplicateExport),
+}
+
 pub enum Command {
     Shutdown(Option<(Token, f64)>, Option<f64>),
     Show(Page),
     Refresh,
     Sort(Sort),
     GridView(bool),
-    ExportPaths(Page, PathBuf),
+    ExportPaths(PathExport, PathBuf),
     Sound(bool),
     Filter(ReviewFilters),
     Add {
@@ -603,7 +609,7 @@ impl Worker {
                 }
             }
             Command::Offset(offset) => self.state.offset = offset,
-            Command::ExportPaths(page, path) => self.export_paths(page, &path)?,
+            Command::ExportPaths(source, path) => self.export_paths(source, &path)?,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Saved(action) => self.saved_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
@@ -651,16 +657,16 @@ impl Worker {
         Ok(())
     }
 
-    fn export_paths(&self, page: Page, path: &Path) -> Result<()> {
-        if self.state.page != page || self.state.scanning || self.state.inspection.is_some() {
-            return Err("Return to the saved tab after scanning to export its paths.".into());
-        }
-        let decision = match page {
-            Page::Kept => Decision::Keep,
-            Page::Skipped => Decision::Skip,
-            Page::Rejected => Decision::Delete,
-            _ => return Err("Choose Kept, Skipped or Deleted to export paths.".into()),
+    fn export_paths(&self, source: PathExport, path: &Path) -> Result<()> {
+        let page = match source {
+            PathExport::Saved(Decision::Keep) => Page::Kept,
+            PathExport::Saved(Decision::Skip) => Page::Skipped,
+            PathExport::Saved(Decision::Delete) => Page::Rejected,
+            PathExport::Duplicates(_) => Page::Folders,
         };
+        if self.state.page != page || self.state.scanning || self.state.inspection.is_some() {
+            return Err("Return to the requested tab after scanning to export paths.".into());
+        }
         if !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
@@ -673,7 +679,12 @@ impl Worker {
         let file = fs::File::create_new(&temporary)?;
         let save = || -> Result<()> {
             let mut writer = BufWriter::new(file);
-            self.catalog.export_paths(decision, &mut writer)?;
+            match source {
+                PathExport::Saved(decision) => self.catalog.export_paths(decision, &mut writer)?,
+                PathExport::Duplicates(mode) => {
+                    self.catalog.export_duplicates(mode, &mut writer)?;
+                }
+            }
             writer.flush()?;
             drop(writer);
             fs::rename(&temporary, path)?;

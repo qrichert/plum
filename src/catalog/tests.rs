@@ -74,6 +74,146 @@ fn duplicate_totals_group_full_hashes_by_size_and_count_distinct_objects() {
 }
 
 #[test]
+fn duplicate_export_compares_numbers_in_folders_and_filenames() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    let names = [
+        "1.jpg",
+        "2.jpg",
+        "02.jpg",
+        "10.jpg",
+        "11.jpg",
+        "99999999999999999999999999999.jpg",
+        "100000000000000000000000000000.jpg",
+    ];
+    let mut expected = Vec::new();
+    for folder in ["roll2", "roll10"] {
+        for name in names {
+            let mut file = observation(expected.len() as u64 + 1);
+            file.relative = Path::new("trip").join(folder).join(name);
+            file.path = Path::new("/drive").join(&file.relative);
+            file.stamp.size = 10;
+            expected.push(file.path.display().to_string());
+            catalog.merge(&[file]).unwrap();
+        }
+    }
+    catalog
+        .db
+        .execute("UPDATE files SET digest=zeroblob(32)", [])
+        .unwrap();
+    for mode in [DuplicateExport::OmitFirst, DuplicateExport::OmitShallowest] {
+        let mut output = Vec::new();
+        catalog.export_duplicates(mode, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            expected[1..].join("\n") + "\n"
+        );
+    }
+}
+
+#[test]
+fn duplicate_exports_use_visible_full_matches_in_group_order_for_every_strategy() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    let entries = [
+        ("b-large-b.jpg", 20, Some(2), "drive A"),
+        ("zz-unchecked.jpg", 10, Some(2), "another drive"),
+        ("a-second-b.jpg", 10, Some(8), "drive A"),
+        ("private/hidden.jpg", 10, Some(5), "drive A"),
+        ("y-shallow.jpg", 10, Some(2), "drive A"),
+        ("b-large-a.jpg", 20, Some(2), "drive A"),
+        ("sample-a.jpg", 10, None, "drive A"),
+        ("u/deep.jpg", 10, Some(2), "drive A"),
+        ("singleton.jpg", 10, Some(5), "drive A"),
+        ("a-second-a.jpg", 10, Some(8), "drive A"),
+        ("z-offline.jpg", 10, Some(2), "drive B"),
+        ("sample-b.jpg", 10, None, "drive A"),
+        ("00-missing.jpg", 10, Some(2), "drive A"),
+    ];
+    let files: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (name, size, _, volume))| {
+            let mut file = observation(index as u64 + 1);
+            let suffix: PathBuf = name.split('/').collect();
+            file.relative = Path::new("trip").join(suffix);
+            file.path = Path::new("/drive").join(&file.relative);
+            file.volume = (*volume).to_owned();
+            file.stamp.size = *size;
+            file
+        })
+        .collect();
+    catalog.merge(&files).unwrap();
+    for (id, (_, _, digest, _)) in (1..).zip(entries) {
+        let job = catalog.pending_file(id).unwrap().unwrap();
+        let fingerprint = Fingerprint {
+            sample: [42; 16],
+            digest: digest.map(|byte| [byte; 32]),
+        };
+        assert_eq!(
+            catalog.record_fingerprint(&job, &fingerprint).unwrap(),
+            HashUpdate::Recorded
+        );
+    }
+    for (id, decision) in [
+        (1, Decision::Skip),
+        (3, Decision::Delete),
+        (5, Decision::Keep),
+    ] {
+        let token = catalog.current(id).unwrap().unwrap();
+        catalog.change(token, Some(decision)).unwrap();
+    }
+    let unchecked = catalog
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.volume == "another drive")
+        .unwrap();
+    catalog.toggle(unchecked.id, false).unwrap();
+    let excluded = Path::new("trip").join("private");
+    catalog
+        .db
+        .execute(
+            "INSERT INTO sources(volume,relative,path,enabled,exclude) VALUES('drive A',?1,?2,1,1)",
+            params![
+                encode(&excluded),
+                encode(&Path::new("/drive").join(&excluded))
+            ],
+        )
+        .unwrap();
+    load_folder_rules(&catalog.db).unwrap();
+    catalog
+        .db
+        .execute_batch(
+            "DELETE FROM eligible WHERE id IN (2,11,13);
+             UPDATE files SET missing=1 WHERE id=13;",
+        )
+        .unwrap();
+
+    let decisions = || [1, 3, 5].map(|id| catalog.current(id).unwrap().unwrap());
+    let before = decisions();
+    let undo = catalog.undo_target().unwrap();
+    for (strategy, order) in [
+        (DuplicateExport::All, &[8, 5, 11, 2, 10, 3, 6, 1][..]),
+        (DuplicateExport::OmitFirst, &[5, 11, 2, 3, 1][..]),
+        (DuplicateExport::OmitShallowest, &[8, 11, 2, 3, 1][..]),
+    ] {
+        let mut output = Vec::new();
+        catalog.export_duplicates(strategy, &mut output).unwrap();
+        let expected: Vec<_> = order
+            .iter()
+            .map(|&id| files[id - 1].path.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            expected.join("\n") + "\n"
+        );
+    }
+    assert_eq!(decisions(), before);
+    assert_eq!(catalog.undo_target().unwrap(), undo);
+}
+
+#[test]
 fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
     let dir = Fixture::new();
     let excluded = dir.0.join("private");

@@ -2115,6 +2115,28 @@ fn saved_select_only_replaces_selection_across_pages_without_losing_it_on_stale_
 }
 
 #[test]
+fn duplicate_path_export_includes_unchecked_copies_and_rejects_stale_requests() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    let destination = dir.0.join("copies.txt");
+    let export = || {
+        Command::ExportPaths(
+            PathExport::Duplicates(DuplicateExport::OmitFirst),
+            destination.clone(),
+        )
+    };
+    assert!(worker.handle(export()).is_err());
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    finish_hashing(&mut worker);
+    worker.handle(export()).unwrap();
+    let expected = format!("{}\n", dir.0.join("other/copy.jpg").display());
+    assert_eq!(fs::read_to_string(&destination).unwrap(), expected);
+    worker.handle(Command::Refresh).unwrap();
+    assert!(worker.handle(export()).is_err());
+    assert_eq!(fs::read_to_string(destination).unwrap(), expected);
+}
+
+#[test]
 fn saved_path_export_uses_the_whole_tab_order_despite_a_selection() {
     for (page, decision) in [
         (Page::Kept, Decision::Keep),
@@ -2198,7 +2220,10 @@ fn saved_path_export_uses_the_whole_tab_order_despite_a_selection() {
 
         let destination = dir.0.join("paths.txt");
         worker
-            .handle(Command::ExportPaths(page, destination.clone()))
+            .handle(Command::ExportPaths(
+                PathExport::Saved(decision),
+                destination.clone(),
+            ))
             .unwrap();
         let exported = fs::read_to_string(destination).unwrap();
         let expected = expected
@@ -2218,12 +2243,12 @@ fn saved_path_export_rejects_stale_pages_scanning_and_inspection() {
     decide(&mut worker, Decision::Delete);
     decide(&mut worker, Decision::Keep);
     let destination = dir.0.join("paths.txt");
-    let export = |page| Command::ExportPaths(page, destination.clone());
-    assert!(worker.handle(export(Page::Review)).is_err());
+    let export = |decision| Command::ExportPaths(PathExport::Saved(decision), destination.clone());
+    assert!(worker.handle(export(Decision::Keep)).is_err());
     worker.handle(Command::Show(Page::Kept)).unwrap();
-    assert!(worker.handle(export(Page::Skipped)).is_err());
+    assert!(worker.handle(export(Decision::Skip)).is_err());
     worker.handle(Command::Refresh).unwrap();
-    assert!(worker.handle(export(Page::Kept)).is_err());
+    assert!(worker.handle(export(Decision::Keep)).is_err());
     finish(&mut worker);
     if reliable {
         worker.handle(Command::Show(Page::Rejected)).unwrap();
@@ -2231,9 +2256,9 @@ fn saved_path_export_rejects_stale_pages_scanning_and_inspection() {
             .handle(Command::Select(Selection::All, true))
             .unwrap();
         worker.handle(Command::Inspect).unwrap();
-        assert!(worker.handle(export(Page::Rejected)).is_err());
+        assert!(worker.handle(export(Decision::Delete)).is_err());
         finish_inspection(&mut worker);
-        assert!(worker.handle(export(Page::Rejected)).is_err());
+        assert!(worker.handle(export(Decision::Delete)).is_err());
     }
     assert!(!destination.exists());
 }
@@ -2255,7 +2280,10 @@ fn saved_path_export_preserves_an_existing_file_if_a_path_cannot_be_written() {
     fs::write(&destination, b"previous export\n").unwrap();
     assert!(
         worker
-            .handle(Command::ExportPaths(Page::Kept, destination.clone()))
+            .handle(Command::ExportPaths(
+                PathExport::Saved(Decision::Keep),
+                destination.clone()
+            ))
             .is_err()
     );
     assert_eq!(fs::read(destination).unwrap(), b"previous export\n");
