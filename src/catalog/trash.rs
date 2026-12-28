@@ -43,7 +43,6 @@ pub struct Rejection {
     pub drive: Totals,
     pub folder: Totals,
     pub size: u64,
-    pub selected: bool,
     pub issue: Option<String>,
     pub failure: Option<String>,
     pub copies: Option<CopyCounts>,
@@ -53,9 +52,19 @@ pub struct Rejection {
 pub struct Totals {
     pub count: usize,
     pub bytes: u64,
-    pub selectable: usize,
+    pub eligible: usize,
+    // Keep the Trash confirmation limited to eligible selections.
+    // Unmark also includes the blocked rows.
+    pub blocked: usize,
+    pub blocked_bytes: u64,
     pub selected: usize,
     pub selected_bytes: u64,
+}
+
+impl Totals {
+    pub fn chosen(self) -> usize {
+        self.selected + self.blocked
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +86,7 @@ pub struct Warnings {
 
 impl Catalog {
     /// Group by native parent paths so a folder excludes nested albums.
-    /// Only the current scan can supply selectable files.
+    /// Only the current scan can establish eligibility for Trash.
     pub fn begin_rejections(&mut self) -> Result<()> {
         let sources = self.sources()?;
         let tx = self.db.transaction()?;
@@ -97,7 +106,7 @@ impl Catalog {
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let path = decode(row.get(2)?);
-                let parent = path.parent().ok_or("Rejected file has no parent folder.")?;
+                let parent = path.parent().ok_or("Deleted file has no parent folder.")?;
                 let available = row.get::<_, bool>(5)?;
                 let issue = if !available {
                     Some(if scan::selected(&path, &sources) {
@@ -135,10 +144,8 @@ impl Catalog {
     pub fn select_rejections(&self, target: &Selection, selected: bool) -> Result<()> {
         let (token, path) = match target {
             Selection::All => {
-                self.db.execute(
-                    "UPDATE rejections SET selected=?1 WHERE issue IS NULL",
-                    [selected],
-                )?;
+                self.db
+                    .execute("UPDATE rejections SET selected=?1", [selected])?;
                 return Ok(());
             }
             Selection::File(token, path) | Selection::Folder(token, path) => (token, path),
@@ -151,12 +158,33 @@ impl Catalog {
             _ => "id=?2 AND revision=?3 AND path=?4",
         };
         let changed = self.db.execute(
-            &format!("UPDATE rejections SET selected=?1 WHERE issue IS NULL AND {condition}"),
+            &format!("UPDATE rejections SET selected=?1 WHERE {condition}"),
             params![selected, token.id, token.revision, encode(path)],
         )?;
         if changed == 0 {
             return Err("Selection unavailable. Refresh to check the folder.".into());
         }
+        Ok(())
+    }
+
+    pub fn unmark_selected(&mut self, expected: usize) -> Result<()> {
+        let tx = self.db.transaction()?;
+        // Use the same path and revision checks as Kept and Skipped.
+        tx.execute("DELETE FROM saved_selection", [])?;
+        let count = tx.execute(
+            "INSERT INTO saved_selection(id,revision,path,mark)
+             SELECT id,revision,path,-2 FROM rejections WHERE selected=1",
+            [],
+        )?;
+        if count == 0 || count != expected {
+            return Err("The selection changed. Refresh to try again.".into());
+        }
+        super::review::reset_selected_rows(&tx, expected)?;
+        tx.execute_batch(
+            "DELETE FROM trash_attempts WHERE file IN (SELECT id FROM rejections WHERE selected=1);
+             DELETE FROM rejections WHERE selected=1;",
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -226,7 +254,6 @@ impl Catalog {
                 drive,
                 folder,
                 size: file.stamp.size,
-                selected: issue.is_none() && row.get(15)?,
                 issue,
                 failure: row.get(21)?,
                 copies,
@@ -239,7 +266,7 @@ impl Catalog {
                 },
                 file,
                 available: row.get(13)?,
-                selected: false,
+                selected: row.get(15)?,
                 rejection: Some(rejection),
             });
         }
@@ -437,16 +464,20 @@ pub(super) fn recover(db: &mut Connection) -> Result<Option<PathBuf>> {
 const TOTALS: &str = "SELECT COUNT(*),COALESCE(SUM(size),0),
     COUNT(*) FILTER (WHERE issue IS NULL),
     COUNT(*) FILTER (WHERE selected=1 AND issue IS NULL),
-    COALESCE(SUM(size) FILTER (WHERE selected=1 AND issue IS NULL),0)
+    COALESCE(SUM(size) FILTER (WHERE selected=1 AND issue IS NULL),0),
+    COUNT(*) FILTER (WHERE selected=1 AND issue IS NOT NULL),
+    COALESCE(SUM(size) FILTER (WHERE selected=1 AND issue IS NOT NULL),0)
     FROM rejections";
 
 fn totals(row: &Row<'_>) -> rusqlite::Result<Totals> {
     Ok(Totals {
         count: row.get(0)?,
         bytes: row.get(1)?,
-        selectable: row.get(2)?,
+        eligible: row.get(2)?,
         selected: row.get(3)?,
         selected_bytes: row.get(4)?,
+        blocked: row.get(5)?,
+        blocked_bytes: row.get(6)?,
     })
 }
 

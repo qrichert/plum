@@ -505,23 +505,7 @@ impl Catalog {
             return Err("The selection changed. Refresh to try again.".into());
         }
         let tx = self.db.transaction()?;
-        // A rename can preserve the revision. Validate each original
-        // path while recording one undo action per returned file.
-        let matched = tx.execute(
-            "INSERT INTO actions(file,revision,before_mark,after_mark)
-             SELECT f.id,f.revision,f.mark,0 FROM saved_selection s
-             CROSS JOIN visible_files f ON f.id=s.id AND f.revision=s.revision
-             AND f.path=s.path AND f.mark=s.mark ORDER BY s.id",
-            [],
-        )?;
-        if matched != expected {
-            return Err("The selection changed. Refresh to try again.".into());
-        }
-        tx.execute_batch(
-            "UPDATE files SET mark=0 WHERE id IN (SELECT id FROM saved_selection);
-             UPDATE eligible SET mark=0,visited=0 WHERE id IN (SELECT id FROM saved_selection);
-             DELETE FROM saved_selection;",
-        )?;
+        reset_selected_rows(&tx, expected)?;
         tx.commit()?;
         Ok(())
     }
@@ -863,6 +847,27 @@ impl Sort {
 
 pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM review_queue WHERE mark>0 AND mark<=?1
     AND (NOT ?2 OR visited=0) ORDER BY mark LIMIT 1";
+
+pub(super) fn reset_selected_rows(tx: &Connection, expected: usize) -> Result<()> {
+    // A rename can preserve the revision. Validate each original
+    // path while recording one undo action per returned file.
+    let matched = tx.execute(
+        "INSERT INTO actions(file,revision,before_mark,after_mark)
+         SELECT f.id,f.revision,f.mark,0 FROM saved_selection s
+         CROSS JOIN visible_files f ON f.id=s.id AND f.revision=s.revision
+         AND f.path=s.path AND f.mark=s.mark ORDER BY s.id",
+        [],
+    )?;
+    if matched != expected {
+        return Err("The selection changed. Refresh to try again.".into());
+    }
+    tx.execute_batch(
+        "UPDATE files SET mark=0 WHERE id IN (SELECT id FROM saved_selection);
+         UPDATE eligible SET mark=0,visited=0 WHERE id IN (SELECT id FROM saved_selection);
+         DELETE FROM saved_selection;",
+    )?;
+    Ok(())
+}
 
 // PERF: Use the same partial index predicates for pages and totals.
 fn saved_query(decision: Decision) -> (&'static str, &'static str) {

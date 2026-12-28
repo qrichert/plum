@@ -210,6 +210,7 @@ pub enum Command {
     Reset(Token, PathBuf),
     Saved(SavedAction),
     Select(Selection, bool),
+    UnmarkSelected,
     Inspect,
     PrepareTrash,
     CloseInspection,
@@ -595,6 +596,7 @@ impl Worker {
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Saved(action) => self.saved_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
+            Command::UnmarkSelected => self.unmark_selected()?,
             Command::Inspect => self.inspect(false)?,
             Command::PrepareTrash => self.inspect(true)?,
             Command::CloseInspection => self.close_inspection()?,
@@ -1216,7 +1218,7 @@ impl Snapshot {
             return "No files left matching these filters".into();
         }
         format!(
-            "Review complete   ·   {} kept   ·   {} rejected",
+            "Review complete   ·   {} kept   ·   {} deleted",
             self.kept, self.rejected
         )
     }

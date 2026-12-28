@@ -161,7 +161,7 @@ fn navigation(
             (Page::Folders, "Folders"),
             (Page::Kept, "Kept"),
             (Page::Skipped, "Skipped"),
-            (Page::Rejected, "Rejected"),
+            (Page::Rejected, "Deleted"),
         ] {
             let selected = state.page == page;
             let button = Button::new(label)
@@ -631,7 +631,7 @@ fn saved_files(
         let empty = if state.offset > 0 {
             "No files on this page."
         } else if state.page == Page::Rejected {
-            "No rejected files yet."
+            "No deleted files yet."
         } else if state.page == Page::Skipped {
             "No skipped files yet."
         } else {
@@ -848,10 +848,10 @@ fn saved_actions(
         return;
     }
     let path = row.file.path.display();
-    let (label, name) = if state.page == Page::Skipped {
-        ("Unskip", format!("Unskip {path}"))
-    } else {
-        ("Return to review", format!("Return {path} to review"))
+    let (label, name) = match state.page {
+        Page::Skipped => ("Unskip", format!("Unskip {path}")),
+        Page::Rejected => ("Unmark", format!("Unmark {path}")),
+        _ => ("Return to review", format!("Return {path} to review")),
     };
     let reset = ui
         .add_enabled(!busy, Button::new(label))
@@ -1677,7 +1677,7 @@ mod tests {
                         let label = text.galley.text();
                         if matches!(
                             label,
-                            "Return to review" | "Unskip" | "Select folder…" | "File"
+                            "Return to review" | "Unskip" | "Unmark" | "Select folder…" | "File"
                         ) {
                             labels.push((
                                 label.to_owned(),
@@ -1920,7 +1920,7 @@ mod tests {
         }));
         frame.drop_without_applying_deltas();
         assert!(matches!(
-            click(&state, false, &format!("Return {} to review", path.display())),
+            click(&state, false, &format!("Unmark {}", path.display())),
             Some(Command::Reset(token, saved)) if token == target && saved == path
         ));
     }
@@ -1958,12 +1958,32 @@ mod tests {
     }
 
     #[test]
+    fn mixed_deleted_selection_only_allows_unmarking() {
+        let mut state = rejected_selection();
+        state.selection.count = 2;
+        state.selection.blocked = 1;
+        state.selection.blocked_bytes = 12;
+        for grid_view in [false, true] {
+            state.grid_view = grid_view;
+            assert!(matches!(
+                click(&state, false, "Unmark selected"),
+                Some(Command::UnmarkSelected)
+            ));
+            assert!(click(&state, false, "Inspect selection").is_none());
+            if crate::trash::available() {
+                assert!(click(&state, false, "Move to Trash…").is_none());
+            }
+            assert!(click(&state, true, "Unmark selected").is_none());
+        }
+    }
+
+    #[test]
     fn inspection_returns_focus_to_refresh_when_every_file_was_left_out() {
         let mut state = rejected_selection();
         let context = egui::Context::default();
         context.enable_accesskit();
         state.selection.selected = 0;
-        state.selection.selectable = 0;
+        state.selection.eligible = 0;
         state.selection.selected_bytes = 0;
         state.inspection = Some(Inspection::Ready {
             id: 1,
@@ -2021,7 +2041,7 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("Missing {label}"))
             };
-            let reset = text("Return to review");
+            let reset = text("Unmark");
             assert!(text(&path).right() < reset.left());
             assert!(reset.right() <= size.x);
             frame.drop_without_applying_deltas();
@@ -2326,17 +2346,25 @@ mod tests {
             failed: 1,
         });
         state.rows[0].rejection.as_mut().unwrap().failure = Some("Drive is read-only.".into());
-        let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
-        assert!(command.is_none());
-        assert!(has_text(
-            &frame,
-            "1 moved to Trash · 1 failed · 2 not attempted"
-        ));
-        assert!(has_text(
-            &frame,
-            "Couldn’t move to Trash · Drive is read-only."
-        ));
+        // Fit the action rows and the failure at the end of the file
+        // in the scroll area so both are painted in the same frame.
+        let frame = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(
+                    show_list(ui, &state, false, &mut Launcher::new())
+                        .1
+                        .is_none()
+                );
+            },
+        );
+        let report = has_text(&frame, "1 moved to Trash · 1 failed · 2 not attempted");
+        let failure = has_text(&frame, "Couldn’t move to Trash · Drive is read-only.");
         frame.drop_without_applying_deltas();
+        assert!(report && failure);
     }
 
     fn ready(id: u64) -> Inspection {
@@ -2459,16 +2487,19 @@ mod tests {
         catalog.begin_rejections().unwrap();
         // Model a checked file even on volumes without stable IDs.
         let mut rows = catalog.rejections(0, PAGE_SIZE, false).unwrap();
+        rows[0].selected = true;
         let details = rows[0].rejection.as_mut().unwrap();
         let selection = crate::catalog::Totals {
             count: 1,
             bytes: 42,
-            selectable: 1,
+            eligible: 1,
+            blocked: 0,
+            blocked_bytes: 0,
             selected: 1,
             selected_bytes: 42,
         };
         details.issue = None;
-        details.selected = true;
+
         details.folder = selection;
         details.drive = selection;
         Snapshot {
@@ -2526,18 +2557,16 @@ mod tests {
                     },
                 );
                 let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
-                let rects = [
-                    "Review", "Folders", "Kept", "Skipped", "Rejected", "Refresh",
-                ]
-                .map(|label| {
-                    tree.nodes
-                        .iter()
-                        .find(|(_, node)| node.label() == Some(label))
-                        .unwrap()
-                        .1
-                        .bounds()
-                        .unwrap()
-                });
+                let rects =
+                    ["Review", "Folders", "Kept", "Skipped", "Deleted", "Refresh"].map(|label| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some(label))
+                            .unwrap()
+                            .1
+                            .bounds()
+                            .unwrap()
+                    });
                 frame.drop_without_applying_deltas();
                 rects
             };

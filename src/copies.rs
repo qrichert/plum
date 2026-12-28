@@ -254,11 +254,11 @@ fn confirm_delete_others(
 ) -> Option<Command> {
     let count = prepared.len();
     if count == 0 {
-        ui.heading("No available copies to reject");
+        ui.heading("No available copies to delete");
         ui.label("Current file");
     } else {
         let noun = if count == 1 { "copy" } else { "copies" };
-        ui.heading(format!("Move {count} {noun} to Rejected?"));
+        ui.heading(format!("Mark {count} {noun} for deletion?"));
         ui.label("Keep this file");
     }
     egui::ScrollArea::vertical()
@@ -270,7 +270,7 @@ fn confirm_delete_others(
     ui.add(
         egui::Label::new(
             "Only undecided and skipped matches in checked folders qualify. Kept files and hard links are left alone. \
-             Rejected files stay on disk until moved to Trash.",
+             Deleted files stay on disk until moved to Trash.",
         )
         .wrap(),
     );
@@ -305,7 +305,7 @@ fn copy_row(
     ui.add(egui::Label::new(path.as_str()).wrap());
     let decision = match row.token.decision() {
         Some(Decision::Keep) => "Kept",
-        Some(Decision::Delete) => "Rejected",
+        Some(Decision::Delete) => "Deleted",
         Some(Decision::Skip) => "Skipped",
         None => "Undecided",
     };
@@ -492,11 +492,11 @@ mod tests {
         let origin = state.current.as_ref().unwrap();
         let frame = draw_open_popup(&state);
         for label in [
-            "Move 1 copy to Rejected?",
+            "Mark 1 copy for deletion?",
             "Keep this file",
             origin.path.to_str().unwrap(),
             "Only undecided and skipped matches in checked folders qualify. Kept files and hard links are left alone. \
-             Rejected files stay on disk until moved to Trash.",
+             Deleted files stay on disk until moved to Trash.",
             "Keep this one, delete others",
         ] {
             assert!(frame.shapes.iter().any(|shape| matches!(
@@ -523,7 +523,7 @@ mod tests {
         let frame = draw_open_popup(&state);
         assert!(frame.shapes.iter().any(|shape| matches!(
             &shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "No available copies to reject"
+            egui::Shape::Text(text) if text.galley.text() == "No available copies to delete"
         )));
         assert!(!frame.shapes.iter().any(|shape| matches!(
             &shape.shape,

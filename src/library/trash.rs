@@ -82,9 +82,14 @@ impl Worker {
                 .iter()
                 .any(|row| row.token == *token && row.file.path == *path)
         {
-            return Err("The list of rejected files changed.".into());
+            return Err("The list of deleted files changed.".into());
         }
         self.catalog.select_rejections(target, selected)
+    }
+
+    pub(super) fn unmark_selected(&mut self) -> Result<()> {
+        self.require_selection_page()?;
+        self.catalog.unmark_selected(self.state.selection.chosen())
     }
 
     pub(super) fn inspect(&mut self, direct: bool) -> Result<()> {
@@ -92,7 +97,11 @@ impl Worker {
         if direct && !crate::trash::available() {
             return Err("System Trash is unavailable.".into());
         }
-        let total = self.catalog.rejection_totals()?.selected;
+        let selection = self.catalog.rejection_totals()?;
+        if selection.blocked > 0 {
+            return Err("Deselect files ineligible for Trash before inspecting.".into());
+        }
+        let total = selection.selected;
         if total == 0 {
             return Err("Select files to inspect.".into());
         }
@@ -308,7 +317,7 @@ impl Worker {
             || self.state.scanning
             || self.state.inspection.is_some()
         {
-            return Err("Wait for the scan or return to Rejected to change the selection.".into());
+            return Err("Wait for the scan or return to Deleted to change the selection.".into());
         }
         Ok(())
     }

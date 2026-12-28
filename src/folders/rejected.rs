@@ -91,7 +91,7 @@ pub(super) fn header(
         return inspection_controls(ui, inspection, totals, busy, confirming, changed, command);
     }
 
-    if changed && totals.selected == 0 {
+    if changed && totals.chosen() == 0 {
         refresh.request_focus();
     }
     selection_heading(ui, state);
@@ -99,17 +99,24 @@ pub(super) fn header(
         ui.label("Selection will be available when scanning finishes.");
     } else if totals.count > 0 {
         ui.horizontal_wrapped(|ui| {
-            let all = totals.selected == totals.selectable;
+            let all = totals.chosen() == totals.count;
             if ui
                 .add_enabled(!busy && !all, Button::new("Select all"))
                 .clicked()
             {
                 *command = Some(Command::Select(Selection::All, true));
             }
-            let enabled = !busy && totals.selected > 0;
+            let enabled = !busy && totals.chosen() > 0;
             if ui.add_enabled(enabled, Button::new("Clear")).clicked() {
                 *command = Some(Command::Select(Selection::All, false));
             }
+            if ui
+                .add_enabled(enabled, Button::new("Unmark selected"))
+                .clicked()
+            {
+                *command = Some(Command::UnmarkSelected);
+            }
+            let enabled = enabled && totals.blocked == 0;
             let inspect = ui.add_enabled(enabled, Button::new("Inspect selection"));
             if changed && enabled && !from_direct {
                 inspect.request_focus();
@@ -134,14 +141,30 @@ pub(super) fn header(
 fn selection_heading(ui: &mut Ui, state: &Snapshot) {
     let totals = state.selection;
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Rejected files");
+        ui.heading("Deleted files");
         ui.label(RichText::new("Still on disk").color(SECONDARY));
         if !state.scanning && totals.count > 0 {
-            ui.label(if totals.selected > 0 {
-                selected_size(totals)
+            if totals.blocked > 0 {
+                ui.label(format!(
+                    "{} selected · {}",
+                    totals.chosen(),
+                    format_size(totals.selected_bytes + totals.blocked_bytes)
+                ));
+                ui.label(
+                    RichText::new(format!(
+                        "{} ineligible for Trash · Deselect to inspect or move the rest.",
+                        totals.blocked
+                    ))
+                    .color(WARNING),
+                );
+            } else if totals.selected > 0 {
+                ui.label(selected_size(totals));
             } else {
-                format!("{} of {} selectable", totals.selectable, totals.count)
-            });
+                ui.label(format!(
+                    "{} of {} eligible for Trash",
+                    totals.eligible, totals.count
+                ));
+            }
         }
     });
     if let Some(report) = state.trash_report {
@@ -459,13 +482,10 @@ pub(super) fn group(
             ui.label(title);
             return;
         }
-        let mut all = folder.selected > 0 && folder.selected == folder.selectable;
-        let partial = folder.selected > 0 && !all;
+        let mut all = folder.chosen() == folder.count;
+        let partial = folder.chosen() > 0 && !all;
         let checkbox = ui
-            .add_enabled(
-                !busy && folder.selectable > 0,
-                Checkbox::new(&mut all, title).indeterminate(partial),
-            )
+            .add_enabled(!busy, Checkbox::new(&mut all, title).indeterminate(partial))
             .accessible_name(format!("Select folder {path}"));
         if checkbox.changed() {
             *command = Some(Command::Select(
@@ -491,12 +511,7 @@ pub(super) fn file(
     let path = row.file.path.display().to_string();
     if inspecting {
         ui.label(path);
-    } else if let Some(selected) = super::file_checkbox(
-        ui,
-        &path,
-        details.selected,
-        !busy && details.issue.is_none(),
-    ) {
+    } else if let Some(selected) = super::file_checkbox(ui, &path, row.selected, !busy) {
         *command = Some(Command::Select(
             Selection::File(row.token, row.file.path.clone()),
             selected,

@@ -133,7 +133,7 @@ impl Session {
         };
         let label = match decision {
             Some(Decision::Keep) => "Kept",
-            Some(Decision::Delete) => "Rejected",
+            Some(Decision::Delete) => "Deleted",
             Some(Decision::Skip) => "Skipped",
             None if matches!(self, Self::Library(_)) => "Files stay on disk",
             None => "No files changed",
@@ -540,7 +540,7 @@ impl PlayerApp<'_> {
         let (text, show_skips) = match &self.review {
             Session::Files(review) => (
                 format!(
-                    "{} kept   ·   {} rejected   ·   {} skipped",
+                    "{} kept   ·   {} deleted   ·   {} skipped",
                     review.kept(),
                     review.rejected(),
                     review.skipped()

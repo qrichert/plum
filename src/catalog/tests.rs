@@ -251,15 +251,11 @@ fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     catalog.select_rejections(&folder, true).unwrap();
     let rows = catalog.rejections(1, 3, false).unwrap();
     let second = rows[0].rejection.as_ref().unwrap();
-    assert!(second.selected);
+    assert!(rows[0].selected);
     assert_eq!(second.folder.count, 2);
     assert_eq!(second.folder.bytes, 3);
     assert_eq!(second.drive.bytes, 6);
-    assert!(
-        rows[1..]
-            .iter()
-            .all(|row| !row.rejection.as_ref().unwrap().selected)
-    );
+    assert!(rows[1..].iter().all(|row| !row.selected));
     assert_eq!(catalog.rejection_totals().unwrap().selected_bytes, 3);
     catalog.select_rejections(&folder, false).unwrap();
     assert_eq!(catalog.rejection_totals().unwrap().selected, 0);
@@ -279,7 +275,7 @@ fn paged_rejections_return_the_indexed_observation() {
 }
 
 #[test]
-fn select_all_omits_weak_identity_and_explicitly_visited_unchecked_copies() {
+fn select_all_includes_weak_and_unchecked_files_only_for_unmarking() {
     let dir = Fixture::new();
     let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut weak = observation(2);
@@ -295,13 +291,40 @@ fn select_all_omits_weak_identity_and_explicitly_visited_unchecked_copies() {
     catalog.select_rejections(&Selection::All, true).unwrap();
     let totals = catalog.rejection_totals().unwrap();
     assert_eq!(
-        (totals.count, totals.selectable, totals.selected_bytes),
+        (totals.count, totals.eligible, totals.selected_bytes),
         (3, 1, 1)
+    );
+    assert_eq!((totals.blocked, totals.blocked_bytes), (2, 5));
+    assert!(
+        catalog
+            .rejections(0, 3, false)
+            .unwrap()
+            .iter()
+            .all(|row| row.selected)
     );
     drop(catalog);
     let reopened = Catalog::open(&dir.database()).unwrap();
     assert_eq!(reopened.counts().unwrap().rejected, 3);
     assert_eq!(reopened.rejection_totals().unwrap().selected, 0);
+}
+
+#[test]
+fn bulk_unmark_checks_every_saved_path_before_changing_decisions() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    reject_files(&mut catalog, &[observation(1), observation(2)]);
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let undo = catalog.undo_target().unwrap();
+    catalog
+        .db
+        .execute("UPDATE files SET path=?1 WHERE id=2", [encode(&dir.0)])
+        .unwrap();
+    assert!(catalog.unmark_selected(2).is_err());
+    assert_eq!(catalog.counts().unwrap().rejected, 2);
+    assert_eq!(catalog.undo_target().unwrap(), undo);
+    assert_eq!(catalog.rejection_totals().unwrap().selected, 2);
+    assert_eq!(catalog.saved_selected().unwrap(), 0);
 }
 
 #[test]

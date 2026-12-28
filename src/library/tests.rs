@@ -21,10 +21,7 @@ fn rejected_selection_is_local_to_the_page_and_current_scan() {
     let row = worker.state.rows[0].clone();
     let stale = Selection::File(row.token, dir.0.join("other.jpg"));
     assert!(worker.handle(Command::Select(stale, true)).is_err());
-    if !Observation::read(&row.file.path).unwrap().reliable {
-        assert_eq!(worker.state.selection.selectable, 0);
-        return;
-    }
+    let eligible = usize::from(row.file.reliable);
     worker
         .handle(Command::Select(
             Selection::File(row.token, row.file.path),
@@ -32,7 +29,12 @@ fn rejected_selection_is_local_to_the_page_and_current_scan() {
         ))
         .unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.selection.selected, 1);
+    assert_eq!(worker.state.selection.eligible, eligible);
+    assert_eq!(worker.state.selection.selected, eligible);
+    assert_eq!(worker.state.selection.blocked, 1 - eligible);
+    if eligible == 0 {
+        return;
+    }
     worker.handle(Command::Show(Page::Kept)).unwrap();
     worker.handle(Command::Show(Page::Rejected)).unwrap();
     worker.update_snapshot().unwrap();
@@ -49,6 +51,68 @@ fn rejected_selection_is_local_to_the_page_and_current_scan() {
     finish(&mut worker);
     assert_eq!(worker.state.selection.selected, 0);
     assert_eq!(worker.state.rejected, 1);
+}
+
+#[test]
+fn mixed_deleted_selection_can_be_unmarked_but_not_inspected_or_trashed() {
+    let dir = Fixture::new();
+    let main = dir.0.join("main");
+    let unchecked = dir.0.join("unchecked");
+    fs::create_dir(&main).unwrap();
+    fs::create_dir(&unchecked).unwrap();
+    let available = media(&dir, "main/available.jpg", 2);
+    let unavailable = media(&dir, "unchecked/unavailable.jpg", 1);
+    if !available.reliable {
+        return;
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![main, unchecked.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Delete);
+    let source = worker
+        .state
+        .sources
+        .iter()
+        .find(|(source, _)| source.path == unchecked)
+        .unwrap()
+        .0
+        .id;
+    worker.handle(Command::Toggle(source, false)).unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.selection.eligible, 1);
+    assert_eq!(worker.state.selection.selected, 1);
+    assert_eq!(worker.state.selection.blocked, 1);
+    assert_eq!(worker.state.selection.selected_bytes, 2);
+    assert!(worker.handle(Command::PrepareTrash).is_err());
+    assert!(worker.handle(Command::Inspect).is_err());
+    assert!(worker.state.inspection.is_none());
+
+    worker.handle(Command::UnmarkSelected).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.rows.is_empty());
+    assert_eq!(worker.state.selection.selected, 0);
+    assert_eq!(worker.state.selection.blocked, 0);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), available.path);
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(path(&worker), available.path);
+    assert_eq!(fs::read(available.path).unwrap(), [0; 2]);
+    assert_eq!(fs::read(unavailable.path).unwrap(), [0]);
 }
 
 #[test]
@@ -199,7 +263,7 @@ fn inspection_drops_a_disproved_copy_but_keeps_offline_evidence() {
         .state
         .rows
         .iter()
-        .find_map(|row| row.rejection.as_ref().filter(|r| r.selected))
+        .find_map(|row| row.rejection.as_ref().filter(|_| row.selected))
         .unwrap();
     let copies = selected.copies.unwrap();
     assert_eq!((copies.known, copies.selected, copies.outside), (2, 1, 1));
@@ -292,6 +356,7 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
             .handle(Command::Select(Selection::All, false))
             .is_err()
     );
+    assert!(worker.handle(Command::UnmarkSelected).is_err());
     worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
     worker.update_snapshot().unwrap();
     worker
@@ -360,7 +425,7 @@ fn trash_rechecks_a_replaced_file_and_never_touches_its_new_occupant() {
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.trash_report.unwrap().failed, 1);
-    assert_eq!(worker.state.selection.selectable, 0);
+    assert_eq!(worker.state.selection.eligible, 0);
     assert_eq!(fs::read(first).unwrap(), [1; 2]);
     assert_eq!(fs::read(dir.0.join("renamed.jpg")).unwrap(), [0; 2]);
 }
