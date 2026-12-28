@@ -217,14 +217,28 @@ impl Catalog {
         )?)
     }
 
-    pub fn saved(&self, kept: bool, offset: usize, limit: usize) -> Result<Vec<Saved>> {
-        let mut query = self.db.prepare(
+    /// The Skipped tab includes files outside the filtered queue.
+    pub fn saved_skips(&self) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM files WHERE missing=0 AND mark>0",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn saved(&self, decision: Decision, offset: usize, limit: usize) -> Result<Vec<Saved>> {
+        // PERF: Match the partial index predicates for each order.
+        let selection = match decision {
+            Decision::Keep => "f.mark<0 AND f.mark=-1 ORDER BY f.path,f.id",
+            Decision::Delete => "f.mark<0 AND f.mark=-2 ORDER BY f.path,f.id",
+            Decision::Skip => "f.mark>0 ORDER BY f.mark,f.id",
+        };
+        let mut query = self.db.prepare(&format!(
             "SELECT f.id,f.revision,f.mark,f.path,e.id IS NOT NULL
             FROM files f LEFT JOIN eligible e ON e.id=f.id
-            WHERE f.missing=0 AND f.mark<0 AND f.mark=?1 ORDER BY f.path,f.id LIMIT ?2 OFFSET ?3",
-        )?;
-        let mark = if kept { Mark::Kept } else { Mark::Rejected };
-        let rows = query.query_map(params![mark.value(), limit, offset], |row| {
+            WHERE f.missing=0 AND {selection} LIMIT ?1 OFFSET ?2"
+        ))?;
+        let rows = query.query_map(params![limit, offset], |row| {
             Ok(Saved {
                 token: token(row)?,
                 path: decode(row.get(3)?),

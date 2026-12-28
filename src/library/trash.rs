@@ -56,7 +56,7 @@ impl Worker {
     }
 
     pub(super) fn return_to_review(&mut self, token: Token, path: &Path) -> Result<()> {
-        if !matches!(self.state.page, Page::Rejected | Page::Kept)
+        if !matches!(self.state.page, Page::Rejected | Page::Kept | Page::Skipped)
             || !self
                 .state
                 .rows

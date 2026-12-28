@@ -235,7 +235,10 @@ fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
     let catalog = Catalog::open(&dir.database()).unwrap();
     assert_eq!(catalog.interrupted_trash, Some(item.file.path));
     assert_eq!(catalog.counts().unwrap().rejected, 1);
-    assert_eq!(catalog.saved(false, 0, 1).unwrap()[0].token.id, 2);
+    assert_eq!(
+        catalog.saved(Decision::Delete, 0, 1).unwrap()[0].token.id,
+        2
+    );
 }
 
 #[test]
@@ -533,7 +536,7 @@ fn actions_survive_reopening_and_offline_sources() {
 
     let mut reopened = Catalog::open(&dir.database()).unwrap();
     assert!(reopened.undo_target().unwrap().is_none());
-    assert!(!reopened.saved(true, 0, 1).unwrap()[0].available);
+    assert!(!reopened.saved(Decision::Keep, 0, 1).unwrap()[0].available);
     reopened.merge(&observations).unwrap();
     assert!(
         reopened
@@ -613,7 +616,7 @@ fn rename_preserves_only_a_confirmed_move() {
     catalog.begin_scan().unwrap();
     catalog.merge(&[Observation::read(&new).unwrap()]).unwrap();
     if reliable {
-        let saved = catalog.saved(true, 0, 1).unwrap();
+        let saved = catalog.saved(Decision::Keep, 0, 1).unwrap();
         assert_eq!(saved[0].path, new);
         assert!(saved[0].available);
         assert_eq!(catalog.counts().unwrap().remaining, 0);
@@ -687,7 +690,7 @@ fn review_filters_leave_saved_availability_and_trash_selection_intact() {
     catalog.change(second, Some(Decision::Keep)).unwrap();
     let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
     catalog.set_filters(images).unwrap();
-    assert!(catalog.saved(true, 0, 1).unwrap()[0].available);
+    assert!(catalog.saved(Decision::Keep, 0, 1).unwrap()[0].available);
     let counts = catalog.counts().unwrap();
     assert_eq!((counts.kept, counts.rejected), (1, 1));
     catalog.begin_rejections().unwrap();

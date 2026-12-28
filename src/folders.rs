@@ -80,9 +80,11 @@ pub fn show(
     panel.spacing_mut().item_spacing.y = 7.0;
     match state.page {
         Page::Folders => folders(&mut panel, state, busy, &mut command),
-        Page::Kept | Page::Rejected => {
+        Page::Kept | Page::Skipped | Page::Rejected => {
             if state.page == Page::Kept {
                 panel.heading("Kept files");
+            } else if state.page == Page::Skipped {
+                panel.heading("Skipped files");
             } else if !rejected::header(
                 &mut panel,
                 state,
@@ -114,6 +116,7 @@ fn navigation(
             (Page::Review, "Review"),
             (Page::Folders, "Folders"),
             (Page::Kept, "Kept"),
+            (Page::Skipped, "Skipped"),
             (Page::Rejected, "Rejected"),
         ] {
             let selected = state.page == page;
@@ -417,7 +420,6 @@ fn saved_files(
     launcher: &mut Launcher,
     command: &mut Option<Command>,
 ) {
-    let rejected = state.page == Page::Rejected;
     if state.offset > 0 || state.has_more {
         ui.horizontal(|ui| {
             if ui
@@ -447,15 +449,17 @@ fn saved_files(
     if state.rows.is_empty() {
         let empty = if state.offset > 0 {
             "No files on this page."
-        } else if rejected {
+        } else if state.page == Page::Rejected {
             "No rejected files yet."
+        } else if state.page == Page::Skipped {
+            "No skipped files yet."
         } else {
             "No kept files yet."
         };
         ui.label(RichText::new(empty).color(SECONDARY));
         return;
     }
-    let scroll = ScrollArea::vertical().id_salt(("saved files", rejected, state.offset));
+    let scroll = ScrollArea::vertical().id_salt(("saved files", state.page, state.offset));
     let inspecting = state.inspection.is_some();
     let scroll = if inspecting {
         scroll.id_salt(("inspection", state.offset))
@@ -571,8 +575,31 @@ mod tests {
     }
 
     #[test]
+    fn skipped_tab_is_accessible_before_the_review_ends() {
+        let mut state = Snapshot {
+            page: Page::Review,
+            remaining: 1,
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            click(&state, false, "Skipped"),
+            Some(Command::Show(Page::Skipped))
+        ));
+        state.page = Page::Skipped;
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(has_text(&frame, "No skipped files yet."));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn filters_are_only_visible_on_the_library_review_page() {
-        for page in [Page::Review, Page::Folders, Page::Kept, Page::Rejected] {
+        for page in [
+            Page::Review,
+            Page::Folders,
+            Page::Kept,
+            Page::Skipped,
+            Page::Rejected,
+        ] {
             let state = Snapshot {
                 page,
                 ..Snapshot::default()
@@ -785,7 +812,7 @@ mod tests {
         }
         let state = Snapshot {
             page: Page::Kept,
-            rows: catalog.saved(true, 0, PAGE_SIZE).unwrap(),
+            rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
         };
         let second = &state.rows[1];
@@ -817,7 +844,7 @@ mod tests {
         catalog.begin_scan().unwrap();
         let state = Snapshot {
             page: Page::Rejected,
-            rows: catalog.saved(false, 0, PAGE_SIZE).unwrap(),
+            rows: catalog.saved(Decision::Delete, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
         };
         let target = state.rows[0].token;

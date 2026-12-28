@@ -981,6 +981,86 @@ fn deciding_after_going_back_offers_the_visited_undecided_successor() {
 }
 
 #[test]
+fn skipped_tab_browses_in_queue_order_without_starting_a_pass() {
+    let dir = Fixture::new();
+    media(&dir, "three.jpg", 3);
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let second = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let current = path(&worker).to_owned();
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rows.len(), 2);
+    assert_eq!(worker.state.rows[0].path, first);
+    assert_eq!(worker.state.rows[1].path, second);
+    let token = worker.state.rows[1].token;
+    assert!(worker.external_file(Page::Skipped, token, &second).is_ok());
+    assert!(worker.handle(Command::Reset(token, first)).is_err());
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.pass, None);
+    assert_eq!(path(&worker), current);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
+fn returning_a_skip_to_review_can_be_undone() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    let skipped = worker.state.rows[0].clone();
+    worker
+        .handle(Command::Reset(skipped.token, skipped.path))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.rows.is_empty());
+    assert_eq!(worker.state.remaining, 2);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    act(&mut worker, Action::Undo);
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rows[0].token, skipped.token);
+}
+
+#[test]
+fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
+    let dir = Fixture::new();
+    for index in 0..=PAGE_SIZE {
+        media(&dir, &format!("{index}.jpg"), index + 1);
+    }
+    let mut worker = start_review(&dir);
+    for _ in 0..=PAGE_SIZE {
+        decide(&mut worker, Decision::Skip);
+    }
+    drop(worker);
+    let mut worker = open(&dir);
+    filter(
+        &mut worker,
+        ReviewFilters::parse(Some(MediaKind::Video), "", "", false).unwrap(),
+    );
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.skipped, 0);
+    assert!(worker.state.has_more);
+    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(!worker.state.has_more);
+    assert_eq!(worker.state.rows.len(), 1);
+    let last = worker.state.rows[0].clone();
+    assert_eq!(last.path, dir.0.join("0.jpg"));
+    worker
+        .handle(Command::Reset(last.token, last.path))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.offset, 0);
+    assert_eq!(worker.state.rows.len(), PAGE_SIZE);
+}
+
+#[test]
 fn browsing_skipped_files_preserves_their_skip_positions_and_undo() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
@@ -1762,7 +1842,11 @@ fn duplicate_filter_wakes_up_when_an_unchecked_peer_finishes_hashing() {
 
     // Only the unchecked peer still needs a digest. Change its mark
     // while the read is in flight so the job token is stale.
-    let saved = worker.catalog.saved(true, 0, 1).unwrap().remove(0);
+    let saved = worker
+        .catalog
+        .saved(Decision::Keep, 0, 1)
+        .unwrap()
+        .remove(0);
     assert!(!saved.available);
     assert!(!worker.hash_step().unwrap());
     worker.catalog.reset(saved.token, &saved.path).unwrap();

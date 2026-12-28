@@ -18,6 +18,7 @@ use crate::catalog::{
 };
 use crate::external;
 use crate::identity::Observation;
+use crate::review::Decision;
 use crate::scan::{self, Batch, Source, Status};
 
 mod copies;
@@ -41,12 +42,13 @@ pub struct Library {
     playback_busy: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Page {
     #[default]
     Folders,
     Review,
     Kept,
+    Skipped,
     Rejected,
 }
 
@@ -541,7 +543,7 @@ impl Worker {
                 .current
                 .as_ref()
                 .is_some_and(|item| item.token == token && item.path == path),
-            Page::Kept | Page::Rejected => self
+            Page::Kept | Page::Skipped | Page::Rejected => self
                 .state
                 .rows
                 .iter()
@@ -672,14 +674,18 @@ impl Worker {
         self.state.undo = self.catalog.undo_target()?;
         if self.state.page == Page::Rejected && !self.state.scanning {
             self.update_rejections()?;
-        } else if matches!(self.state.page, Page::Kept | Page::Rejected) {
-            let kept = self.state.page == Page::Kept;
-            let total = if kept { counts.kept } else { counts.rejected };
+        } else {
+            let (decision, total) = match self.state.page {
+                Page::Kept => (Decision::Keep, counts.kept),
+                Page::Skipped => (Decision::Skip, self.catalog.saved_skips()?),
+                Page::Rejected => (Decision::Delete, counts.rejected),
+                Page::Folders | Page::Review => return Ok(()),
+            };
             self.state.offset = self
                 .state
                 .offset
                 .min(total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
-            self.state.rows = self.catalog.saved(kept, self.state.offset, PAGE_SIZE)?;
+            self.state.rows = self.catalog.saved(decision, self.state.offset, PAGE_SIZE)?;
             self.state.has_more = self.state.offset + PAGE_SIZE < total;
         }
         Ok(())

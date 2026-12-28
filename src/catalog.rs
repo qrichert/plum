@@ -59,6 +59,11 @@ impl Catalog {
                 .into());
             }
         }
+        // PERF: Saved skips include unavailable files outside the
+        // review queue. This index also works with existing catalogs.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS skipped ON files(mark) WHERE missing=0 AND mark>0",
+        )?;
         db.execute_batch(include_str!("catalog/selection.sql"))?;
         let interrupted_trash = trash::recover(&mut db)?;
         Ok(Self {
