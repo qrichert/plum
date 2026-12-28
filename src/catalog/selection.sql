@@ -21,9 +21,14 @@ CREATE TEMP TABLE eligible (
 -- PERF: An alias for SQLite's rowid would exclude the ID from
 -- tuple seeks and force a scan through ties.
 ) WITHOUT ROWID;
-CREATE INDEX largest ON eligible(size_order, id) WHERE mark = 0 OR seen;
-CREATE INDEX newest ON eligible(undated, date_order, id) WHERE mark = 0 OR seen;
-CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0 OR seen;
+-- PERF: Include filter fields after the sort tuple. Rank counts
+-- otherwise fetch a table row for each preceding file on disk.
+CREATE INDEX largest ON eligible(size_order, id, mark, kind, size)
+    WHERE mark = 0 OR seen;
+CREATE INDEX newest ON eligible(undated, date_order, id, mark, kind, size)
+    WHERE mark = 0 OR seen;
+CREATE INDEX by_path ON eligible(path, id, mark, kind, size)
+    WHERE mark = 0 OR seen;
 -- PERF: Cover filtered counts without fetching each pending row.
 -- Keep ID first so size bounds do not displace the ordered indexes.
 CREATE INDEX remaining ON eligible(id,kind,size,mark) WHERE mark = 0;

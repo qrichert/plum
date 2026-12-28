@@ -21,6 +21,7 @@ pub struct Review {
     files: Vec<File>,
     order: Vec<usize>,
     cursor: usize,
+    queue_position: Option<usize>,
     skipped: Vec<usize>,
     kept: usize,
     rejected: usize,
@@ -39,6 +40,7 @@ enum ReviewStep {
 impl Review {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         Self {
+            queue_position: (!paths.is_empty()).then_some(1),
             order: (0..paths.len()).collect(),
             files: paths
                 .into_iter()
@@ -69,19 +71,23 @@ impl Review {
         self.files[*self.order.get(self.cursor)?].decision
     }
 
-    pub const fn next(&mut self) -> bool {
+    pub const fn queue_position(&self) -> Option<usize> {
+        self.queue_position
+    }
+
+    pub fn next(&mut self) -> bool {
         if self.cursor + 1 >= self.order.len() {
             return false;
         }
-        self.cursor += 1;
+        self.move_to(self.cursor + 1);
         true
     }
 
-    pub const fn previous(&mut self) -> bool {
+    pub fn previous(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
-        self.cursor -= 1;
+        self.move_to(self.cursor - 1);
         true
     }
 
@@ -98,7 +104,7 @@ impl Review {
         let (position, _) = candidates
             .nth(fastrand::usize(..count))
             .expect("The offset belongs to the filtered pass");
-        self.cursor = position;
+        self.move_to(position);
         true
     }
 
@@ -117,10 +123,11 @@ impl Review {
         }
         // Browsing may have left undecided files before the cursor.
         // One past the end displays the summary.
-        self.cursor = (self.cursor + 1..self.order.len())
+        let next = (self.cursor + 1..self.order.len())
             .chain(0..self.cursor)
             .find(|&position| self.files[self.order[position]].decision.is_none())
             .unwrap_or(self.order.len());
+        self.move_to(next);
         true
     }
 
@@ -132,8 +139,8 @@ impl Review {
                     previous,
                     skip_position,
                 } => {
-                    self.cursor = cursor;
                     self.replace_decision(self.order[cursor], previous, skip_position);
+                    self.move_to(cursor);
                     return true;
                 }
                 ReviewStep::StartedSkippedPass(order) => {
@@ -178,7 +185,20 @@ impl Review {
         for &index in &self.order {
             self.files[index].decision = None;
         }
-        self.cursor = 0;
+        self.move_to(0);
+    }
+
+    fn move_to(&mut self, cursor: usize) {
+        self.cursor = cursor;
+        // PERF: Only count pending arguments when navigating, never
+        // on every frame of a playing video.
+        self.queue_position = (cursor < self.order.len() && self.current_decision().is_none())
+            .then(|| {
+                1 + self.order[..cursor]
+                    .iter()
+                    .filter(|&&index| self.files[index].decision.is_none())
+                    .count()
+            });
     }
 
     /// Return the former skip position so undo preserves skip order.

@@ -1111,6 +1111,53 @@ fn deciding_after_going_back_offers_the_visited_undecided_successor() {
 }
 
 #[test]
+fn queue_position_counts_only_matching_pending_files_in_the_active_order() {
+    let dir = Fixture::new();
+    media(&dir, "movie.mp4", 3);
+    let mut worker = review(&dir);
+    assert_eq!(worker.state.queue_position, Some(1));
+    act(&mut worker, Action::Next);
+    assert_eq!(worker.state.queue_position, Some(2));
+    filter(
+        &mut worker,
+        ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap(),
+    );
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.remaining, 2);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.queue_position, Some(2));
+    act(&mut worker, Action::Random);
+    assert_eq!(worker.state.queue_position, Some(1));
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.remaining, 1);
+    act(&mut worker, Action::Previous);
+    assert_eq!(worker.state.queue_position, None);
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.remaining, 2);
+}
+
+#[test]
+fn queue_position_tracks_an_active_skipped_pass_without_readmitting_reskips() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.skipped, 1);
+    decide(&mut worker, Decision::Skip);
+    assert!(worker.state.queue_position.is_none());
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(worker.state.queue_position, Some(1));
+    act(&mut worker, Action::Next);
+    assert_eq!(worker.state.queue_position, Some(2));
+    decide(&mut worker, Decision::Skip);
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
 fn random_jump_preserves_the_filtered_queue_and_its_neighbors() {
     let dir = Fixture::new();
     media(&dir, "hidden.mov", 1);

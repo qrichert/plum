@@ -108,6 +108,46 @@ impl Session {
         }
     }
 
+    fn status(&self) -> String {
+        let (decision, position, remaining, skipped) = match self {
+            Self::Files(review) => (
+                review.current_decision(),
+                review.queue_position(),
+                review.remaining(),
+                review.skipped(),
+            ),
+            Self::Library(library) => {
+                let state = &library.state;
+                (
+                    state
+                        .current
+                        .as_ref()
+                        .and_then(|item| item.token.decision()),
+                    state.queue_position,
+                    state.remaining,
+                    state.skipped,
+                )
+            }
+        };
+        let label = match decision {
+            Some(Decision::Keep) => "Kept",
+            Some(Decision::Delete) => "Rejected",
+            Some(Decision::Skip) => "Skipped",
+            None if matches!(self, Self::Library(_)) => "Files stay on disk",
+            None => "No files changed",
+        };
+        let preview = if matches!(self, Self::Files(_)) {
+            "Preview only   ·   "
+        } else {
+            ""
+        };
+        let progress = match position {
+            Some(rank) => format!("{rank} of {remaining}"),
+            None => format!("{remaining} remaining"),
+        };
+        format!("{preview}{label}   ·   {progress}   ·   {skipped} skipped")
+    }
+
     fn apply(&mut self, action: Action) -> bool {
         match self {
             Self::Library(library) => {
@@ -482,34 +522,10 @@ impl PlayerApp<'_> {
                 *action = Some(command);
             }
         }
-        let (current, remaining) = match &self.review {
-            Session::Files(review) => (review.current_decision(), review.remaining()),
-            Session::Library(library) => (
-                library
-                    .state
-                    .current
-                    .as_ref()
-                    .and_then(|item| item.token.decision()),
-                library.state.remaining,
-            ),
-        };
-        let decision = match current {
-            Some(Decision::Keep) => "Kept",
-            Some(Decision::Delete) => "Rejected",
-            Some(Decision::Skip) => "Skipped",
-            None if matches!(self.review, Session::Library(_)) => "Files stay on disk",
-            None => "No files changed",
-        };
-        let status = match self.review {
-            Session::Files(_) => {
-                format!("Preview only   ·   {decision}   ·   {remaining} remaining")
-            }
-            Session::Library(_) => format!("{decision}   ·   {remaining} remaining"),
-        };
         ui.painter().text(
             center + vec2(0.0, 32.0),
             Align2::CENTER_CENTER,
-            status,
+            self.review.status(),
             FontId::proportional(12.0),
             Color32::from_gray(192),
         );
@@ -763,6 +779,26 @@ mod tests {
     use super::*;
     use crate::test_support::click_widgets;
     use egui::{Event, Modifiers};
+
+    #[test]
+    fn temporary_status_uses_pending_rank_and_shows_skips_separately() {
+        let mut session = Session::Files(Review::new(vec![
+            "a.jpg".into(),
+            "b.jpg".into(),
+            "c.jpg".into(),
+        ]));
+        assert!(session.status().contains("1 of 3"));
+        session.apply(Action::Next);
+        assert!(session.status().contains("2 of 3"));
+        session.apply(Action::Decide(Decision::Skip));
+        assert!(session.status().contains("2 of 2"));
+        assert!(session.status().contains("1 skipped"));
+        session.apply(Action::Previous);
+        assert!(!session.status().contains(" of "));
+        session.apply(Action::Undo);
+        assert!(session.status().contains("2 of 3"));
+        assert!(session.status().contains("0 skipped"));
+    }
 
     #[test]
     fn temporary_navigation_and_undo_return_to_the_same_playhead() {

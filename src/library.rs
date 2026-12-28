@@ -68,6 +68,7 @@ pub struct Snapshot {
     pub last_problem: Option<String>,
     pub error: Option<String>,
     pub remaining: usize,
+    pub queue_position: Option<usize>,
     pub skipped: usize,
     pub kept: usize,
     pub kept_selected: usize,
@@ -793,6 +794,15 @@ impl Worker {
         }
         self.update_copies()?;
         let counts = self.catalog.counts()?;
+        self.state.queue_position = match (self.state.page, &self.state.current) {
+            (Page::Review, Some(item)) => self.catalog.queue_position(
+                item.token,
+                self.state.sort,
+                self.pass,
+                counts.remaining,
+            )?,
+            _ => None,
+        };
         self.state.remaining = counts.remaining;
         if let Some(limit) = self.pass {
             self.state.remaining += self.catalog.pass_remaining(limit)?;

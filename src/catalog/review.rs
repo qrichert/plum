@@ -332,6 +332,43 @@ impl Catalog {
         )?)
     }
 
+    /// Rank only pending files. Browsing history also contains
+    /// decisions and explicit copies outside the filtered queue.
+    pub fn queue_position(
+        &self,
+        item: Token,
+        sort: Sort,
+        pass: Option<i64>,
+        fresh: usize,
+    ) -> Result<Option<usize>> {
+        if !self.matches_filters(item.id)? {
+            return Ok(None);
+        }
+        match item.mark {
+            Mark::Fresh => {
+                let Some(key) = self.order_key(sort, item.id)? else {
+                    return Ok(None);
+                };
+                let sql = format!(
+                    "SELECT 1+COUNT(*) FROM review_queue
+                     WHERE mark=0 AND ({}) < ({})",
+                    sort.key(),
+                    sort.placeholders(),
+                );
+                Ok(Some(
+                    self.db
+                        .prepare_cached(&sql)?
+                        .query_row(params_from_iter(key), |row| row.get(0))?,
+                ))
+            }
+            Mark::Skipped(sequence) if pass.is_some_and(|limit| sequence <= limit) => {
+                // Newly discovered undecided files precede the pass.
+                Ok(Some(fresh + self.pass_remaining(sequence)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The Skipped tab includes files outside the filtered queue.
     pub fn saved_skips(&self) -> Result<usize> {
         Ok(self.db.query_row(
@@ -568,19 +605,7 @@ impl Catalog {
     }
 
     fn neighbor(&self, sort: Sort, id: i64, direction: Neighbor) -> Result<Option<Token>> {
-        // PERF: Bind each component. A tuple subquery only seeks
-        // the first column, which for dates is just a missing flag.
-        let sql = format!("SELECT {} FROM eligible WHERE id=?1", sort.key());
-        let key = self
-            .db
-            .prepare_cached(&sql)?
-            .query_row([id], |row| {
-                (0..row.as_ref().column_count())
-                    .map(|i| row.get(i))
-                    .collect::<rusqlite::Result<Vec<Value>>>()
-            })
-            .optional()?;
-        let Some(key) = key else {
+        let Some(key) = self.order_key(sort, id)? else {
             return Ok(None);
         };
         let next = self
@@ -592,6 +617,21 @@ impl Catalog {
             Some(id) => self.current(id),
             None => Ok(None),
         }
+    }
+
+    fn order_key(&self, sort: Sort, id: i64) -> Result<Option<Vec<Value>>> {
+        // PERF: Bind each component. A tuple subquery only seeks
+        // the first column, which for dates is just a missing flag.
+        let sql = format!("SELECT {} FROM eligible WHERE id=?1", sort.key());
+        Ok(self
+            .db
+            .prepare_cached(&sql)?
+            .query_row([id], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect::<rusqlite::Result<Vec<Value>>>()
+            })
+            .optional()?)
     }
 
     pub fn current(&self, id: i64) -> Result<Option<Token>> {
@@ -740,7 +780,7 @@ impl Sort {
 
     pub(super) fn neighbor(self, direction: Neighbor) -> String {
         let key = self.key();
-        let values = if self == Self::Newest { "?,?,?" } else { "?,?" };
+        let values = self.placeholders();
         let (filter, comparison, order) = match direction {
             Neighbor::Pending => ("mark=0", ">", key.to_owned()),
             Neighbor::Next => ("mark=0 OR seen", ">", key.to_owned()),
@@ -754,6 +794,13 @@ impl Sort {
             "SELECT id FROM review_queue WHERE ({filter}) AND ({key}) {comparison} ({values})
              ORDER BY {order} LIMIT 1"
         )
+    }
+
+    const fn placeholders(self) -> &'static str {
+        match self {
+            Self::Newest => "?,?,?",
+            Self::Largest | Self::Path => "?,?",
+        }
     }
 
     const fn key(self) -> &'static str {

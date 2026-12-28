@@ -1148,9 +1148,15 @@ fn successors_follow_the_same_order_as_the_queue_including_ties_and_missing_date
         (Sort::Path, [4, 2, 1, 3, 5]),
     ] {
         let mut next = catalog.next_candidate(sort, None, false).unwrap();
-        for id in order {
+        for (index, id) in order.into_iter().enumerate() {
             let current = next.unwrap();
             assert_eq!(current.id, id, "{sort:?}");
+            assert_eq!(
+                catalog
+                    .queue_position(current, sort, None, order.len())
+                    .unwrap(),
+                Some(index + 1)
+            );
             next = catalog.pending_after(current, sort, None).unwrap();
         }
         assert!(next.is_none());
@@ -1341,6 +1347,26 @@ fn check_filtered_lookups(catalog: &Catalog) {
 }
 
 fn check_middle_neighbors(catalog: &Catalog) {
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let middle = catalog.current(50_000).unwrap().unwrap();
+    assert_eq!(
+        catalog
+            .queue_position(middle, Sort::Largest, None, 100_000)
+            .unwrap(),
+        Some(50_001)
+    );
+    assert_eq!(
+        catalog
+            .queue_position(middle, Sort::Newest, None, 100_000)
+            .unwrap(),
+        Some(50_000)
+    );
+    println!(
+        "Two middle ranks across 100,000 files in {:?}",
+        start.elapsed()
+    );
     for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
         for forward in [true, false] {
             let next = catalog.browse(sort, 50_000, forward).unwrap().unwrap();
