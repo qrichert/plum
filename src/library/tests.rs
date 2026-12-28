@@ -52,6 +52,91 @@ fn rejected_selection_is_local_to_the_page_and_current_scan() {
 }
 
 #[test]
+fn direct_trash_still_requires_a_fresh_confirmation_for_verified_files() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable || !crate::trash::available() {
+        return;
+    }
+    let changed = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    let valid = path(&worker).to_owned();
+    decide(&mut worker, Decision::Delete);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    assert!(worker.handle(Command::PrepareTrash).is_err());
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    fs::write(&changed, b"changed").unwrap();
+    worker.handle(Command::PrepareTrash).unwrap();
+    assert!(worker.handle(Command::MoveToTrash(1)).is_err());
+    finish_inspection(&mut worker);
+    let Some(Inspection::Ready {
+        id,
+        warnings,
+        direct: true,
+    }) = worker.state.inspection
+    else {
+        panic!("Expected a confirmation");
+    };
+    assert_eq!(warnings.excluded, 1);
+    assert_eq!(worker.state.selection.selected, 1);
+    assert_eq!(worker.state.selection.selected_bytes, 1);
+    worker.handle(Command::CloseInspection).unwrap();
+    assert!(worker.handle(Command::MoveToTrash(id)).is_err());
+    assert_eq!(fs::read(&valid).unwrap(), [0]);
+    worker.handle(Command::PrepareTrash).unwrap();
+    finish_inspection(&mut worker);
+    let Some(Inspection::Ready { id: second, .. }) = worker.state.inspection else {
+        unreachable!();
+    };
+    assert!(worker.handle(Command::MoveToTrash(id)).is_err());
+    worker.handle(Command::MoveToTrash(second)).unwrap();
+    let mut moved = Vec::new();
+    worker
+        .trash_step(|file| {
+            moved.push(file.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(moved, vec![valid]);
+    assert_eq!(fs::read(changed).unwrap(), b"changed");
+}
+
+#[test]
+fn inspection_warns_when_the_last_retained_match_disappears_after_scanning() {
+    let dir = Fixture::new();
+    if !media(&dir, "one.jpg", 5).reliable {
+        return;
+    }
+    media(&dir, "two.jpg", 5);
+    media(&dir, "three.jpg", 5);
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    let token = worker.state.current.as_ref().unwrap().token;
+    worker.show_copies(token, CopyDirection::First).unwrap();
+    let others = worker.state.copies.as_ref().unwrap().rows.clone();
+    decide(&mut worker, Decision::Delete);
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker
+        .handle(Command::Select(Selection::All, true))
+        .unwrap();
+    // The failed first candidate must not hide an accessible second
+    // copy. Removing both leaves only stale evidence from the scan.
+    for (index, row) in others.iter().enumerate() {
+        fs::rename(&row.path, dir.0.join(format!("away{index}"))).unwrap();
+        worker.handle(Command::Inspect).unwrap();
+        finish_inspection(&mut worker);
+        let Some(Inspection::Ready { warnings, .. }) = worker.state.inspection else {
+            unreachable!()
+        };
+        assert_eq!(warnings.all_selected, 0);
+        assert_eq!(warnings.unverified, index);
+        worker.handle(Command::CloseInspection).unwrap();
+    }
+}
+
+#[test]
 fn inspection_leaves_out_changed_files_without_touching_either_file() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
@@ -118,6 +203,9 @@ fn inspection_drops_a_disproved_copy_but_keeps_offline_evidence() {
         .unwrap();
     let copies = selected.copies.unwrap();
     assert_eq!((copies.known, copies.selected, copies.outside), (2, 1, 1));
+    assert!(
+        matches!(worker.state.inspection, Some(Inspection::Ready {warnings,..}) if warnings.unverified==1)
+    );
 }
 
 #[test]

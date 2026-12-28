@@ -8,10 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use super::{Inspection, PAGE_SIZE, Page, TrashReport, Worker};
-use crate::catalog::{CheckFailure, IndexedFile, Result, Selection, Token, Totals};
+use crate::catalog::{CheckFailure, IndexedFile, Result, Selection, Token, Totals, Warnings};
 use crate::scan;
 
 pub(super) struct Check {
+    direct: bool,
+    retained: Option<(i64, Warnings)>,
     batches: SyncSender<Vec<IndexedFile>>,
     results: Receiver<(i64, Option<CheckFailure>, bool)>,
 }
@@ -85,8 +87,11 @@ impl Worker {
         self.catalog.select_rejections(target, selected)
     }
 
-    pub(super) fn inspect(&mut self) -> Result<()> {
+    pub(super) fn inspect(&mut self, direct: bool) -> Result<()> {
         self.require_selection_page()?;
+        if direct && !crate::trash::available() {
+            return Err("System Trash is unavailable.".into());
+        }
         let total = self.catalog.rejection_totals()?.selected;
         if total == 0 {
             return Err("Select files to inspect.".into());
@@ -114,7 +119,12 @@ impl Worker {
             self.verifier = Some(start_verifier(job));
         }
         self.state.trash_report = None;
-        self.check = Some(Check { batches, results });
+        self.check = Some(Check {
+            direct,
+            retained: None,
+            batches,
+            results,
+        });
         self.state.inspection = Some(Inspection::Checking { checked: 0, total });
         self.return_offset = self.state.offset;
         self.state.offset = 0;
@@ -122,7 +132,7 @@ impl Worker {
     }
 
     pub(super) fn check_step(&mut self) -> Result<bool> {
-        let Some(check) = &self.check else {
+        let Some(check) = &mut self.check else {
             return Ok(false);
         };
         let (id, issue, last) = match check.results.recv_timeout(Duration::from_millis(10)) {
@@ -130,6 +140,17 @@ impl Worker {
             Err(RecvTimeoutError::Timeout) => return Ok(false),
             Err(RecvTimeoutError::Disconnected) => return Err("Inspection stopped.".into()),
         };
+        if let Some((group, mut warnings)) = check.retained.take() {
+            // One accessible survivor suffices. A failed check leaves
+            // the warning in place until another candidate succeeds.
+            if issue.is_none() {
+                warnings.unverified -= 1;
+                self.check_retained(group + 1, 0, warnings)?;
+            } else {
+                self.check_retained(group, id, warnings)?;
+            }
+            return Ok(true);
+        }
         if let Some(reason) = issue {
             self.catalog.exclude_rejection(id, reason)?;
         }
@@ -145,15 +166,29 @@ impl Worker {
                 self.close_inspection()?;
                 self.state.error = Some("Selection changed. Refresh to try again.".into());
             } else {
-                self.inspection_id += 1;
-                self.state.inspection = Some(Inspection::Ready {
-                    id: self.inspection_id,
-                    warnings: self.catalog.inspect_copies()?,
-                });
-                self.check = None;
+                self.check_retained(0, 0, self.catalog.inspect_copies()?)?;
             }
         }
         Ok(true)
+    }
+
+    fn check_retained(&mut self, group: i64, after: i64, warnings: Warnings) -> Result<()> {
+        let check = self.check.as_mut().ok_or("No inspection in progress.")?;
+        if warnings.unverified > 0
+            && let Some((next, file)) = self.catalog.retained_copy(group, after)?
+        {
+            check.retained = Some((next, warnings));
+            check.batches.send(vec![file])?;
+            return Ok(());
+        }
+        self.inspection_id += 1;
+        self.state.inspection = Some(Inspection::Ready {
+            id: self.inspection_id,
+            warnings,
+            direct: check.direct,
+        });
+        self.check = None;
+        Ok(())
     }
 
     pub(super) fn close_inspection(&mut self) -> Result<()> {

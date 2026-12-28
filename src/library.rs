@@ -92,6 +92,7 @@ pub enum Inspection {
     Ready {
         id: u64,
         warnings: Warnings,
+        direct: bool,
     },
     Moving {
         total: usize,
@@ -172,6 +173,7 @@ pub enum Command {
     Reset(Token, PathBuf),
     Select(Selection, bool),
     Inspect,
+    PrepareTrash,
     CloseInspection,
     MoveToTrash(u64),
     StopTrash,
@@ -509,7 +511,8 @@ impl Worker {
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
-            Command::Inspect => self.inspect()?,
+            Command::Inspect => self.inspect(false)?,
+            Command::PrepareTrash => self.inspect(true)?,
             Command::CloseInspection => self.close_inspection()?,
             Command::MoveToTrash(id) => self.confirm_trash(id)?,
             Command::StopTrash => self.finish_trash()?,

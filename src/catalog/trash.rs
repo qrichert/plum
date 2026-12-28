@@ -70,6 +70,7 @@ pub struct CopyCounts {
 #[derive(Clone, Copy, Debug)]
 pub struct Warnings {
     pub all_selected: usize,
+    pub unverified: usize,
     pub unhashed: usize,
     pub excluded: usize,
 }
@@ -274,17 +275,44 @@ impl Catalog {
         self.db.execute(COUNT_COPIES, [])?;
         Ok(self.db.query_row(
             "SELECT (SELECT COUNT(*) FROM rejection_copies WHERE known>1 AND known=selected),
+             (SELECT COUNT(*) FROM rejection_copies WHERE known>selected),
              COUNT(*) FILTER (WHERE r.issue IS NULL AND f.digest IS NULL),
              COUNT(r.issue) FROM rejections r CROSS JOIN visible_files f ON r.id=f.id WHERE r.selected=1",
             [],
             |row| {
                 Ok(Warnings {
                     all_selected: row.get(0)?,
-                    unhashed: row.get(1)?,
-                    excluded: row.get(2)?,
+                    unverified: row.get(1)?,
+                    unhashed: row.get(2)?,
+                    excluded: row.get(3)?,
                 })
             },
         )?)
+    }
+
+    /// Find a retained name that could establish access to a copy.
+    /// The last scan alone cannot tell whether a drive is still here.
+    pub fn retained_copy(&self, group: i64, after: i64) -> Result<Option<(i64, IndexedFile)>> {
+        // PERF: Seek by group and file ID. Skip groups with no
+        // candidates in checked folders without fetching their paths.
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
+                    f.created,f.changed,f.links,f.id,f.revision,f.mark,g.rowid
+             FROM rejection_copies g CROSS JOIN visible_files f
+             ON f.size=g.size AND f.digest=g.digest
+             LEFT JOIN rejections r ON r.id=f.id
+             WHERE g.rowid>=?1 AND g.known>g.selected+g.outside
+             AND f.digest IS NOT NULL AND f.id>CASE WHEN g.rowid=?1 THEN ?2 ELSE 0 END
+             AND r.selected IS NOT 1 AND r.issue IS NULL
+             AND EXISTS (SELECT 1 FROM eligible WHERE id=f.id)
+             ORDER BY g.rowid,f.id LIMIT 1",
+            )?
+            .query_row(params![group, after], |row| {
+                Ok((row.get(13)?, indexed_file(row)?))
+            })
+            .optional()?)
     }
 
     /// The worker is the sole writer. Commit just this attempt before

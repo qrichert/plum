@@ -42,7 +42,11 @@ pub fn show(
     let mut command = None;
     let confirming = rejected::confirming(ui, state);
     let moving = matches!(state.inspection, Some(Inspection::Moving { .. }));
-    let navigation_busy = busy || confirming || moving;
+    let direct = matches!(
+        state.inspection,
+        Some(Inspection::Ready { direct: true, .. })
+    );
+    let navigation_busy = busy || confirming || moving || direct;
     let header = Frame::new()
         .fill(SURFACE)
         .inner_margin(Margin::symmetric(14, 8))
@@ -54,7 +58,7 @@ pub fn show(
                     command = Some(Command::DismissError);
                 }
             } else if let Some(error) = &launcher.error
-                && show_error(ui, error, confirming || moving)
+                && show_error(ui, error, confirming || moving || direct)
             {
                 launcher.error = None;
             }
@@ -459,42 +463,7 @@ fn saved_files(
     grid: &mut Grid,
     command: &mut Option<Command>,
 ) {
-    let paged = state.offset > 0 || state.has_more;
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!busy, |ui| {
-            let mut tiled = state.grid_view;
-            ui.selectable_value(&mut tiled, false, "List");
-            ui.selectable_value(&mut tiled, true, "Grid");
-            if tiled != state.grid_view {
-                *command = Some(Command::GridView(tiled));
-            }
-        });
-        if !paged {
-            return;
-        }
-        if ui
-            .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
-            .clicked()
-        {
-            *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
-        }
-        if ui
-            .add_enabled(!busy && state.has_more, Button::new("Next"))
-            .clicked()
-        {
-            *command = Some(Command::Offset(state.offset + PAGE_SIZE));
-        }
-        if !state.rows.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "{}–{}",
-                    state.offset + 1,
-                    state.offset + state.rows.len()
-                ))
-                .color(SECONDARY),
-            );
-        }
-    });
+    saved_toolbar(ui, state, busy, command);
     if state.rows.is_empty() {
         let empty = if state.offset > 0 {
             "No files on this page."
@@ -557,6 +526,50 @@ fn saved_files(
                     saved_row(ui, row, state, busy, launcher, None, command);
                 }
             }
+        }
+    });
+}
+
+fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    let paged = state.offset > 0 || state.has_more;
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(
+            state.inspection,
+            Some(Inspection::Ready { direct: true, .. })
+        ) {
+            ui.add_enabled_ui(!busy, |ui| {
+                let mut tiled = state.grid_view;
+                ui.selectable_value(&mut tiled, false, "List");
+                ui.selectable_value(&mut tiled, true, "Grid");
+                if tiled != state.grid_view {
+                    *command = Some(Command::GridView(tiled));
+                }
+            });
+        }
+        if !paged {
+            return;
+        }
+        if ui
+            .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
+            .clicked()
+        {
+            *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
+        }
+        if ui
+            .add_enabled(!busy && state.has_more, Button::new("Next"))
+            .clicked()
+        {
+            *command = Some(Command::Offset(state.offset + PAGE_SIZE));
+        }
+        if !state.rows.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "{}–{}",
+                    state.offset + 1,
+                    state.offset + state.rows.len()
+                ))
+                .color(SECONDARY),
+            );
         }
     });
 }
@@ -630,6 +643,12 @@ fn saved_actions(
     launcher: &mut Launcher,
     command: &mut Option<Command>,
 ) {
+    if matches!(
+        state.inspection,
+        Some(Inspection::Ready { direct: true, .. })
+    ) {
+        return;
+    }
     let path = row.file.path.display();
     let reset = ui
         .add_enabled(!busy, Button::new("Return to review"))
@@ -1178,8 +1197,10 @@ mod tests {
         state.selection.selected_bytes = 0;
         state.inspection = Some(Inspection::Ready {
             id: 1,
+            direct: false,
             warnings: crate::catalog::Warnings {
                 all_selected: 0,
+                unverified: 0,
                 unhashed: 0,
                 excluded: 1,
             },
@@ -1285,6 +1306,135 @@ mod tests {
                 Some(Command::MoveToTrash(37))
             ));
         }
+    }
+
+    #[test]
+    fn direct_trash_starts_preflight_only_for_a_selection_on_supported_systems() {
+        let mut state = rejected_selection();
+        if !crate::trash::available() {
+            let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+            assert!(!has_text(&frame, "Move to Trash…"));
+            assert!(command.is_none());
+            frame.drop_without_applying_deltas();
+            return;
+        }
+        assert!(matches!(
+            click(&state, false, "Move to Trash…"),
+            Some(Command::PrepareTrash)
+        ));
+        state.selection.selected = 0;
+        assert!(click(&state, false, "Move to Trash…").is_none());
+    }
+
+    #[test]
+    fn direct_confirmation_blocks_navigation_and_fits_all_warnings() {
+        if !crate::trash::available() {
+            return;
+        }
+        let mut state = rejected_selection();
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let (frame, _) = draw(&context, &state, Vec::new());
+        let review = node(&frame, "Review");
+        frame.drop_without_applying_deltas();
+
+        state.inspection = Some(direct_ready(12));
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![access(Action::Click, review), key(egui::Key::Enter, true)],
+        );
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, Vec::new());
+        assert!(command.is_none());
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert_eq!(tree.focus, node(&frame, "Cancel"));
+        let window = input(Vec::new()).screen_rect.unwrap();
+        for label in [
+            "Move 1 file to Trash?",
+            "42 B",
+            "All known copies selected in 1 duplicate group.",
+            "No remaining copy verified as available in 2 duplicate groups.",
+            "Awaiting fingerprints · 3",
+            "Left out after verification · 4",
+            "Move to Trash",
+        ] {
+            assert!(
+                frame.shapes.iter().any(|clip| {
+                    matches!(&clip.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                    && window.contains_rect(Rect::from_min_size(text.pos, text.galley.size())))
+                }),
+                "Missing or clipped: {label}"
+            );
+        }
+        let confirm = node(&frame, "Move to Trash");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, confirm)]);
+        assert!(matches!(command, Some(Command::MoveToTrash(12))));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn direct_confirmation_cancel_and_escape_return_to_the_selection() {
+        if !crate::trash::available() {
+            return;
+        }
+        for escape in [false, true] {
+            let mut state = rejected_selection();
+            state.inspection = Some(direct_ready(1));
+            let context = egui::Context::default();
+            context.enable_accesskit();
+            let (frame, command) = draw(&context, &state, Vec::new());
+            assert!(command.is_none());
+            frame.drop_without_applying_deltas();
+            let (frame, _) = draw(&context, &state, Vec::new());
+            let event = if escape {
+                key(egui::Key::Escape, true)
+            } else {
+                access(Action::Click, node(&frame, "Cancel"))
+            };
+            frame.drop_without_applying_deltas();
+            let (frame, command) = draw(&context, &state, vec![event]);
+            assert!(matches!(command, Some(Command::CloseInspection)));
+            frame.drop_without_applying_deltas();
+
+            state.inspection = None;
+            let (frame, command) = draw(&context, &state, Vec::new());
+            assert!(command.is_none());
+            let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+            assert_eq!(tree.focus, node(&frame, "Move to Trash…"));
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn direct_preflight_with_no_verified_files_shows_the_issue_and_back() {
+        let mut state = rejected_selection();
+        state.inspection = Some(Inspection::Ready {
+            id: 1,
+            direct: true,
+            warnings: crate::catalog::Warnings {
+                all_selected: 0,
+                unverified: 0,
+                unhashed: 0,
+                excluded: 1,
+            },
+        });
+        state.selection.selected = 0;
+        state.selection.selected_bytes = 0;
+        state.rows[0].rejection.as_mut().unwrap().issue = Some("File unavailable".into());
+        let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(command.is_none());
+        assert!(has_text(&frame, "File unavailable"));
+        assert!(!has_text(&frame, "Move to Trash"));
+        assert!(!has_text(&frame, "Move to Trash…"));
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
+            click(&state, false, "Back to selection"),
+            Some(Command::CloseInspection)
+        ));
     }
 
     #[test]
@@ -1422,10 +1572,25 @@ mod tests {
     fn ready(id: u64) -> Inspection {
         Inspection::Ready {
             id,
+            direct: false,
             warnings: crate::catalog::Warnings {
                 all_selected: 1,
+                unverified: 0,
                 unhashed: 0,
                 excluded: 0,
+            },
+        }
+    }
+
+    fn direct_ready(id: u64) -> Inspection {
+        Inspection::Ready {
+            id,
+            direct: true,
+            warnings: crate::catalog::Warnings {
+                all_selected: 1,
+                unverified: 2,
+                unhashed: 3,
+                excluded: 4,
             },
         }
     }

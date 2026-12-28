@@ -17,25 +17,21 @@ enum ModalAction {
 
 pub(super) fn confirming(ui: &Ui, state: &Snapshot) -> bool {
     let active = match state.inspection {
-        Some(Inspection::Ready { id, .. })
+        Some(Inspection::Ready { id, direct, .. })
             if state.page == Page::Rejected
                 && state.selection.selected > 0
                 && crate::trash::available() =>
         {
-            Some(id)
+            Some((id, direct))
         }
         _ => None,
     };
     ui.data_mut(|data| {
-        let Some(opened) = data.get_temp::<u64>(Id::unique(CONFIRMATION)) else {
-            return false;
-        };
-        if Some(opened) == active {
-            true
-        } else {
+        let opened = data.get_temp::<u64>(Id::unique(CONFIRMATION));
+        if opened != active.map(|(id, _)| id) {
             data.remove::<u64>(Id::unique(CONFIRMATION));
-            false
         }
+        active.is_some_and(|(id, direct)| direct || opened == Some(id))
     })
 }
 
@@ -63,10 +59,13 @@ pub(super) fn header(
     });
     let inspecting = state.inspection.is_some();
     let id = ui.make_persistent_id("inspecting");
-    let changed = ui.data_mut(|data| {
-        let previous = data.get_temp::<bool>(id).unwrap_or_default();
-        data.insert_temp(id, inspecting);
-        previous != inspecting
+    let (changed, from_direct) = ui.data_mut(|data| {
+        let previous = data.get_temp::<Option<Inspection>>(id).flatten();
+        data.insert_temp(id, state.inspection);
+        (
+            previous.is_some() != inspecting,
+            matches!(previous, Some(Inspection::Ready { direct: true, .. })),
+        )
     });
     let totals = state.selection;
     if let Some(Inspection::Moving {
@@ -95,20 +94,7 @@ pub(super) fn header(
     if changed && totals.selected == 0 {
         refresh.request_focus();
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("Rejected files");
-        ui.label(RichText::new("Still on disk").color(SECONDARY));
-    });
-    if let Some(report) = state.trash_report {
-        let unattempted = report.total - report.moved - report.failed;
-        ui.add(
-            egui::Label::new(format!(
-                "{} moved to Trash · {} failed · {unattempted} not attempted",
-                report.moved, report.failed,
-            ))
-            .wrap(),
-        );
-    }
+    selection_heading(ui, state);
     if state.scanning {
         ui.label("Selection will be available when scanning finishes.");
     } else if totals.count > 0 {
@@ -125,20 +111,49 @@ pub(super) fn header(
                 *command = Some(Command::Select(Selection::All, false));
             }
             let inspect = ui.add_enabled(enabled, Button::new("Inspect selection"));
-            if changed && enabled {
+            if changed && enabled && !from_direct {
                 inspect.request_focus();
             }
             if inspect.clicked() {
                 *command = Some(Command::Inspect);
             }
+            if crate::trash::available() {
+                let trash = ui.add_enabled(enabled, Button::new("Move to Trash…"));
+                if changed && enabled && from_direct {
+                    trash.request_focus();
+                }
+                if fresh_click(ui, &trash) {
+                    *command = Some(Command::PrepareTrash);
+                }
+            }
+        });
+    }
+    true
+}
+
+fn selection_heading(ui: &mut Ui, state: &Snapshot) {
+    let totals = state.selection;
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Rejected files");
+        ui.label(RichText::new("Still on disk").color(SECONDARY));
+        if !state.scanning && totals.count > 0 {
             ui.label(if totals.selected > 0 {
                 selected_size(totals)
             } else {
                 format!("{} of {} selectable", totals.selectable, totals.count)
             });
-        });
+        }
+    });
+    if let Some(report) = state.trash_report {
+        let unattempted = report.total - report.moved - report.failed;
+        ui.add(
+            egui::Label::new(format!(
+                "{} moved to Trash · {} failed · {unattempted} not attempted",
+                report.moved, report.failed,
+            ))
+            .wrap(),
+        );
     }
-    true
 }
 
 fn inspection_controls(
@@ -150,6 +165,31 @@ fn inspection_controls(
     changed: bool,
     command: &mut Option<Command>,
 ) -> bool {
+    if let Inspection::Ready {
+        id,
+        warnings,
+        direct: true,
+    } = inspection
+        && confirming
+    {
+        // SECURITY: Require a fresh confirmation after the first
+        // display of this inspection, including after an ID change.
+        let opening = ui.data_mut(|data| {
+            let key = Id::unique(CONFIRMATION);
+            let opening = data.get_temp::<u64>(key) != Some(id);
+            data.insert_temp(key, id);
+            opening
+        });
+        if let Some(action) = confirmation(ui, id, totals, warnings, busy, opening)
+            && !busy
+        {
+            *command = Some(match action {
+                ModalAction::Cancel => Command::CloseInspection,
+                ModalAction::Move => Command::MoveToTrash(id),
+            });
+        }
+        return true;
+    }
     let checking = matches!(inspection, Inspection::Checking { .. });
     let open = ui
         .horizontal_wrapped(|ui| {
@@ -169,13 +209,20 @@ fn inspection_controls(
             }
             match inspection {
                 Inspection::Checking { checked, total } => {
-                    ui.label(format!("Checking files… {checked} of {total}"));
+                    if checked == total {
+                        ui.label("Checking remaining copies…");
+                    } else {
+                        ui.label(format!("Checking files… {checked} of {total}"));
+                    }
                     None
                 }
-                Inspection::Ready { .. } => {
+                Inspection::Ready { direct, .. } => {
                     ui.heading(selected_size(totals));
                     if !crate::trash::available() {
                         ui.label(RichText::new("System Trash is unavailable.").color(WARNING));
+                        return None;
+                    }
+                    if direct {
                         return None;
                     }
                     Some(ui.add_enabled(
@@ -187,7 +234,7 @@ fn inspection_controls(
             }
         })
         .inner;
-    if let Inspection::Ready { id, warnings } = inspection
+    if let Inspection::Ready { id, warnings, .. } = inspection
         && let Some(open) = open
     {
         // The modal keeps the opener disabled on the closing
@@ -250,7 +297,7 @@ fn confirmation(
                 .wrap(),
             );
             ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
+                let cancel = ui.add_enabled(!busy, Button::new("Cancel"));
                 if opening {
                     cancel.request_focus();
                 }
@@ -328,6 +375,24 @@ pub(super) fn warnings(ui: &mut Ui, warnings: Warnings) {
             ))
             .strong()
             .color(WARNING),
+        );
+    }
+    if warnings.unverified > 0 {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "No remaining copy verified as available in {} duplicate {}.",
+                    warnings.unverified,
+                    if warnings.unverified == 1 {
+                        "group"
+                    } else {
+                        "groups"
+                    }
+                ))
+                .strong()
+                .color(WARNING),
+            )
+            .wrap(),
         );
     }
     if warnings.unhashed > 0 {
