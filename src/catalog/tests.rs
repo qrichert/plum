@@ -408,6 +408,33 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
 }
 
 #[test]
+fn trash_total_migration_never_guesses_why_files_are_missing() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    for migration in [
+        include_str!("schema.sql"),
+        include_str!("fingerprints.sql"),
+        include_str!("trash.sql"),
+        include_str!("grid.sql"),
+        include_str!("session.sql"),
+        include_str!("sound.sql"),
+        include_str!("volume.sql"),
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch(
+        "UPDATE settings SET volume=34.5;
+        INSERT INTO files(volume,relative,path,reliable,size,missing)
+        VALUES('A',X'00',X'00',1,777,1)",
+    )
+    .unwrap();
+    drop(db);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(catalog.trashed_bytes().unwrap(), 0);
+    assert!((catalog.volume().unwrap() - 34.5).abs() < f64::EPSILON);
+}
+
+#[test]
 fn volume_migration_preserves_the_sound_preference() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
@@ -577,6 +604,83 @@ fn trash_recovery_retires_only_the_interrupted_decision() {
 }
 
 #[test]
+fn trash_total_counts_only_success_and_survives_reopening() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(
+        &mut catalog,
+        &[observation(7), observation(8), observation(9)],
+    );
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    assert_eq!(catalog.trashed_bytes().unwrap(), 0);
+    let first = catalog.next_trash().unwrap().unwrap();
+    catalog.trash_succeeded(&first).unwrap();
+    assert!(catalog.trash_succeeded(&first).is_err());
+    let second = catalog.next_trash().unwrap().unwrap();
+    catalog.trash_failed(&second, "unavailable").unwrap();
+    let _interrupted = catalog.next_trash().unwrap().unwrap();
+    drop(catalog);
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(catalog.trashed_bytes().unwrap(), first.file.stamp.size);
+    // A name alone cannot identify a file moved before hashing.
+    catalog.merge(&[first.file]).unwrap();
+    let restored = catalog.pending_file(first.token.id).unwrap().unwrap();
+    let hash = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&restored, &hash).unwrap();
+    assert_eq!(catalog.trashed_bytes().unwrap(), restored.file.stamp.size);
+}
+
+#[test]
+fn trash_total_deducts_a_matching_restore_once_after_full_hashing() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let file = observation(37);
+    reject_files(&mut catalog, std::slice::from_ref(&file));
+    let full = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    let original = catalog.pending_file(1).unwrap().unwrap();
+    catalog.record_fingerprint(&original, &full).unwrap();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let moved = catalog.next_trash().unwrap().unwrap();
+    catalog.trash_succeeded(&moved).unwrap();
+    drop(catalog);
+
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut elsewhere = file.clone();
+    elsewhere.relative.set_extension("jpg");
+    elsewhere.path.set_extension("jpg");
+    let mut other_drive = file.clone();
+    other_drive.volume = "drive B".into();
+    catalog.merge(&[elsewhere, other_drive, file]).unwrap();
+    for id in [2, 3] {
+        let copy = catalog.pending_file(id).unwrap().unwrap();
+        assert!(catalog.record_fingerprint(&copy, &full).unwrap());
+    }
+    assert!(!catalog.record_fingerprint(&original, &full).unwrap());
+    let restored = catalog.pending_file(1).unwrap().unwrap();
+    for digest in [None, Some([3; 32])] {
+        let hash = Fingerprint {
+            sample: full.sample,
+            digest,
+        };
+        assert!(catalog.record_fingerprint(&restored, &hash).unwrap());
+        assert_eq!(catalog.trashed_bytes().unwrap(), 37);
+    }
+    for _ in 0..2 {
+        catalog.invalidate_fingerprint(restored.token).unwrap();
+        assert!(catalog.record_fingerprint(&restored, &full).unwrap());
+        assert_eq!(catalog.trashed_bytes().unwrap(), 0);
+    }
+}
+
+#[test]
 fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -592,6 +696,7 @@ fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
         )
         .unwrap();
     assert!(catalog.trash_succeeded(&item).is_err());
+    assert_eq!(catalog.trashed_bytes().unwrap(), 0);
     drop(catalog);
     let catalog = Catalog::open(&dir.database()).unwrap();
     assert_eq!(catalog.interrupted_trash, Some(item.file.path));

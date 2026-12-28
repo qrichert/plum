@@ -178,7 +178,7 @@ impl Catalog {
             .optional()?)
     }
 
-    pub fn record_fingerprint(&self, job: &IndexedFile, result: &Fingerprint) -> Result<bool> {
+    pub fn record_fingerprint(&mut self, job: &IndexedFile, result: &Fingerprint) -> Result<bool> {
         // This worker is the sole writer. A rename can keep a revision
         // while a decision can change the mark during a long read.
         let Some(current) = self.pending_file(job.token.id)? else {
@@ -187,10 +187,27 @@ impl Catalog {
         if current.token.revision != job.token.revision || current.file != job.file {
             return Ok(false);
         }
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "UPDATE files SET sample=?1,digest=?2 WHERE id=?3",
             params![result.sample, result.digest, job.token.id],
         )?;
+        // A byte-identical replacement at the same location is
+        // indistinguishable from a restore. Consume the receipt so
+        // invalidating and recomputing a hash never debits it twice.
+        if result.digest.is_some()
+            && tx.execute(
+                "DELETE FROM trash_receipts WHERE (volume,relative,size,digest) =
+                 (SELECT volume,relative,size,digest FROM files WHERE id=?1)",
+                [job.token.id],
+            )? == 1
+        {
+            tx.execute(
+                "UPDATE settings SET trashed_bytes=trashed_bytes-?1 WHERE id=1",
+                [job.file.stamp.size],
+            )?;
+        }
+        tx.commit()?;
         Ok(true)
     }
 

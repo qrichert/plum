@@ -287,6 +287,15 @@ fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Comma
                 ).color(SECONDARY)).wrap());
                 ui.add_space(6.0);
             }
+            if let Some(bytes) = state.trashed_bytes {
+                ui.add(egui::Label::new(format!(
+                    "Moved to Trash over time · ≈ {}", crate::catalog::format_size(bytes)
+                )).wrap()).on_hover_text(
+                    "Plum subtracts a move when the same file returns to its original path and the full hashes match. \
+                     Files without a full hash stay in the total. Files in Trash can still use disk space."
+                );
+                ui.add_space(6.0);
+            }
             for exclude in [false, true] {
                 source_group(ui, state, exclude, busy, command);
                 ui.add_space(6.0);
@@ -1148,6 +1157,17 @@ mod tests {
             click(&state, false, "Resume"),
             Some(Command::HashPause(false))
         ));
+    }
+
+    #[test]
+    fn folders_show_the_trash_estimate_even_if_the_library_is_empty() {
+        let state = Snapshot {
+            trashed_bytes: Some(1_200_000),
+            ..Snapshot::default()
+        };
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(has_text(&frame, "Moved to Trash over time · ≈ 1.2 MB"));
+        frame.drop_without_applying_deltas();
     }
 
     #[test]

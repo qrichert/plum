@@ -88,6 +88,7 @@ pub struct Snapshot {
     pub hashing: HashProgress,
     pub duplicate_totals: Option<DuplicateTotals>,
     pub library_progress: Option<LibraryProgress>,
+    pub trashed_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -832,6 +833,9 @@ impl Worker {
             self.state.library_progress = None;
         } else if self.state.library_progress.is_none() {
             self.state.library_progress = Some(self.catalog.library_progress()?);
+        }
+        if self.state.page == Page::Folders {
+            self.state.trashed_bytes = Some(self.catalog.trashed_bytes()?);
         }
         if self.state.page == Page::Rejected && !self.state.scanning {
             self.update_rejections()?;

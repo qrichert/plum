@@ -360,6 +360,14 @@ impl Catalog {
     pub fn trash_succeeded(&mut self, item: &IndexedFile) -> Result<()> {
         let id = item.token.id;
         let tx = self.db.transaction()?;
+        // Preserve the digest before retiring this file. The result,
+        // receipt and total must all roll back together on failure.
+        tx.execute(
+            "INSERT OR IGNORE INTO trash_receipts
+             SELECT volume,relative,size,digest FROM files
+             WHERE id=?1 AND digest IS NOT NULL",
+            [id],
+        )?;
         let target = params![id, item.token.revision, encode(&item.file.path)];
         if tx.execute(
             "DELETE FROM trash_attempts WHERE file=?1 AND revision=?2 AND path=?3 AND error IS NULL",
@@ -371,12 +379,24 @@ impl Catalog {
         )? != 1 {
             return Err("Cannot record the Trash move. Reopen Plum to recover.".into());
         }
+        tx.execute(
+            "UPDATE settings SET trashed_bytes=trashed_bytes+?1 WHERE id=1",
+            [item.file.stamp.size],
+        )?;
         tx.execute("DELETE FROM eligible WHERE id=?1", [id])?;
         tx.execute("DELETE FROM visited_copies WHERE id=?1", [id])?;
         tx.execute("DELETE FROM hash_blocked WHERE id=?1", [id])?;
         tx.execute("DELETE FROM rejections WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn trashed_bytes(&self) -> Result<u64> {
+        Ok(self
+            .db
+            .query_row("SELECT trashed_bytes FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
     }
 
     pub fn close_inspection(&self) -> Result<()> {
