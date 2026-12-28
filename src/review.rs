@@ -56,9 +56,13 @@ impl Review {
     }
 
     pub fn current(&self) -> Option<&Path> {
-        self.order
-            .get(self.cursor)
-            .map(|&index| self.files[index].path.as_path())
+        self.current_index()
+            .map(|index| self.files[index].path.as_path())
+    }
+
+    /// Repeated arguments are distinct even when their paths match.
+    pub fn current_index(&self) -> Option<usize> {
+        self.order.get(self.cursor).copied()
     }
 
     pub fn current_decision(&self) -> Option<Decision> {
@@ -199,6 +203,20 @@ mod tests {
     use std::path::Path;
 
     use super::{Decision, Review};
+
+    #[test]
+    fn duplicate_paths_keep_their_own_identity_through_a_skipped_pass() {
+        let mut review = Review::new(vec!["same.mp4".into(), "same.mp4".into()]);
+        assert_eq!(review.current_index(), Some(0));
+        review.decide(Decision::Keep);
+        assert_eq!(review.current_index(), Some(1));
+        review.decide(Decision::Skip);
+        assert_eq!(review.current_index(), None);
+        review.review_skipped();
+        assert_eq!(review.current_index(), Some(1));
+        review.undo();
+        assert_eq!(review.current_index(), Some(1));
+    }
 
     #[test]
     fn decisions_follow_input_order() {

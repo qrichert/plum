@@ -24,7 +24,7 @@ use eframe::egui::{
 
 use external::{Action as FileAction, Launcher};
 use library::{Command, Library, Page};
-use player::{Playback, Player, State};
+use player::{Playback, Player, PreviewId, State};
 use review::{Decision, Review};
 
 const DETAILS_HEIGHT: f32 = 18.0;
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Session::Files(Review::new(paths))
             };
             let mut player = Player::new(mpv, creation)?;
-            player.open(review.current());
+            player.open(review.preview());
             Ok(Box::new(PlayerApp {
                 review,
                 player,
@@ -85,15 +85,18 @@ enum Session {
 }
 
 impl Session {
-    fn current(&self) -> Option<&Path> {
+    fn preview(&self) -> Option<(PreviewId, &Path)> {
         match self {
-            Self::Files(review) => review.current(),
-            Self::Library(library) => library
-                .state
-                .current
-                .as_ref()
-                .map(|item| item.path.as_path()),
+            Self::Files(review) => Some((
+                PreviewId::Argument(review.current_index()?),
+                review.current()?,
+            )),
+            Self::Library(library) => library_preview(&library.state),
         }
+    }
+
+    fn current(&self) -> Option<&Path> {
+        self.preview().map(|(_, path)| path)
     }
 
     fn can_undo(&self) -> bool {
@@ -127,6 +130,11 @@ impl Session {
             },
         }
     }
+}
+
+fn library_preview(state: &library::Snapshot) -> Option<(PreviewId, &Path)> {
+    let (id, revision, path) = state.preview()?;
+    Some((PreviewId::Library { id, revision }, path))
 }
 
 #[derive(Clone, Copy)]
@@ -219,7 +227,7 @@ impl eframe::App for PlayerApp<'_> {
                         action = Some(Action::External(selected));
                     }
                 }
-                State::WaitingForStart | State::Loading => message(ui, viewport, "Loading…"),
+                State::WaitingForStart(_) | State::Loading(_) => message(ui, viewport, "Loading…"),
                 _ => {}
             }
         } else {
@@ -264,14 +272,9 @@ impl PlayerApp<'_> {
         };
         if library.poll() {
             copies::close(ui.ctx());
-            let state = &library.state;
-            let path = if state.page == Page::Review {
-                state.current.as_ref().map(|item| item.path.as_path())
-            } else {
-                None
-            };
-            library.set_playback_busy(path.is_some());
-            self.player.open(path);
+            let preview = library_preview(&library.state);
+            library.set_playback_busy(preview.is_some());
+            self.player.open(preview);
         }
         if library.failed {
             ui.label(
@@ -284,6 +287,7 @@ impl PlayerApp<'_> {
             if ui.button("Retry").clicked() {
                 // A failed worker may still have owned a file request.
                 self.launcher = Launcher::new();
+                self.player.reset_session();
                 **library = Library::start(ui.ctx().clone());
             }
             return None;
@@ -299,8 +303,10 @@ impl PlayerApp<'_> {
         let changed = match action {
             Action::Playback(command) => {
                 if matches!(self.player.state, State::Video) {
-                    if matches!(command, Playback::Seek(_) | Playback::Jump(_))
-                        && let Session::Library(library) = &self.review
+                    if matches!(
+                        command,
+                        Playback::Seek(_) | Playback::Jump(_) | Playback::Preview(_)
+                    ) && let Session::Library(library) = &self.review
                     {
                         library.set_playback_busy(true);
                     }
@@ -321,7 +327,7 @@ impl PlayerApp<'_> {
             _ => self.review.apply(action),
         };
         if changed {
-            self.player.open(self.review.current());
+            self.player.open(self.review.preview());
         }
         context.request_repaint();
     }
@@ -692,6 +698,19 @@ mod tests {
     use super::*;
     use crate::test_support::click_widgets;
     use egui::{Event, Modifiers};
+
+    #[test]
+    fn temporary_navigation_and_undo_return_to_the_same_playhead() {
+        let mut session = Session::Files(Review::new(vec!["same.mp4".into(), "same.mp4".into()]));
+        let first = session.preview().unwrap().0;
+        assert!(session.apply(Action::Next));
+        assert_ne!(session.preview().unwrap().0, first);
+        assert!(session.apply(Action::Previous));
+        assert_eq!(session.preview().unwrap().0, first);
+        assert!(session.apply(Action::Decide(Decision::Keep)));
+        assert!(session.apply(Action::Undo));
+        assert_eq!(session.preview().unwrap().0, first);
+    }
 
     #[test]
     fn file_menu_offers_both_actions_at_minimum_and_default_widths() {

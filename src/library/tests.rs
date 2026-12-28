@@ -474,6 +474,28 @@ fn new_batches_never_interrupt_a_preview() {
 }
 
 #[test]
+fn playhead_identity_survives_decisions_and_page_changes_but_not_replacement() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let original = crate::library_preview(&worker.state).unwrap().0;
+    decide(&mut worker, Decision::Keep);
+    act(&mut worker, Action::Previous);
+    assert_eq!(crate::library_preview(&worker.state).unwrap().0, original);
+    act(&mut worker, Action::Undo);
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    assert!(crate::library_preview(&worker.state).is_none());
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    assert_eq!(crate::library_preview(&worker.state).unwrap().0, original);
+    let original_path = path(&worker).to_owned();
+    fs::write(&original_path, [1; 15]).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    let (replacement, current_path) = crate::library_preview(&worker.state).unwrap();
+    assert_eq!(current_path, original_path);
+    assert_ne!(replacement, original);
+}
+
+#[test]
 fn replacing_a_preview_invalidates_its_delete() {
     let dir = Fixture::new();
     let mut worker = review(&dir);

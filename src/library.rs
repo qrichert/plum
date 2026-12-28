@@ -839,7 +839,7 @@ impl Worker {
 }
 
 impl Snapshot {
-    fn preview(&self) -> Option<(i64, i64, &std::path::Path)> {
+    pub fn preview(&self) -> Option<(i64, i64, &std::path::Path)> {
         if self.page != Page::Review {
             return None;
         }

@@ -1,5 +1,6 @@
 //! Play a single local file on the window's OpenGL context.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,15 +43,48 @@ pub struct Player<'a> {
     renderer: RenderContext<'a>,
     target: Option<Surface>,
     pub state: State,
-    seeking: bool,
+    playheads: Playheads,
+    seeks: Seeks,
     resume_video: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PreviewId {
+    Library { id: i64, revision: i64 },
+    Argument(usize),
+}
+
+#[derive(Default)]
+struct Playheads {
+    current: Option<PreviewId>,
+    saved: HashMap<PreviewId, f64>,
+}
+
+#[derive(Default)]
+enum Seeks {
+    #[default]
+    Idle,
+    Decoding(Seek),
+    // Only the latest destination matters when the decoder is busy.
+    Queued(Seek),
+    // The pointer still owns the clock after a keyframe arrives.
+    Holding {
+        seconds: f64,
+        origin: Option<f64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seek {
+    Exact(f64),
+    Preview { seconds: f64, origin: Option<f64> },
 }
 
 #[derive(Debug)]
 pub enum State {
     Idle,
-    WaitingForStart,
-    Loading,
+    WaitingForStart(Option<f64>),
+    Loading(Option<f64>),
     Image,
     Video,
     Failed(String),
@@ -62,6 +96,7 @@ pub enum Playback {
     Mute,
     Seek(i32),
     Jump(f64),
+    Preview(f64),
     Volume(f64),
     Speed(f64),
 }
@@ -84,20 +119,29 @@ impl<'a> Player<'a> {
             renderer,
             target: None,
             state: State::Idle,
-            seeking: false,
+            playheads: Playheads::default(),
+            seeks: Seeks::Idle,
             resume_video: false,
         })
     }
 
-    pub fn open(&mut self, path: Option<&Path>) {
+    pub fn open(&mut self, preview: Option<(PreviewId, &Path)>) {
         // Loading pauses mpv. Photos and failed previews must not
         // overwrite the last video's playback state.
-        if let Some(playing) = self.state.playing(self.mpv) {
+        let outgoing = self.state.playing(self.mpv).and_then(|playing| {
             self.resume_video = playing;
-        }
-        self.seeking = false;
-        self.state =
-            State::open(self.mpv, path).unwrap_or_else(|error| State::Failed(error.to_string()));
+            self.seeks.committed(self.number("time-pos"))
+        });
+        let start = self.playheads.switch(preview.map(|(id, _)| id), outgoing);
+        self.seeks = Seeks::Idle;
+        self.state = State::open(self.mpv, preview.map(|(_, path)| path), start)
+            .unwrap_or_else(|error| State::Failed(error.to_string()));
+    }
+
+    pub fn reset_session(&mut self) {
+        self.open(None);
+        self.playheads = Playheads::default();
+        self.resume_video = false;
     }
 
     pub fn draw(&mut self, ui: &egui::Ui, frame: &mut eframe::Frame, rect: Rect) {
@@ -107,7 +151,7 @@ impl<'a> Player<'a> {
     }
 
     pub const fn loading_or_seeking(&self) -> bool {
-        self.state.loading_or_seeking(self.seeking)
+        self.state.loading_or_seeking(self.seeks.busy())
     }
 
     pub fn control(&mut self, action: Playback) -> libmpv2::Result<()> {
@@ -119,9 +163,39 @@ impl<'a> Player<'a> {
                 self.mpv.set_property("volume", volume)?;
                 self.mpv.set_property("mute", false)
             }
-            Playback::Seek(seconds) => self.seek(f64::from(seconds), "relative+exact"),
-            Playback::Jump(percent) => self.seek(percent, "absolute-percent+exact"),
+            Playback::Seek(seconds) => {
+                let position = self.seeks.target().map_or_else(
+                    || self.mpv.get_property("time-pos"),
+                    |seek| Ok(seek.seconds()),
+                )?;
+                let target = (position + f64::from(seconds)).max(0.0);
+                self.seek(Seek::Exact(
+                    self.number("duration")
+                        .map_or(target, |end| target.min(end)),
+                ))
+            }
+            Playback::Jump(percent) | Playback::Preview(percent) => {
+                let duration = self.mpv.get_property::<f64>("duration")?;
+                let seconds = duration * (percent / 100.0).clamp(0.0, 1.0);
+                if matches!(action, Playback::Preview(_)) {
+                    let origin = self.seeks.committed(self.number("time-pos"));
+                    self.seek(Seek::Preview { seconds, origin })
+                } else {
+                    self.seek(Seek::Exact(seconds))
+                }
+            }
         }
+    }
+
+    pub fn position(&self) -> Option<f64> {
+        self.seeks
+            .target()
+            .map(Seek::seconds)
+            .or_else(|| self.number("time-pos"))
+    }
+
+    pub fn previewing(&self) -> bool {
+        matches!(self.seeks.target(), Some(Seek::Preview { .. }))
     }
 
     pub fn paused(&self) -> bool {
@@ -150,10 +224,9 @@ impl<'a> Player<'a> {
             .filter(|v| v.is_finite())
     }
 
-    fn seek(&mut self, amount: f64, mode: &str) -> libmpv2::Result<()> {
-        self.mpv.command("seek", &[&amount.to_string(), mode])?;
-        self.seeking = true;
-        Ok(())
+    fn seek(&mut self, seek: Seek) -> libmpv2::Result<()> {
+        let command = self.seeks.request(seek);
+        self.seeks.submit(self.mpv, command)
     }
 
     fn paint(&mut self, ui: &egui::Ui, frame: &mut eframe::Frame, rect: Rect) -> Result<(), Error> {
@@ -209,19 +282,118 @@ impl<'a> Player<'a> {
     }
 
     fn read_events(&mut self) -> Result<(), Error> {
+        let mut restarted = false;
         while let Some(event) = self.mpv.wait_event(0.0) {
-            if matches!(event, Ok(Event::PlaybackRestart)) {
-                self.seeking = false;
+            match event {
+                Ok(Event::PlaybackRestart) => restarted = true,
+                Ok(Event::Seek) => restarted = false,
+                Ok(Event::EndFile(_)) => self.seeks = Seeks::Idle,
+                _ => {}
             }
             self.state.receive(self.mpv, event)?;
+        }
+        // Drain older restarts before submitting the release target.
+        // A preview completion cannot also finish the exact seek.
+        if restarted
+            && self.seeks.busy()
+            && self.mpv.get_property::<String>("seeking").as_deref() != Ok("yes")
+        {
+            let command = self.seeks.restart();
+            if let Err(error) = self.seeks.submit(self.mpv, command) {
+                eprintln!("Could not seek: {error}");
+            }
         }
         Ok(())
     }
 }
 
+impl Playheads {
+    fn switch(&mut self, next: Option<PreviewId>, outgoing: Option<f64>) -> Option<f64> {
+        if let (Some(id), Some(seconds)) = (self.current, outgoing)
+            && seconds.is_finite()
+            && seconds >= 0.0
+        {
+            if seconds == 0.0 {
+                self.saved.remove(&id);
+            } else {
+                self.saved.insert(id, seconds);
+            }
+        }
+        self.current = next;
+        self.saved.get(&next?).copied()
+    }
+}
+
+impl Seeks {
+    const fn busy(&self) -> bool {
+        matches!(self, Self::Decoding(_) | Self::Queued(_))
+    }
+
+    fn target(&self) -> Option<Seek> {
+        match *self {
+            Self::Idle => None,
+            Self::Decoding(seek) | Self::Queued(seek) => Some(seek),
+            Self::Holding { seconds, origin } => Some(Seek::Preview { seconds, origin }),
+        }
+    }
+
+    fn committed(&self, reported: Option<f64>) -> Option<f64> {
+        match self.target() {
+            Some(Seek::Preview { origin, .. }) => origin,
+            Some(Seek::Exact(seconds)) => Some(seconds),
+            None => reported,
+        }
+    }
+
+    fn request(&mut self, seek: Seek) -> Option<Seek> {
+        if self.busy() {
+            *self = Self::Queued(seek);
+            None
+        } else {
+            *self = Self::Decoding(seek);
+            Some(seek)
+        }
+    }
+
+    fn restart(&mut self) -> Option<Seek> {
+        match *self {
+            Self::Queued(seek) => {
+                *self = Self::Decoding(seek);
+                return Some(seek);
+            }
+            Self::Decoding(Seek::Preview { seconds, origin }) => {
+                *self = Self::Holding { seconds, origin };
+            }
+            Self::Decoding(Seek::Exact(_)) => *self = Self::Idle,
+            _ => {}
+        }
+        None
+    }
+
+    fn submit(&mut self, mpv: &Mpv, command: Option<Seek>) -> libmpv2::Result<()> {
+        let Some(seek) = command else {
+            return Ok(());
+        };
+        let mode = match seek {
+            Seek::Exact(_) => "absolute+exact",
+            Seek::Preview { .. } => "absolute+keyframes",
+        };
+        mpv.command("seek", &[&seek.seconds().to_string(), mode])
+            .inspect_err(|_| *self = Self::Idle)
+    }
+}
+
+impl Seek {
+    fn seconds(self) -> f64 {
+        match self {
+            Self::Exact(seconds) | Self::Preview { seconds, .. } => seconds,
+        }
+    }
+}
+
 impl State {
     pub const fn loading(&self) -> bool {
-        matches!(self, Self::WaitingForStart | Self::Loading)
+        matches!(self, Self::WaitingForStart(_) | Self::Loading(_))
     }
 
     const fn loading_or_seeking(&self, seeking: bool) -> bool {
@@ -233,7 +405,7 @@ impl State {
             .then(|| mpv.get_property::<String>("pause").as_deref() == Ok("no"))
     }
 
-    fn open(mpv: &Mpv, path: Option<&Path>) -> Result<Self, Error> {
+    fn open(mpv: &Mpv, path: Option<&Path>, start: Option<f64>) -> Result<Self, Error> {
         mpv.set_property("pause", true)?;
         mpv.command("stop", &[])?;
         let Some(path) = path else {
@@ -243,16 +415,29 @@ impl State {
             return Err("File unavailable".into());
         }
         let name = path.to_str().ok_or("Unsupported file name")?;
+        if let Some(seconds) = start {
+            // A per-file start prevents a flash of frame zero and
+            // cannot leak into the next video. mpv 0.38 inserted
+            // the playlist index before the options argument.
+            let option = format!("start={seconds:.6}");
+            if mpv
+                .command("loadfile", &[name, "replace", "-1", &option])
+                .or_else(|_| mpv.command("loadfile", &[name, "replace", &option]))
+                .is_ok()
+            {
+                return Ok(Self::WaitingForStart(None));
+            }
+        }
         mpv.command("loadfile", &[name, "replace"])?;
-        Ok(Self::WaitingForStart)
+        Ok(Self::WaitingForStart(start))
     }
 
     fn receive(&mut self, mpv: &Mpv, event: libmpv2::Result<Event<'_>>) -> Result<(), Error> {
         // File changes are serialized. Ignore the preceding file's
         // queued end and seek events until the next start arrives.
-        if matches!(self, Self::WaitingForStart) {
+        if let Self::WaitingForStart(start) = *self {
             if matches!(event, Ok(Event::StartFile)) {
-                *self = Self::Loading;
+                *self = Self::Loading(start);
             }
             return Ok(());
         }
@@ -260,6 +445,16 @@ impl State {
             eprintln!("Decoder error: {error}");
             "Unsupported or damaged media"
         })? {
+            Event::FileLoaded => {
+                // Some builds reject both per-file option forms.
+                // Seek once while paused and keep the video usable
+                // even if the demuxer cannot restore the position.
+                if let Self::Loading(start) = self
+                    && let Some(seconds) = start.take()
+                {
+                    let _ = mpv.command("seek", &[&seconds.to_string(), "absolute+exact"]);
+                }
+            }
             Event::PlaybackRestart if self.loading() => {
                 mpv.get_property::<i64>("width")
                     .map_err(|_| "No visual track")?;
@@ -388,11 +583,103 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Fixture;
+
+    #[test]
+    fn playheads_follow_revisions_and_survive_missing_readings_until_a_real_rewind() {
+        let a = PreviewId::Library { id: 1, revision: 1 };
+        let b = PreviewId::Library { id: 2, revision: 1 };
+        let replacement = PreviewId::Library { id: 1, revision: 2 };
+        let mut positions = Playheads::default();
+        assert_eq!(positions.switch(Some(a), None), None);
+        assert_eq!(positions.switch(Some(b), Some(14.5)), None);
+        assert_eq!(positions.switch(Some(a), Some(2.0)), Some(14.5));
+        assert_eq!(positions.switch(None, None), None);
+        assert_eq!(positions.switch(Some(a), None), Some(14.5));
+        assert_eq!(positions.switch(Some(replacement), Some(0.0)), None);
+        assert_eq!(positions.switch(Some(b), None), Some(2.0));
+        assert_eq!(positions.switch(Some(a), None), None);
+        assert_eq!(Playheads::default().switch(Some(b), None), None);
+    }
+
+    #[test]
+    fn a_preview_restart_submits_only_the_latest_release_and_keeps_its_target_visible() {
+        let mut seeks = Seeks::default();
+        let preview = |seconds| Seek::Preview {
+            seconds,
+            origin: Some(5.0),
+        };
+        assert_eq!(seeks.request(preview(20.0)), Some(preview(20.0)));
+        assert_eq!(seeks.request(preview(25.0)), None);
+        assert_eq!(seeks.committed(Some(16.0)), Some(5.0));
+        assert_eq!(seeks.request(Seek::Exact(30.0)), None);
+        assert_eq!(seeks.committed(Some(16.0)), Some(30.0));
+        assert_eq!(seeks.restart(), Some(Seek::Exact(30.0)));
+        assert!(seeks.busy());
+        assert_eq!(seeks.target(), Some(Seek::Exact(30.0)));
+        assert_eq!(seeks.restart(), None);
+        assert!(!seeks.busy());
+        assert_eq!(seeks.target(), None);
+        assert_eq!(seeks.committed(Some(30.01)), Some(30.01));
+    }
+
+    #[test]
+    fn a_settled_preview_keeps_the_handle_at_the_pointer_without_polling() {
+        let mut seeks = Seeks::default();
+        let preview = Seek::Preview {
+            seconds: 12.0,
+            origin: Some(2.0),
+        };
+        assert_eq!(seeks.request(preview), Some(preview));
+        assert_eq!(seeks.restart(), None);
+        assert!(!seeks.busy());
+        assert_eq!(seeks.target(), Some(preview));
+        assert_eq!(seeks.committed(Some(8.0)), Some(2.0));
+        assert_eq!(seeks.request(Seek::Exact(12.0)), Some(Seek::Exact(12.0)));
+        assert!(seeks.busy());
+    }
+
+    #[test]
+    fn a_failed_seek_releases_the_clock_and_background_reads() {
+        let mpv = engine().unwrap();
+        let mut seeks = Seeks::default();
+        let command = seeks.request(Seek::Exact(2.0));
+        assert!(seeks.submit(&mpv, command).is_err());
+        assert!(!seeks.busy());
+        assert_eq!(seeks.target(), None);
+    }
+
+    #[test]
+    fn a_saved_start_applies_to_one_video_only_and_always_loads_paused() {
+        let dir = Fixture::new();
+        let file = dir.0.join("video.y4m");
+        // Two seconds of uncompressed frames need no external encoder.
+        let mut video = b"YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..20 {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend_from_slice(&[frame; 384]);
+        }
+        std::fs::write(&file, video).unwrap();
+        let mpv = engine().unwrap();
+        mpv.set_property("vo", "null").unwrap();
+        for (start, expected) in [(Some(1.2), 1.2), (None, 0.0), (Some(1.999), 1.9)] {
+            mpv.set_property("pause", false).unwrap();
+            let mut state = State::open(&mpv, Some(&file), start).unwrap();
+            while state.loading() {
+                let event = mpv.wait_event(5.0).expect("Timed out waiting for a frame");
+                state.receive(&mpv, event).unwrap();
+            }
+            assert!(matches!(state, State::Video));
+            assert_eq!(state.playing(&mpv), Some(false));
+            let actual = mpv.get_property::<f64>("time-pos").unwrap();
+            assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+        }
+    }
 
     #[test]
     fn background_reads_yield_for_loads_and_video_seeks() {
-        assert!(State::WaitingForStart.loading_or_seeking(false));
-        assert!(State::Loading.loading_or_seeking(false));
+        assert!(State::WaitingForStart(None).loading_or_seeking(false));
+        assert!(State::Loading(None).loading_or_seeking(false));
         assert!(State::Video.loading_or_seeking(true));
         assert!(!State::Video.loading_or_seeking(false));
         assert!(!State::Idle.loading_or_seeking(false));
@@ -418,14 +705,14 @@ mod tests {
         // A file can fail to decode, so wait for a video frame
         // before resuming playback.
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        State::open(&mpv, Some(&file)).unwrap();
+        State::open(&mpv, Some(&file), None).unwrap();
         assert_eq!(mpv.get_property::<String>("pause").unwrap(), "yes");
     }
 
     #[test]
     fn a_stale_restart_cannot_make_the_next_file_reviewable() {
         let mpv = engine().unwrap();
-        let mut state = State::WaitingForStart;
+        let mut state = State::WaitingForStart(None);
         state.receive(&mpv, Ok(Event::PlaybackRestart)).unwrap();
         assert!(state.loading());
         state
@@ -437,7 +724,7 @@ mod tests {
     #[test]
     fn a_decoder_failure_does_not_leave_the_queue_waiting() {
         let mpv = engine().unwrap();
-        let mut state = State::WaitingForStart;
+        let mut state = State::WaitingForStart(None);
         state.receive(&mpv, Ok(Event::StartFile)).unwrap();
         let error = libmpv2::Error::Raw(libmpv2::mpv_error::UnknownFormat);
         let reason = state.receive(&mpv, Err(error)).unwrap_err();
@@ -447,6 +734,6 @@ mod tests {
     #[test]
     fn folders_cannot_trigger_automatic_playback_of_their_contents() {
         let mpv = engine().unwrap();
-        assert!(State::open(&mpv, Some(Path::new(env!("CARGO_MANIFEST_DIR")))).is_err());
+        assert!(State::open(&mpv, Some(Path::new(env!("CARGO_MANIFEST_DIR"))), None).is_err());
     }
 }

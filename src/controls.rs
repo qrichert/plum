@@ -105,7 +105,15 @@ pub fn show(
             Stroke::new(1.8, Color32::WHITE),
         );
     }
-    timeline(ui, bounds, player).or(action)
+    timeline(
+        ui,
+        bounds,
+        player.position(),
+        player.number("duration"),
+        player.previewing(),
+    )
+    .map(Action::Playback)
+    .or(action)
 }
 
 fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
@@ -160,25 +168,26 @@ fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
     pressed.then_some(Action::Playback(Playback::Mute))
 }
 
-fn timeline(ui: &mut Ui, bounds: Rect, player: &Player<'_>) -> Option<Action> {
-    let duration = player.number("duration").filter(|d| *d > 0.0)?;
-    let position = player.number("time-pos")?;
+fn timeline(
+    ui: &mut Ui,
+    bounds: Rect,
+    position: Option<f64>,
+    duration: Option<f64>,
+    previewing: bool,
+) -> Option<Playback> {
+    let duration = duration.filter(|d| d.is_finite() && *d > 0.0)?;
+    let position = position?.clamp(0.0, duration);
     let y = bounds.bottom() - 19.0;
-    let mut edge = 0.0_f32;
-    for (x, align, seconds) in [
-        (bounds.left() + 13.0, Align2::LEFT_CENTER, position),
-        (bounds.right() - 13.0, Align2::RIGHT_CENTER, duration),
-    ] {
-        let label = ui.painter().text(
-            pos2(x, y),
-            align,
-            clock(seconds),
-            FontId::proportional(13.0),
-            Color32::from_gray(226),
-        );
-        edge = edge.max(label.width());
-    }
-    let mut percent = 100.0 * position / duration;
+    let font = FontId::proportional(13.0);
+    let color = Color32::from_gray(226);
+    let elapsed = ui
+        .painter()
+        .layout_no_wrap(clock(position), font.clone(), color);
+    let end = ui
+        .painter()
+        .layout_no_wrap(clock(duration), font.clone(), color);
+    let edge = elapsed.size().x.max(end.size().x);
+    let mut percent = 100.0 * (position / duration);
     let slider = Slider::new(&mut percent, 0.0..=100.0)
         .show_value(false)
         .smart_aim(false)
@@ -187,9 +196,45 @@ fn timeline(ui: &mut Ui, bounds: Rect, player: &Player<'_>) -> Option<Action> {
         pos2(bounds.center().x, y),
         vec2(bounds.shrink(24.0 + edge).width(), 22.0),
     );
-    place_slider(ui, rect, slider, "Playback position")
-        .changed()
-        .then_some(Action::Playback(Playback::Jump(percent)))
+    let response = place_slider(ui, rect, slider, "Playback position");
+    // The slider senses drags. Also register clicks so egui supplies
+    // the pointer position for a press and release in the same frame.
+    let _ = response.interact(egui::Sense::click());
+
+    let elapsed = if response.changed() {
+        ui.painter()
+            .layout_no_wrap(clock(duration * (percent / 100.0)), font, color)
+    } else {
+        elapsed
+    };
+    let elapsed_rect =
+        Align2::LEFT_CENTER.anchor_size(pos2(bounds.left() + 13.0, y), elapsed.size());
+    ui.painter().galley(elapsed_rect.min, elapsed, color);
+    let end_rect = Align2::RIGHT_CENTER.anchor_size(pos2(bounds.right() - 13.0, y), end.size());
+    ui.painter().galley(end_rect.min, end, color);
+
+    let down = response.is_pointer_button_down_on();
+    let (pressed, released, moved) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.any_pressed(),
+            pointer.any_released(),
+            pointer.delta().x != 0.0,
+        )
+    });
+    let on_timeline = response.interact_pointer_pos().is_some();
+    if (previewing && !down) || (pressed && on_timeline) {
+        return Some(Playback::Jump(percent));
+    }
+    if !response.changed() {
+        return None;
+    }
+    if down {
+        return moved.then_some(Playback::Preview(percent));
+    }
+    // A click already sought on press. The running clock may have
+    // moved by release, and must not cause another seek to that click.
+    (!released || !on_timeline).then_some(Playback::Jump(percent))
 }
 
 fn place_slider(ui: &mut Ui, rect: Rect, slider: Slider<'_>, label: &str) -> egui::Response {
@@ -240,6 +285,109 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn clicking_seeks_on_press_and_paints_the_target_clock_in_the_same_frame() {
+        let context = egui::Context::default();
+        let point = pos2(280.0, 79.0);
+        assert!(timeline_frame(&context, 0.0, false, vec![]).0.is_none());
+
+        let (action, elapsed) = timeline_frame(
+            &context,
+            0.0,
+            false,
+            vec![Event::PointerMoved(point), button(point, true)],
+        );
+        let Some(Playback::Jump(percent)) = action else {
+            panic!("A press on the rail must seek immediately");
+        };
+        assert!((49.0..51.0).contains(&percent));
+        assert_eq!(elapsed, clock(100.0 * (percent / 100.0)));
+        assert!(
+            timeline_frame(&context, percent + 1.0, false, vec![button(point, false)])
+                .0
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_click_completed_in_one_frame_seeks_once() {
+        let context = egui::Context::default();
+        let point = pos2(280.0, 79.0);
+        assert!(timeline_frame(&context, 0.0, false, vec![]).0.is_none());
+        let (action, elapsed) = timeline_frame(
+            &context,
+            0.0,
+            false,
+            vec![
+                Event::PointerMoved(point),
+                button(point, true),
+                button(point, false),
+            ],
+        );
+        let Some(Playback::Jump(percent)) = action else {
+            panic!("A press and release in the same frame must seek");
+        };
+        assert!((49.0..51.0).contains(&percent));
+        assert_eq!(elapsed, clock(100.0 * (percent / 100.0)));
+        assert!(timeline_frame(&context, percent, false, vec![]).0.is_none());
+    }
+
+    #[test]
+    fn dragging_previews_motion_and_seeks_exactly_on_stationary_or_outside_release() {
+        for release_y in [79.0, 125.0] {
+            let context = egui::Context::default();
+            let press = pos2(180.0, 79.0);
+            let drag = pos2(430.0, 79.0);
+            assert!(timeline_frame(&context, 0.0, false, vec![]).0.is_none());
+            let (action, _) = timeline_frame(
+                &context,
+                0.0,
+                false,
+                vec![Event::PointerMoved(press), button(press, true)],
+            );
+            let Some(Playback::Jump(pressed)) = action else {
+                panic!("A press must update the position before dragging");
+            };
+            let (action, elapsed) =
+                timeline_frame(&context, pressed, false, vec![Event::PointerMoved(drag)]);
+            let Some(Playback::Preview(preview)) = action else {
+                panic!("Dragging must request a preview");
+            };
+            assert!(preview > pressed);
+            assert_eq!(elapsed, clock(100.0 * (preview / 100.0)));
+            assert!(timeline_frame(&context, preview, true, vec![]).0.is_none());
+
+            let release = pos2(drag.x, release_y);
+            let (action, _) = timeline_frame(
+                &context,
+                preview,
+                true,
+                vec![Event::PointerMoved(release), button(release, false)],
+            );
+            assert!(
+                matches!(action, Some(Playback::Jump(percent)) if (percent - preview).abs() < 0.01)
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_changes_seek_exactly() {
+        let context = egui::Context::default();
+        assert!(timeline_frame(&context, 40.0, false, vec![]).0.is_none());
+        assert!(
+            timeline_frame(&context, 40.0, false, vec![key(Key::Tab)])
+                .0
+                .is_none()
+        );
+        let (action, elapsed) = timeline_frame(&context, 40.0, false, vec![key(Key::ArrowRight)]);
+        let Some(Playback::Jump(percent)) = action else {
+            panic!("Keyboard changes to the timeline must seek exactly");
+        };
+        assert!(percent > 40.0);
+        assert_eq!(elapsed, clock(100.0 * (percent / 100.0)));
+    }
 
     #[test]
     fn scrubber_reaches_both_timestamps() {
@@ -258,5 +406,49 @@ mod tests {
         assert_eq!(clock(0.0), "00:00");
         assert_eq!(clock(3599.96), "59:59");
         assert_eq!(clock(3601.0), "1:00:01");
+    }
+
+    fn timeline_frame(
+        context: &egui::Context,
+        position: f64,
+        previewing: bool,
+        events: Vec<Event>,
+    ) -> (Option<Playback>, String) {
+        let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(520.0, 78.0));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 160.0))),
+            events,
+            ..RawInput::default()
+        };
+        let mut action = None;
+        let frame = context.run_ui(input, |ui| {
+            action = timeline(ui, bounds, Some(position), Some(100.0), previewing);
+        });
+        let elapsed = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.pos.x < bounds.center().x => Some(text.galley.text()),
+            _ => None,
+        });
+        let elapsed = elapsed.unwrap().to_owned();
+        frame.drop_without_applying_deltas();
+        (action, elapsed)
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
     }
 }
