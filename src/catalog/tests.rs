@@ -146,6 +146,60 @@ fn inspection_counts_full_matches_across_the_whole_live_index() {
     assert!(evidence(4).is_none());
 }
 
+#[test]
+fn inspection_omits_excluded_hard_links_but_keeps_other_unavailable_copies() {
+    let dir = Fixture::new();
+    let excluded = dir.0.join("private");
+    let unchecked = dir.0.join("unchecked");
+    fs::create_dir(&excluded).unwrap();
+    let root = Volume::read(&dir.0)
+        .unwrap()
+        .observe(&dir.0, &fs::metadata(&dir.0).unwrap())
+        .unwrap();
+    let mut files = [observation(1), observation(2), observation(3)];
+    for (file, relative) in
+        files
+            .iter_mut()
+            .zip(["chosen.jpg", "private/link.jpg", "unchecked/copy.jpg"])
+    {
+        file.path = dir.0.join(relative);
+        file.relative = root.relative.join(relative);
+        file.volume.clone_from(&root.volume);
+        file.stamp.size = 5;
+    }
+    // The hidden link was indexed under a previous mount point.
+    let old = dir.0.join("old/private");
+    files[1].path = old.join("link.jpg");
+    files[0].stamp.links = Some(2);
+    files[1].stamp = files[0].stamp.clone();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    reject_files(&mut catalog, &files);
+    let fingerprint = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    for id in 1..=3 {
+        let item = catalog.pending_file(id).unwrap().unwrap();
+        assert!(catalog.record_fingerprint(&item, &fingerprint).unwrap());
+    }
+    catalog.withdraw(&old).unwrap();
+    catalog.withdraw(&unchecked).unwrap();
+    let evidence = |catalog: &mut Catalog| {
+        catalog.begin_rejections().unwrap();
+        catalog.select_rejections(&Selection::All, true).unwrap();
+        catalog.inspect_copies().unwrap();
+        let rows = catalog.rejections(0, 3, true).unwrap();
+        let copies = rows[0].rejection.as_ref().unwrap().copies.unwrap();
+        (copies.selected, copies.known, copies.outside, copies.linked)
+    };
+
+    assert_eq!(evidence(&mut catalog), (1, 3, 2, true));
+    catalog.add(&[excluded], true).unwrap();
+    assert_eq!(evidence(&mut catalog), (1, 2, 1, false));
+    catalog.remove(catalog.sources().unwrap()[0].id).unwrap();
+    assert_eq!(evidence(&mut catalog), (1, 3, 2, true));
+}
+
 fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
     catalog.merge(files).unwrap();
     for id in 1..=i64::try_from(files.len()).unwrap() {
@@ -723,6 +777,77 @@ fn review_filters_leave_saved_availability_and_trash_selection_intact() {
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
     assert_eq!(catalog.next_trash().unwrap().unwrap().token.id, 1);
+}
+
+#[test]
+fn saved_decisions_follow_active_exclusions_without_losing_marks() {
+    let dir = Fixture::new();
+    let excluded = dir.0.join("private");
+    let nested = excluded.join("nested");
+    let sibling = dir.0.join("private-album");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let kept = nested.join("kept.jpg");
+    let skipped = nested.join("skipped.jpg");
+    let rejected = nested.join("rejected.jpg");
+    let visible = sibling.join("rejected.jpg");
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    for (path, decision) in [
+        (&kept, Decision::Keep),
+        (&skipped, Decision::Skip),
+        (&rejected, Decision::Delete),
+        (&visible, Decision::Delete),
+    ] {
+        fs::write(path, b"fixture").unwrap();
+        catalog.merge(&[Observation::read(path).unwrap()]).unwrap();
+        let token = catalog
+            .next_candidate(Sort::Path, None, false)
+            .unwrap()
+            .unwrap();
+        catalog.decide(token, decision).unwrap();
+    }
+    let assert_hidden = |catalog: &mut Catalog| {
+        let counts = catalog.counts().unwrap();
+        assert_eq!((counts.kept, counts.rejected), (0, 1));
+        assert_eq!(catalog.saved_skips().unwrap(), 0);
+        assert!(catalog.saved(Decision::Keep, 0, 4).unwrap().is_empty());
+        assert!(catalog.saved(Decision::Skip, 0, 4).unwrap().is_empty());
+        let rows = catalog.saved(Decision::Delete, 0, 4).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file.path, visible);
+        catalog.begin_rejections().unwrap();
+        let rows = catalog.rejections(0, 4, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file.path, visible);
+    };
+
+    catalog.add(&[excluded], true).unwrap();
+    assert_hidden(&mut catalog);
+    drop(catalog);
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    assert_hidden(&mut catalog);
+
+    let rule = catalog.sources().unwrap()[0].id;
+    catalog.toggle(rule, false).unwrap();
+    let counts = catalog.counts().unwrap();
+    assert_eq!((counts.kept, counts.rejected), (1, 2));
+    assert_eq!(catalog.saved_skips().unwrap(), 1);
+    assert_eq!(
+        catalog.saved(Decision::Keep, 0, 4).unwrap()[0].file.path,
+        kept
+    );
+    assert_eq!(
+        catalog.saved(Decision::Skip, 0, 4).unwrap()[0].file.path,
+        skipped
+    );
+    catalog.begin_rejections().unwrap();
+    let rows = catalog.rejections(0, 4, false).unwrap();
+    assert!(rows.iter().any(|row| row.file.path == rejected));
+    drop(catalog);
+    let reopened = Catalog::open(&dir.database()).unwrap();
+    let counts = reopened.counts().unwrap();
+    assert_eq!((counts.kept, counts.rejected), (1, 2));
+    assert_eq!(reopened.saved_skips().unwrap(), 1);
 }
 
 #[test]

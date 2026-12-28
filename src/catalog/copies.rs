@@ -29,10 +29,10 @@ impl CopyGroup {
 // that ID so a large group never needs an offset scan or a sort.
 pub(super) const PEERS: &str =
     "SELECT path,relative,volume,reliable,object,size,modified,created,changed,links,
-    id,revision,mark FROM files WHERE missing=0 AND size=?1 AND digest=?2
+    id,revision,mark FROM visible_files WHERE size=?1 AND digest=?2
     AND id<>?3 AND id>?4 AND id<=?5";
 
-pub(super) const PENDING: &str = "SELECT id FROM files WHERE missing=0 AND digest IS NULL
+pub(super) const PENDING: &str = "SELECT id FROM visible_files WHERE digest IS NULL
     AND id>?1 ORDER BY id LIMIT 64";
 
 impl Catalog {
@@ -52,7 +52,7 @@ impl Catalog {
 
     pub fn hash_counts(&self) -> Result<(usize, usize)> {
         Ok(self.db.query_row(
-            "SELECT count(digest),count(*) FROM files WHERE missing=0",
+            "SELECT count(digest),count(*) FROM visible_files",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
@@ -61,8 +61,8 @@ impl Catalog {
     /// Start with the visible file and a bounded set of its peers.
     pub fn nearby_pending(&self, id: i64) -> Result<Vec<i64>> {
         let mut query = self.db.prepare_cached(
-            "SELECT id FROM files WHERE missing=0 AND digest IS NULL
-            AND size=(SELECT size FROM files WHERE id=?1) AND id<>?1 LIMIT 63",
+            "SELECT id FROM visible_files WHERE digest IS NULL
+            AND size=(SELECT size FROM visible_files WHERE id=?1) AND id<>?1 LIMIT 63",
         )?;
         let mut ids = vec![id];
         for row in query.query_map([id], |row| row.get(0))? {
@@ -85,9 +85,9 @@ impl Catalog {
         Ok(self
             .db
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM files f JOIN files c ON c.size=f.size AND c.id<>f.id
-             WHERE f.id=?1 AND f.sample IS NULL AND f.digest IS NULL
-             AND f.missing=0 AND c.missing=0)",
+                "SELECT EXISTS(SELECT 1 FROM visible_files f
+                 JOIN visible_files c ON c.size=f.size AND c.id<>f.id
+                 WHERE f.id=?1 AND f.sample IS NULL AND f.digest IS NULL)",
             )?
             .query_row([id], |row| row.get(0))?)
     }
@@ -96,8 +96,9 @@ impl Catalog {
         Ok(self
             .db
             .prepare_cached(
-                "SELECT c.id FROM files f JOIN files c ON c.size=f.size AND c.sample=f.sample
-             WHERE f.id=?1 AND f.missing=0 AND c.missing=0 AND c.id<>f.id LIMIT 1",
+                "SELECT c.id FROM visible_files f
+                 JOIN visible_files c ON c.size=f.size AND c.sample=f.sample
+                 WHERE f.id=?1 AND c.id<>f.id LIMIT 1",
             )?
             .query_row([id], |row| row.get(0))
             .optional()?)
@@ -119,7 +120,7 @@ impl Catalog {
             .db
             .prepare_cached(
                 "SELECT path,relative,volume,reliable,object,size,modified,created,changed,links,
-             id,revision,mark FROM files WHERE id=?1 AND missing=0 AND digest IS NULL
+             id,revision,mark FROM visible_files WHERE id=?1 AND digest IS NULL
              AND id NOT IN (SELECT id FROM hash_blocked)",
             )?
             .query_row([id], indexed_file)
@@ -205,7 +206,7 @@ impl Catalog {
 
     pub fn last_peer(&self, group: CopyGroup) -> Result<i64> {
         Ok(self.db.query_row(
-            "SELECT max(id) FROM files WHERE size=?1 AND digest=?2 AND missing=0 AND id<>?3",
+            "SELECT max(id) FROM visible_files WHERE size=?1 AND digest=?2 AND id<>?3",
             params![group.size, group.digest, group.origin.id],
             |row| row.get(0),
         )?)
@@ -214,8 +215,8 @@ impl Catalog {
     pub fn admit_copy(&self, token: Token) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO visited_copies(id,revision)
-             SELECT id,revision FROM files WHERE id=?1 AND revision=?2 AND mark=?3
-             AND missing=0 AND id NOT IN (SELECT id FROM eligible)",
+             SELECT id,revision FROM visible_files WHERE id=?1 AND revision=?2 AND mark=?3
+             AND id NOT IN (SELECT id FROM eligible)",
             params![token.id, token.revision, token.mark.value()],
         )?;
         Ok(())

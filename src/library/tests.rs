@@ -1730,16 +1730,34 @@ fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
     finish(&mut worker);
     finish_hashing(&mut worker);
     assert_ne!(worker.state.copy_marker, CopyMarker::Reviewing);
+    assert_eq!(worker.state.copy_marker, CopyMarker::None);
+    assert_eq!(worker.state.hashing.total, 2);
     let origin = worker.state.current.as_ref().unwrap().token;
-    worker
-        .handle(Command::Copies(origin, CopyDirection::First))
-        .unwrap();
-    let row = worker.state.copies.as_ref().unwrap().rows[0].clone();
-    assert_eq!(row.status, Status::Excluded);
-    assert!(worker.reveal_copy(origin, row.token, &row.path).is_err());
-    worker.handle(Command::ReviewCopies(origin)).unwrap();
-    decide(&mut worker, Decision::Keep);
-    assert!(path(&worker).ends_with("next.jpg"));
+    assert!(
+        worker
+            .handle(Command::Copies(origin, CopyDirection::First))
+            .is_err()
+    );
+    let duplicates = ReviewFilters::parse(None, "", "", true).unwrap();
+    filter(&mut worker, duplicates);
+    assert_eq!(worker.state.remaining, 0);
+    assert!(worker.state.current.is_none());
+
+    let exclusion = worker
+        .state
+        .sources
+        .iter()
+        .find(|(source, _)| source.exclude)
+        .unwrap()
+        .0
+        .id;
+    worker.handle(Command::Toggle(exclusion, false)).unwrap();
+    finish(&mut worker);
+    // The disabled include is still known and needs no new read.
+    assert_eq!(worker.state.hashing.completed, 3);
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available);
+    assert_eq!(worker.state.remaining, 1);
+    assert_eq!(worker.state.current.as_ref().unwrap().token, origin);
 }
 
 #[test]
@@ -1810,7 +1828,8 @@ fn a_cancelled_read_cannot_publish_after_an_exclusion() {
     worker.hashing.playback_busy.store(false, Ordering::Relaxed);
     finish_hashing(&mut worker);
     assert_eq!(worker.state.hashing.completed, 1);
-    assert_eq!(worker.state.hashing.waiting, 2);
+    assert_eq!(worker.state.hashing.total, 1);
+    assert_eq!(worker.state.hashing.waiting, 0);
     assert!(worker.state.current.is_none());
 }
 

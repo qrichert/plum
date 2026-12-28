@@ -203,8 +203,8 @@ impl Catalog {
             "SELECT
                 (SELECT COUNT(*) FROM review_queue WHERE mark=0),
                 (SELECT COUNT(*) FROM review_queue WHERE mark>0),
-                (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-1 AND mark<0),
-                (SELECT COUNT(*) FROM files WHERE missing=0 AND mark=-2 AND mark<0)",
+                (SELECT COUNT(*) FROM visible_files WHERE mark=-1 AND mark<0),
+                (SELECT COUNT(*) FROM visible_files WHERE mark=-2 AND mark<0)",
             [],
             |row| {
                 Ok(Counts {
@@ -220,7 +220,7 @@ impl Catalog {
     /// The Skipped tab includes files outside the filtered queue.
     pub fn saved_skips(&self) -> Result<usize> {
         Ok(self.db.query_row(
-            "SELECT COUNT(*) FROM files WHERE missing=0 AND mark>0",
+            "SELECT COUNT(*) FROM visible_files WHERE mark>0",
             [],
             |row| row.get(0),
         )?)
@@ -236,8 +236,8 @@ impl Catalog {
         let mut query = self.db.prepare(&format!(
             "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
             f.created,f.changed,f.links,f.id,f.revision,f.mark,e.id IS NOT NULL
-            FROM files f LEFT JOIN eligible e ON e.id=f.id
-            WHERE f.missing=0 AND {selection} LIMIT ?1 OFFSET ?2"
+            FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
+            WHERE {selection} LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = query.query_map(params![limit, offset], |row| {
             let item = indexed_file(row)?;
@@ -401,7 +401,7 @@ impl Catalog {
     /// the saved path as well, even when the drive is offline.
     pub fn reset(&mut self, item: Token, path: &Path) -> Result<()> {
         let matches: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND path=?2)",
+            "SELECT EXISTS(SELECT 1 FROM visible_files WHERE id=?1 AND path=?2)",
             params![item.id, encode(path)],
             |row| row.get(0),
         )?;

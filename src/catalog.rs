@@ -65,6 +65,7 @@ impl Catalog {
             "CREATE INDEX IF NOT EXISTS skipped ON files(mark) WHERE missing=0 AND mark>0",
         )?;
         db.execute_batch(include_str!("catalog/selection.sql"))?;
+        load_exclusions(&db)?;
         let interrupted_trash = trash::recover(&mut db)?;
         Ok(Self {
             db,
@@ -133,20 +134,27 @@ impl Catalog {
                 ],
             )?;
         }
+        load_exclusions(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn toggle(&self, id: i64, enabled: bool) -> Result<()> {
-        self.db.execute(
+    pub fn toggle(&mut self, id: i64, enabled: bool) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
             "UPDATE sources SET enabled=?1 WHERE id=?2",
             params![enabled, id],
         )?;
+        load_exclusions(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn remove(&self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM sources WHERE id=?1", [id])?;
+    pub fn remove(&mut self, id: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM sources WHERE id=?1", [id])?;
+        load_exclusions(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -247,6 +255,24 @@ impl Catalog {
         self.visit(token)?;
         Ok(())
     }
+}
+
+/// Keep path components intact in the platform's native encoding.
+/// Match the volume-relative prefix too. A remounted drive can
+/// still have saved files indexed under its previous mount point.
+fn load_exclusions(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM exclusions", [])?;
+    let mut query =
+        db.prepare("SELECT path,volume,relative FROM sources WHERE enabled AND exclude")?;
+    let mut insert = db.prepare("INSERT INTO exclusions(path,volume,relative) VALUES(?1,?2,?3)")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        // A trailing separator distinguishes Trip from Tripod.
+        let path = decode(row.get(0)?).join("");
+        let relative = decode(row.get(2)?).join("");
+        insert.execute(params![encode(&path), row.get_ref(1)?, encode(&relative)])?;
+    }
+    Ok(())
 }
 
 fn merge_file(db: &Connection, file: &Observation) -> Result<i64> {
@@ -375,7 +401,7 @@ fn admit(db: &Connection, id: i64, path: &Path) -> Result<()> {
         "INSERT INTO eligible(id,size,modified,path,kind,mark,seen)
         SELECT id,size,modified,path,?2,mark,
         EXISTS(SELECT 1 FROM seen s WHERE s.id=f.id AND s.revision=f.revision)
-        FROM files f WHERE id=?1 AND missing=0
+        FROM visible_files f WHERE id=?1
         ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified=excluded.modified,
         path=excluded.path,kind=excluded.kind,mark=excluded.mark,seen=excluded.seen",
     )?

@@ -29,12 +29,27 @@ CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0 OR seen;
 CREATE INDEX remaining ON eligible(id,kind,size,mark) WHERE mark = 0;
 CREATE INDEX deferred ON eligible(mark) WHERE mark > 0;
 
--- Every known path counts, including copies on disconnected drives.
+-- Exclude rules apply even to offline and unchecked sources.
+-- Keep indexed paths and fingerprints intact for the next toggle.
+CREATE TEMP TABLE exclusions (
+    path BLOB NOT NULL,
+    volume TEXT NOT NULL,
+    relative BLOB NOT NULL
+);
+CREATE TEMP VIEW visible_files AS
+    SELECT f.* FROM files f WHERE f.missing=0 AND NOT EXISTS (
+        SELECT 1 FROM exclusions x
+        WHERE substr(f.path,1,length(x.path))=x.path
+           OR (f.volume=x.volume AND
+               substr(f.relative,1,length(x.relative))=x.relative)
+    );
+
+-- Both sides of a match must be visible.
 CREATE TEMP VIEW duplicates AS
-    SELECT f.id,f.revision,f.mark,f.size,f.digest FROM files f
-    WHERE f.missing=0 AND f.digest IS NOT NULL AND EXISTS (
-        SELECT 1 FROM files c WHERE c.size=f.size AND c.digest=f.digest
-        AND c.missing=0 AND c.id<>f.id
+    SELECT f.id,f.revision,f.mark,f.size,f.digest FROM visible_files f
+    WHERE f.digest IS NOT NULL AND EXISTS (
+        SELECT 1 FROM visible_files c WHERE c.size=f.size AND c.digest=f.digest
+        AND c.id<>f.id
     );
 
 -- Filters live for one connection. Keep the complete scan available
@@ -63,13 +78,13 @@ CREATE TEMP TABLE visited_copies (
     revision INTEGER NOT NULL
 );
 CREATE TEMP VIEW actionable AS
-    SELECT f.* FROM files f WHERE f.missing = 0 AND (
+    SELECT f.* FROM visible_files f WHERE (
         EXISTS (SELECT 1 FROM eligible e WHERE e.id = f.id) OR
         EXISTS (SELECT 1 FROM visited_copies c
                 WHERE c.id = f.id AND c.revision = f.revision)
     );
 
--- Retry unreadable, excluded and offline targets on the next pass.
+-- Retry unreadable and offline targets on the next pass.
 CREATE TEMP TABLE hash_blocked (id INTEGER PRIMARY KEY);
 
 -- A rename may preserve a revision. Keep the exact path shown when

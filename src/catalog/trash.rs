@@ -86,8 +86,8 @@ impl Catalog {
                 "SELECT f.id,f.revision,f.path,f.volume,f.size,e.id IS NOT NULL,
                  f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
                  AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
-                 FROM files f LEFT JOIN eligible e ON e.id=f.id
-                 WHERE f.missing=0 AND f.mark<0 AND f.mark=-2",
+                 FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
+                 WHERE f.mark<0 AND f.mark=-2",
             )?;
             let mut insert = tx.prepare(
                 "INSERT INTO rejections(id,revision,path,volume,parent,size,available,issue)
@@ -102,7 +102,7 @@ impl Catalog {
                     Some(if scan::selected(&path, &sources) {
                         "Offline or unavailable · Refresh to check again"
                     } else {
-                        "Outside checked folders or excluded"
+                        "Outside checked folders"
                     })
                 } else if !row.get::<_, bool>(6)? {
                     Some("File identity is uncertain")
@@ -250,9 +250,9 @@ impl Catalog {
             .prepare_cached(
                 "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
              f.created,f.changed,f.links,f.id,f.revision,f.mark
-             FROM rejections r CROSS JOIN files f ON f.id=r.id
+             FROM rejections r CROSS JOIN visible_files f ON f.id=r.id
              WHERE r.selected=1 AND r.issue IS NULL AND r.id>?1
-             AND f.path=r.path AND f.revision=r.revision AND f.mark=-2 AND f.missing=0
+             AND f.path=r.path AND f.revision=r.revision AND f.mark=-2
              AND f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
              AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
              AND EXISTS (SELECT 1 FROM eligible WHERE id=r.id)
@@ -275,7 +275,7 @@ impl Catalog {
         Ok(self.db.query_row(
             "SELECT (SELECT COUNT(*) FROM rejection_copies WHERE known>1 AND known=selected),
              COUNT(*) FILTER (WHERE r.issue IS NULL AND f.digest IS NULL),
-             COUNT(r.issue) FROM rejections r CROSS JOIN files f ON r.id=f.id WHERE r.selected=1",
+             COUNT(r.issue) FROM rejections r CROSS JOIN visible_files f ON r.id=f.id WHERE r.selected=1",
             [],
             |row| {
                 Ok(Warnings {
@@ -412,15 +412,15 @@ pub(super) const COUNT_COPIES: &str =
     "INSERT INTO rejection_copies(size,digest,selected,known,outside,linked)
      WITH chosen AS (
         SELECT f.size,f.digest,COUNT(*) AS selected
-        FROM rejections r CROSS JOIN files f ON f.id=r.id
+        FROM rejections r CROSS JOIN visible_files f ON f.id=r.id
         WHERE r.selected=1 AND r.issue IS NULL AND f.digest IS NOT NULL
         GROUP BY f.size,f.digest
      ), objects AS (
         SELECT g.size,g.digest,g.selected,COUNT(*) AS names,
                COUNT(*) FILTER (WHERE e.id IS NULL OR r.issue IS NOT NULL) AS outside
-        FROM chosen g CROSS JOIN files f ON f.size=g.size AND f.digest=g.digest
+        FROM chosen g CROSS JOIN visible_files f ON f.size=g.size AND f.digest=g.digest
         LEFT JOIN eligible e ON e.id=f.id LEFT JOIN rejections r ON r.id=f.id
-        WHERE f.missing=0 AND f.digest IS NOT NULL AND r.changed IS NOT TRUE
+        WHERE f.digest IS NOT NULL AND r.changed IS NOT TRUE
         GROUP BY g.size,g.digest,f.volume,f.object,
                  CASE WHEN f.reliable=0 OR f.object IS NULL THEN f.id END
      )
