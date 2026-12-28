@@ -209,6 +209,22 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
 }
 
 #[test]
+fn grid_migration_defaults_to_list_and_preserves_version_three_settings() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("fingerprints.sql")).unwrap();
+    db.execute_batch(include_str!("trash.sql")).unwrap();
+    db.execute_batch("UPDATE settings SET ordering='path',hashing_paused=1")
+        .unwrap();
+    drop(db);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert!(!catalog.grid_view().unwrap());
+    assert_eq!(catalog.sort().unwrap(), Sort::Path);
+    assert!(catalog.hashing_paused().unwrap());
+}
+
+#[test]
 fn trash_migration_preserves_version_two_decisions_and_pause_setting() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();

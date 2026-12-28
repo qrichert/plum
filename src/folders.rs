@@ -434,7 +434,14 @@ fn saved_files(
 ) {
     let paged = state.offset > 0 || state.has_more;
     ui.horizontal_wrapped(|ui| {
-        grid.toggle(ui, state.page, busy);
+        ui.add_enabled_ui(!busy, |ui| {
+            let mut tiled = state.grid_view;
+            ui.selectable_value(&mut tiled, false, "List");
+            ui.selectable_value(&mut tiled, true, "Grid");
+            if tiled != state.grid_view {
+                *command = Some(Command::GridView(tiled));
+            }
+        });
         if !paged {
             return;
         }
@@ -475,7 +482,7 @@ fn saved_files(
         return;
     }
     let inspecting = state.inspection.is_some();
-    let tiled = grid.enabled(state.page);
+    let tiled = state.grid_view;
     let scroll = ScrollArea::vertical().id_salt((
         "saved files",
         state.page,
@@ -875,32 +882,29 @@ mod tests {
     }
 
     #[test]
-    fn list_and_grid_choices_are_independent_for_kept_and_rejected() {
-        let mut grid = Grid::default();
-        for (page, label, expected) in [
-            (Page::Kept, "Grid", (true, false)),
-            (Page::Rejected, "Grid", (true, true)),
-            (Page::Kept, "List", (false, true)),
-        ] {
-            let state = Snapshot {
+    fn every_saved_tab_can_change_the_shared_view() {
+        for page in [Page::Kept, Page::Skipped, Page::Rejected] {
+            let mut state = Snapshot {
                 page,
                 ..Snapshot::default()
             };
-            let command = click_widgets(vec2(430.0, 360.0), &[label], |ui| {
-                show(ui, &state, false, &mut Launcher::new(), &mut grid).1
-            });
-            assert!(command.is_none());
-            assert_eq!(
-                (grid.enabled(Page::Kept), grid.enabled(Page::Rejected)),
-                expected
-            );
-            assert!(!grid.enabled(Page::Skipped));
+            assert!(matches!(
+                click(&state, false, "Grid"),
+                Some(Command::GridView(true))
+            ));
+            state.grid_view = true;
+            assert!(matches!(
+                click(&state, false, "List"),
+                Some(Command::GridView(false))
+            ));
+            assert!(click(&state, false, "Grid").is_none());
         }
     }
 
     #[test]
     fn grid_keeps_rejection_checkboxes_bound_to_the_file_and_folder() {
-        let state = rejected_selection();
+        let mut state = rejected_selection();
+        state.grid_view = true;
         let row = &state.rows[0];
         let path = &row.file.path;
         let folder = path.parent().unwrap();
@@ -909,7 +913,7 @@ mod tests {
             (format!("Select folder {}", folder.display()), false),
         ] {
             let mut grid = Grid::default();
-            let command = click_widgets(vec2(900.0, 680.0), &["Grid", &label], |ui| {
+            let command = click_widgets(vec2(900.0, 680.0), &[&label], |ui| {
                 show(ui, &state, false, &mut Launcher::new(), &mut grid).1
             });
             match command {
@@ -934,13 +938,14 @@ mod tests {
         let token = catalog.current(1).unwrap().unwrap();
         catalog.decide(token, Decision::Skip).unwrap();
         let state = Snapshot {
+            grid_view: true,
             page: Page::Skipped,
             rows: catalog.saved(Decision::Skip, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
         };
         let mut grid = Grid::default();
         let reset = format!("Return {} to review", path.display());
-        let command = click_widgets(vec2(430.0, 360.0), &["Grid", &reset], |ui| {
+        let command = click_widgets(vec2(430.0, 360.0), &[&reset], |ui| {
             show(ui, &state, false, &mut Launcher::new(), &mut grid).1
         });
         assert!(matches!(command, Some(Command::Reset(target, saved))
@@ -965,6 +970,7 @@ mod tests {
         // Unavailable files still need their paths and reset actions.
         catalog.begin_scan().unwrap();
         let state = Snapshot {
+            grid_view: true,
             page: Page::Kept,
             rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
@@ -973,7 +979,7 @@ mod tests {
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut grid = Grid::default();
             let reset = format!("Return {} to review", row.file.path.display());
-            let command = click_widgets(size, &["Grid", &reset], |ui| {
+            let command = click_widgets(size, &[&reset], |ui| {
                 show(ui, &state, false, &mut Launcher::new(), &mut grid).1
             });
             assert!(

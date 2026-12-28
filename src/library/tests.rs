@@ -984,6 +984,26 @@ fn deciding_after_going_back_offers_the_visited_undecided_successor() {
 }
 
 #[test]
+fn saved_grid_view_is_shared_across_tabs_and_restarts() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.handle(Command::GridView(true)).unwrap();
+    worker.handle(Command::Show(Page::Rejected)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.grid_view);
+    drop(worker);
+
+    let mut worker = open(&dir);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert!(worker.state.grid_view);
+    worker.handle(Command::GridView(false)).unwrap();
+    drop(worker);
+    assert!(!open(&dir).state.grid_view);
+}
+
+#[test]
 fn skipped_tab_browses_in_queue_order_without_starting_a_pass() {
     let dir = Fixture::new();
     media(&dir, "three.jpg", 3);

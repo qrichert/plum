@@ -13,9 +13,6 @@ use crate::player::thumbnail::Decoder;
 
 #[derive(Default)]
 pub struct Grid {
-    kept: bool,
-    skipped: bool,
-    rejected: bool,
     worker: Option<Worker>,
     previews: HashMap<i64, Preview>,
 }
@@ -37,30 +34,11 @@ struct Preview {
 }
 
 impl Grid {
-    pub(super) fn toggle(&mut self, ui: &mut Ui, page: Page, busy: bool) {
-        let grid = match page {
-            Page::Kept => &mut self.kept,
-            Page::Skipped => &mut self.skipped,
-            Page::Rejected => &mut self.rejected,
-            _ => return,
-        };
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.selectable_value(grid, false, "List");
-            ui.selectable_value(grid, true, "Grid");
-        });
-    }
-
-    pub(super) const fn enabled(&self, page: Page) -> bool {
-        match page {
-            Page::Kept => self.kept,
-            Page::Skipped => self.skipped,
-            Page::Rejected => self.rejected,
-            _ => false,
-        }
-    }
-
     pub(super) fn update(&mut self, ctx: &Context, state: &Snapshot) {
-        let rows = if self.enabled(state.page) && !state.scanning {
+        let rows = if state.grid_view
+            && !state.scanning
+            && matches!(state.page, Page::Kept | Page::Skipped | Page::Rejected)
+        {
             &state.rows[..]
         } else {
             &[]
@@ -184,6 +162,7 @@ mod tests {
             .unwrap();
         let mut state = Snapshot {
             page: Page::Kept,
+            grid_view: true,
             rows: catalog.saved(Decision::Keep, 0, 1).unwrap(),
             ..Snapshot::default()
         };
@@ -193,7 +172,6 @@ mod tests {
         let (jobs, _requests) = mpsc::channel();
         let (send, results) = mpsc::channel();
         let mut grid = Grid {
-            kept: true,
             worker: Some(Worker {
                 jobs,
                 results,

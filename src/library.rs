@@ -57,6 +57,7 @@ pub struct Snapshot {
     pub page: Page,
     pub sources: Vec<(Source, Option<Status>)>,
     pub sort: Sort,
+    pub grid_view: bool,
     pub filters: ReviewFilters,
     pub scanning: bool,
     pub found: usize,
@@ -156,6 +157,7 @@ pub enum Command {
     Show(Page),
     Refresh,
     Sort(Sort),
+    GridView(bool),
     Filter(ReviewFilters),
     Add {
         paths: Vec<PathBuf>,
@@ -295,10 +297,12 @@ impl Worker {
 
     fn new(catalog: Catalog) -> Result<Self> {
         let sort = catalog.sort()?;
+        let grid_view = catalog.grid_view()?;
         let mut worker = Self {
             catalog,
             state: Snapshot {
                 sort,
+                grid_view,
                 ..Snapshot::default()
             },
             scan: None,
@@ -478,6 +482,10 @@ impl Worker {
             Command::Sort(sort) => {
                 self.catalog.set_sort(sort)?;
                 self.state.sort = sort;
+            }
+            Command::GridView(enabled) => {
+                self.catalog.set_grid_view(enabled)?;
+                self.state.grid_view = enabled;
             }
             Command::Filter(filters) => {
                 if self.state.filters != filters {

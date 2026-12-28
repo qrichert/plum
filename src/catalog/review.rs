@@ -163,6 +163,20 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn grid_view(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT grid_view FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn set_grid_view(&self, enabled: bool) -> Result<()> {
+        self.db
+            .execute("UPDATE settings SET grid_view=?1 WHERE id=1", [enabled])?;
+        Ok(())
+    }
+
     pub fn set_filters(&self, filters: ReviewFilters) -> Result<()> {
         self.db.execute(
             "UPDATE review_filters SET kind=?1,minimum=?2,maximum=?3,duplicates_only=?4 WHERE id=1",
