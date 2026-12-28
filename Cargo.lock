@@ -2296,6 +2296,7 @@ dependencies = [
  "blake3",
  "dirs",
  "eframe",
+ "fastrand",
  "libmpv2",
  "libmpv2-sys",
  "objc2-foundation 0.3.2",

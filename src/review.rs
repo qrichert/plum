@@ -85,6 +85,23 @@ impl Review {
         true
     }
 
+    /// Jump within the pass without changing decisions or skip order.
+    pub fn jump_random(&mut self) -> bool {
+        let target = (self.remaining() == 0).then_some(Decision::Skip);
+        let mut candidates = self.order.iter().enumerate().filter(|&(position, &index)| {
+            position != self.cursor && self.files[index].decision == target
+        });
+        let count = candidates.clone().count();
+        if count == 0 {
+            return false;
+        }
+        let (position, _) = candidates
+            .nth(fastrand::usize(..count))
+            .expect("The offset belongs to the filtered pass");
+        self.cursor = position;
+        true
+    }
+
     pub fn decide(&mut self, decision: Decision) -> bool {
         let Some(&index) = self.order.get(self.cursor) else {
             return false;
@@ -203,6 +220,25 @@ mod tests {
     use std::path::Path;
 
     use super::{Decision, Review};
+
+    #[test]
+    fn random_waits_for_the_last_undecided_file_before_visiting_skips() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into(), "c.png".into()]);
+        review.decide(Decision::Skip);
+        assert!(review.jump_random());
+        assert_eq!(review.current_index(), Some(2));
+        review.decide(Decision::Delete);
+        assert!(!review.jump_random());
+        assert_eq!(review.current_index(), Some(1));
+        review.decide(Decision::Keep);
+        assert!(review.jump_random());
+        assert_eq!(review.current_index(), Some(0));
+        assert_eq!(review.current_decision(), Some(Decision::Skip));
+        assert_eq!(review.skipped(), 1);
+        assert!(!review.jump_random());
+        assert!(review.undo());
+        assert_eq!(review.current_index(), Some(1));
+    }
 
     #[test]
     fn duplicate_paths_keep_their_own_identity_through_a_skipped_pass() {

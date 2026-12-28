@@ -122,7 +122,7 @@ impl Session {
             Self::Files(review) => match action {
                 Action::Decide(decision) => review.decide(decision),
                 Action::Next => review.next(),
-                Action::Random => false,
+                Action::Random => review.jump_random(),
                 Action::Previous => review.previous(),
                 Action::Undo => review.undo(),
                 Action::ReviewSkipped => {
@@ -721,6 +721,25 @@ mod tests {
         assert!(session.apply(Action::Previous));
         assert_eq!(session.preview().unwrap().0, first);
         assert!(session.apply(Action::Decide(Decision::Keep)));
+        assert!(session.apply(Action::Undo));
+        assert_eq!(session.preview().unwrap().0, first);
+    }
+
+    #[test]
+    fn temporary_random_preserves_the_neighbors_and_undo_target() {
+        let mut session = Session::Files(Review::new(vec![
+            "a.jpg".into(),
+            "same.mp4".into(),
+            "same.mp4".into(),
+        ]));
+        let first = session.preview().unwrap().0;
+        assert!(session.apply(Action::Decide(Decision::Keep)));
+        let second = session.preview().unwrap().0;
+        assert!(session.apply(Action::Random));
+        assert_ne!(session.preview().unwrap().0, second);
+        assert!(!session.apply(Action::Next));
+        assert!(session.apply(Action::Previous));
+        assert_eq!(session.preview().unwrap().0, second);
         assert!(session.apply(Action::Undo));
         assert_eq!(session.preview().unwrap().0, first);
     }
