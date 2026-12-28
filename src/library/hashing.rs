@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,11 +14,14 @@ use crate::fingerprint::{Fingerprint, Mode, Reader};
 use crate::scan::{self, Source, Status};
 
 // PERF: Limit both streaming reads and seeks through small files.
-const BYTES_PER_SECOND: u32 = 16 * 1024 * 1024;
+const BACKGROUND: u32 = 16 * 1024 * 1024;
+const FAST: u32 = 80 * 1024 * 1024;
 const OPEN_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) struct Hashing {
     pub playback_busy: Arc<AtomicBool>,
+    fast: Arc<AtomicBool>,
+    bytes_read: Arc<AtomicU64>,
     jobs: SyncSender<Job>,
     results: Receiver<(Job, Outcome)>,
     reading: bool,
@@ -43,6 +46,8 @@ struct Job {
     sources: Arc<[Source]>,
     cancelled: Arc<AtomicBool>,
     playback_busy: Arc<AtomicBool>,
+    fast: Arc<AtomicBool>,
+    bytes_read: Arc<AtomicU64>,
 }
 
 enum Outcome {
@@ -56,6 +61,7 @@ impl Worker {
         let paused = self.catalog.hashing_paused()?;
         let (completed, total) = self.catalog.hash_counts()?;
         self.state.hashing = HashProgress {
+            fast: self.state.hashing.fast,
             paused,
             completed,
             total,
@@ -67,12 +73,20 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn set_fast_hashing(&mut self, fast: bool) -> Result<()> {
+        self.catalog.set_fast_hashing(fast)?;
+        self.state.hashing.fast = fast;
+        self.hashing.fast.store(fast, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(super) fn pause_hashing(&mut self, paused: bool) -> Result<()> {
         self.catalog.pause_hashing(paused)?;
         self.state.hashing.paused = paused;
         if paused {
             self.hashing.cancel();
             self.state.hashing.active = false;
+            self.state.hashing.file_bytes = None;
         } else if !self.state.scanning {
             self.restart_hashing()?;
         }
@@ -86,10 +100,19 @@ impl Worker {
             let (job, outcome) = match self.hashing.results.recv_timeout(Duration::from_millis(10))
             {
                 Ok(pair) => pair,
-                Err(RecvTimeoutError::Timeout) => return Ok(false),
+                Err(RecvTimeoutError::Timeout) => {
+                    let Some((bytes, _)) = &mut self.state.hashing.file_bytes else {
+                        return Ok(false);
+                    };
+                    let latest = self.hashing.bytes_read.load(Ordering::Relaxed);
+                    let changed = latest != *bytes;
+                    *bytes = latest;
+                    return Ok(changed && self.state.page == super::Page::Folders);
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err("File reader stopped.".into()),
             };
             self.hashing.reading = false;
+            self.state.hashing.file_bytes = None;
             if job.cancelled.load(Ordering::Relaxed) {
                 return Ok(false);
             }
@@ -138,7 +161,7 @@ impl Worker {
 }
 
 impl Hashing {
-    pub fn new() -> Self {
+    pub fn new(fast: bool) -> Self {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (send, results) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -156,6 +179,8 @@ impl Hashing {
             results,
             reading: false,
             playback_busy: Arc::default(),
+            fast: Arc::new(AtomicBool::new(fast)),
+            bytes_read: Arc::default(),
             cancelled: Arc::default(),
             sources: Arc::default(),
             unavailable: HashSet::new(),
@@ -218,7 +243,15 @@ impl Hashing {
                 progress.waiting += 1;
                 continue;
             }
+            // Avoid flashing progress for samples and short reads.
+            // One reader owns this counter until the result arrives.
+            self.bytes_read.store(0, Ordering::Relaxed);
+            if mode == Mode::Full && item.file.stamp.size >= u64::from(BACKGROUND) {
+                progress.file_bytes = Some((0, item.file.stamp.size));
+            }
             self.jobs.send(Job {
+                fast: Arc::clone(&self.fast),
+                bytes_read: Arc::clone(&self.bytes_read),
                 item,
                 mode,
                 sources: Arc::clone(&self.sources),
@@ -282,11 +315,16 @@ fn read_job(reader: &mut Reader, job: &Job, next: &mut Instant) -> Outcome {
         return Outcome::Unavailable(root);
     }
     let mut read_at = Instant::now();
+    let mut requested = 0;
     let result = reader.read(&job.item.file, job.mode, |bytes| {
+        // The next request confirms the previous chunk was read.
+        // Partial bytes never count as a completed fingerprint.
+        job.bytes_read.store(requested, Ordering::Relaxed);
+        requested += bytes as u64;
         if !wait_for_disk(job, read_at) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        read_at = Instant::now() + read_duration(bytes);
+        read_at = Instant::now() + read_duration(bytes, job.fast.load(Ordering::Relaxed));
         *next = (*next).max(read_at);
         Ok(())
     });
@@ -312,8 +350,9 @@ fn wait_for_disk(job: &Job, deadline: Instant) -> bool {
     }
 }
 
-fn read_duration(bytes: usize) -> Duration {
-    Duration::from_secs(u64::try_from(bytes).expect("Chunk lengths fit in u64")) / BYTES_PER_SECOND
+fn read_duration(bytes: usize, fast: bool) -> Duration {
+    Duration::from_secs(u64::try_from(bytes).expect("Chunk lengths fit in u64"))
+        / if fast { FAST } else { BACKGROUND }
 }
 
 #[cfg(test)]
@@ -322,8 +361,18 @@ mod tests {
 
     #[test]
     fn throughput_budget_is_per_byte_and_caps_small_file_opens() {
-        assert_eq!(read_duration(1024 * 1024), Duration::from_micros(62_500));
-        assert_eq!(read_duration(16 * 1024 * 1024), Duration::from_secs(1));
+        assert_eq!(
+            read_duration(1024 * 1024, false),
+            Duration::from_micros(62_500)
+        );
+        assert_eq!(
+            read_duration(16 * 1024 * 1024, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            read_duration(80 * 1024 * 1024, true),
+            Duration::from_secs(1)
+        );
         assert_eq!(OPEN_INTERVAL * 20, Duration::from_secs(1));
     }
 }

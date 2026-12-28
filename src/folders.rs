@@ -354,6 +354,20 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                     }
                 });
             });
+            ui.horizontal_wrapped(|ui| {
+                for (fast, label) in [(false, "Background"), (true, "Fast")] {
+                    let selected = fast == state.hashing.fast;
+                    if ui
+                        .add_enabled(!busy, Button::new(label).selected(selected))
+                        .clicked()
+                        && !selected
+                    {
+                        *command = Some(Command::FastHashing(fast));
+                    }
+                }
+                let rate = if state.hashing.fast { 80 } else { 16 };
+                ui.label(RichText::new(format!("Up to {rate} MiB/s")).color(SECONDARY));
+            });
             let status = if progress.paused {
                 "Paused · "
             } else if progress.active {
@@ -368,6 +382,11 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 ))
                 .wrap(),
             );
+            if let Some((read, total)) = progress.file_bytes {
+                let read = crate::catalog::format_size(read);
+                let total = crate::catalog::format_size(total);
+                ui.label(format!("Current file · {read} of {total}"));
+            }
             ui.add(
                 egui::Label::new(
                     RichText::new("Includes known files in unchecked folders.").color(SECONDARY),
@@ -1204,6 +1223,25 @@ mod tests {
     }
 
     #[test]
+    fn folders_show_large_hash_progress_and_offer_both_speeds() {
+        let mut state = Snapshot::default();
+        assert!(matches!(
+            click(&state, false, "Fast"),
+            Some(Command::FastHashing(true))
+        ));
+        state.hashing.fast = true;
+        state.hashing.file_bytes = Some((51_000_000, 2_000_000_000));
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(has_text(&frame, "Current file · 51.0 MB of 2.0 GB"));
+        assert!(has_text(&frame, "Up to 80 MiB/s"));
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
+            click(&state, false, "Background"),
+            Some(Command::FastHashing(false))
+        ));
+    }
+
+    #[test]
     fn folders_show_the_trash_estimate_even_if_the_library_is_empty() {
         let state = Snapshot {
             trashed_bytes: Some(1_200_000),
@@ -1249,8 +1287,20 @@ mod tests {
             }),
             ..Snapshot::default()
         };
-        let (frame, command) = draw(&egui::Context::default(), &state, Vec::new());
-        assert!(command.is_none());
+        // Fit all the rows in the scroll area so egui paints the totals.
+        let frame = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(
+                    show_list(ui, &state, false, &mut Launcher::new())
+                        .1
+                        .is_none()
+                );
+            },
+        );
         assert!(has_text(
             &frame,
             "Includes known files in unchecked folders."

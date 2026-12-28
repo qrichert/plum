@@ -126,12 +126,14 @@ pub enum CopyMarker {
 
 #[derive(Clone, Debug, Default)]
 pub struct HashProgress {
+    pub fast: bool,
     pub paused: bool,
     pub completed: usize,
     pub total: usize,
     pub active: bool,
     pub errors: usize,
     pub waiting: usize,
+    pub file_bytes: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +200,7 @@ pub enum Command {
     StopTrash,
     DismissError,
     HashPause(bool),
+    FastHashing(bool),
     Copies(Token, CopyDirection),
     PrepareDeleteOthers(Token),
     DeleteOthers(Token, Arc<[Token]>),
@@ -352,6 +355,7 @@ impl Worker {
 
     fn new(catalog: Catalog) -> Result<Self> {
         let sort = catalog.sort()?;
+        let fast_hashing = catalog.fast_hashing()?;
         let grid_view = catalog.grid_view()?;
         let sound_enabled = catalog.sound_enabled()?;
         let initial_volume = catalog.volume()?;
@@ -360,6 +364,10 @@ impl Worker {
             catalog,
             state: Snapshot {
                 sort,
+                hashing: HashProgress {
+                    fast: fast_hashing,
+                    ..HashProgress::default()
+                },
                 grid_view,
                 sound_enabled: Some(sound_enabled),
                 initial_volume: Some(initial_volume),
@@ -371,7 +379,7 @@ impl Worker {
             position: 0,
             explicit_preview: false,
             pass: None,
-            hashing: Hashing::new(),
+            hashing: Hashing::new(fast_hashing),
             new_duplicates: false,
             last_totals: Instant::now(),
             copy_review: None,
@@ -587,6 +595,7 @@ impl Worker {
             Command::StopTrash => self.finish_trash()?,
             Command::DismissError => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
+            Command::FastHashing(fast) => self.set_fast_hashing(fast)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
             Command::PrepareDeleteOthers(origin) => self.prepare_delete_others(origin)?,
             Command::DeleteOthers(origin, prepared) => self.delete_others(origin, &prepared)?,
@@ -713,6 +722,7 @@ impl Worker {
         let sources = self.catalog.sources()?;
         self.hashing.cancel();
         self.state.hashing = HashProgress {
+            fast: self.state.hashing.fast,
             paused: self.catalog.hashing_paused()?,
             ..HashProgress::default()
         };

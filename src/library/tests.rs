@@ -2748,6 +2748,43 @@ fn replacement_after_opening_the_popup_cannot_be_revealed() {
 }
 
 #[test]
+fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
+    let dir = Fixture::new();
+    let size = 16 * 1024 * 1024;
+    fs::File::create(dir.0.join("video.mp4"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let mut worker = start_review(&dir);
+    assert!(!worker.state.hashing.fast);
+    worker.handle(Command::Show(Page::Folders)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker
+        .state
+        .hashing
+        .file_bytes
+        .is_none_or(|(read, _)| read == 0)
+    {
+        assert!(worker.state.hashing.active && Instant::now() < deadline);
+        worker.hash_step().unwrap();
+    }
+    let progress = worker.state.hashing.file_bytes;
+    assert_eq!(progress.unwrap().1, size);
+    worker.handle(Command::FastHashing(true)).unwrap();
+    assert_eq!(worker.state.hashing.file_bytes, progress);
+    assert_eq!(worker.state.hashing.completed, 0);
+    finish_hashing(&mut worker);
+    assert_eq!(worker.state.hashing.completed, 1);
+    assert!(worker.state.hashing.file_bytes.is_none());
+    drop(worker);
+    let mut worker = open(&dir);
+    assert!(worker.state.hashing.fast);
+    worker.handle(Command::FastHashing(false)).unwrap();
+    drop(worker);
+    assert!(!open(&dir).state.hashing.fast);
+}
+
+#[test]
 fn a_pause_while_playback_has_priority_survives_restart() {
     let dir = Fixture::new();
     let mut worker = with_unchecked_copy(&dir);

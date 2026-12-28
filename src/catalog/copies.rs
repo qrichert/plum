@@ -43,6 +43,20 @@ pub(super) const PENDING: &str = "SELECT id FROM visible_files WHERE digest IS N
     AND id>?1 ORDER BY id LIMIT 64";
 
 impl Catalog {
+    pub fn fast_hashing(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT fast_hashing FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn set_fast_hashing(&self, fast: bool) -> Result<()> {
+        self.db
+            .execute("UPDATE settings SET fast_hashing=?1 WHERE id=1", [fast])?;
+        Ok(())
+    }
+
     pub fn hashing_paused(&self) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT hashing_paused FROM settings WHERE id=1",
