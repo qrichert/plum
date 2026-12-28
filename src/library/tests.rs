@@ -2044,6 +2044,156 @@ fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
 }
 
 #[test]
+fn saved_path_export_uses_the_whole_tab_order_despite_a_selection() {
+    for (page, decision) in [
+        (Page::Kept, Decision::Keep),
+        (Page::Skipped, Decision::Skip),
+        (Page::Rejected, Decision::Delete),
+    ] {
+        let dir = Fixture::new();
+        let checked = dir.0.join("checked");
+        let unchecked = dir.0.join("unchecked");
+        let excluded = checked.join("private");
+        fs::create_dir_all(&excluded).unwrap();
+        fs::create_dir(&unchecked).unwrap();
+        let mut expected = Vec::new();
+        for index in 0..PAGE_SIZE {
+            let file = media(&dir, &format!("checked/{index:03} photo.jpg"), index + 3);
+            expected.push(file.path);
+        }
+        if page == Page::Skipped {
+            expected.reverse();
+        }
+        media(&dir, "checked/private/omit.jpg", 2);
+        let unchecked_name = if cfg!(unix) {
+            "unchecked/keep\tvisible.jpg"
+        } else {
+            "unchecked/keep visible.jpg"
+        };
+        let other = media(&dir, unchecked_name, 1);
+        if !other.can_resume_exact_match() {
+            return;
+        }
+        expected.push(other.path.clone());
+
+        let mut worker = open(&dir);
+        worker
+            .handle(Command::Add {
+                paths: vec![checked, unchecked.clone()],
+                exclude: false,
+            })
+            .unwrap();
+        finish(&mut worker);
+        worker.handle(Command::Show(Page::Review)).unwrap();
+        worker.update_snapshot().unwrap();
+        for _ in 0..PAGE_SIZE + 2 {
+            decide(&mut worker, decision);
+        }
+        worker
+            .handle(Command::Add {
+                paths: vec![excluded],
+                exclude: true,
+            })
+            .unwrap();
+        finish(&mut worker);
+        let source = worker
+            .state
+            .sources
+            .iter()
+            .find(|(source, _)| source.path == unchecked)
+            .unwrap()
+            .0
+            .id;
+        worker.handle(Command::Toggle(source, false)).unwrap();
+        finish(&mut worker);
+
+        worker.handle(Command::Show(page)).unwrap();
+        worker.update_snapshot().unwrap();
+        let row = worker.state.rows[0].clone();
+        let select = if page == Page::Rejected {
+            Command::Select(Selection::File(row.token, row.file.path), true)
+        } else {
+            Command::Saved(SavedAction::File(row.token, row.file.path, true))
+        };
+        worker.handle(select).unwrap();
+        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(worker.state.rows.len(), 1);
+        assert_eq!(worker.state.rows[0].file.path, other.path);
+        assert!(!worker.state.rows[0].available);
+        let selection = if page == Page::Rejected {
+            worker.state.selection.chosen()
+        } else {
+            worker.state.saved_selected
+        };
+        assert_eq!(selection, 1);
+
+        let destination = dir.0.join("paths.txt");
+        worker
+            .handle(Command::ExportPaths(page, destination.clone()))
+            .unwrap();
+        let exported = fs::read_to_string(destination).unwrap();
+        let expected = expected
+            .iter()
+            .map(|path| path.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(exported, expected.join("\n") + "\n", "{page:?}");
+        assert_eq!(worker.state.offset, PAGE_SIZE);
+    }
+}
+
+#[test]
+fn saved_path_export_rejects_stale_pages_scanning_and_inspection() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let reliable = Observation::read(path(&worker)).unwrap().reliable;
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Keep);
+    let destination = dir.0.join("paths.txt");
+    let export = |page| Command::ExportPaths(page, destination.clone());
+    assert!(worker.handle(export(Page::Review)).is_err());
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    assert!(worker.handle(export(Page::Skipped)).is_err());
+    worker.handle(Command::Refresh).unwrap();
+    assert!(worker.handle(export(Page::Kept)).is_err());
+    finish(&mut worker);
+    if reliable {
+        worker.handle(Command::Show(Page::Rejected)).unwrap();
+        worker
+            .handle(Command::Select(Selection::All, true))
+            .unwrap();
+        worker.handle(Command::Inspect).unwrap();
+        assert!(worker.handle(export(Page::Rejected)).is_err());
+        finish_inspection(&mut worker);
+        assert!(worker.handle(export(Page::Rejected)).is_err());
+    }
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_path_export_preserves_an_existing_file_if_a_path_cannot_be_written() {
+    let dir = Fixture::new();
+    media(&dir, "a.jpg", 1);
+    media(&dir, "z\nextra line.jpg", 2);
+    let mut worker = start_review(&dir);
+    decide(&mut worker, Decision::Keep);
+    decide(&mut worker, Decision::Keep);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rows.len(), 2);
+
+    let destination = dir.0.join("paths.txt");
+    fs::write(&destination, b"previous export\n").unwrap();
+    assert!(
+        worker
+            .handle(Command::ExportPaths(Page::Kept, destination.clone()))
+            .is_err()
+    );
+    assert_eq!(fs::read(destination).unwrap(), b"previous export\n");
+}
+
+#[test]
 fn saved_reset_is_durable_and_undoable() {
     let dir = Fixture::new();
     let mut worker = review(&dir);

@@ -194,6 +194,24 @@ fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_dr
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn path_export_reports_non_utf8_names_without_lossy_conversion() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    let mut file = observation(1);
+    file.path
+        .set_file_name(std::ffi::OsStr::from_bytes(b"z\xff.mp4"));
+    catalog.merge(&[file]).unwrap();
+    let token = catalog.current(1).unwrap().unwrap();
+    catalog.change(token, Some(Decision::Keep)).unwrap();
+    let mut bytes = Vec::new();
+    assert!(catalog.export_paths(Decision::Keep, &mut bytes).is_err());
+    assert_eq!(bytes, b"");
+}
+
 #[test]
 fn kept_selection_rolls_back_every_action_if_a_selected_name_changes() {
     let dir = Fixture::new();

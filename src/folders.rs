@@ -721,6 +721,30 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
             });
         }
         if state.inspection.is_none() {
+            if ui
+                .add_ready(
+                    busy,
+                    !state.scanning && !state.rows.is_empty(),
+                    Button::new("Export paths…"),
+                )
+                .on_hover_text("Save all paths in this tab, one per line")
+                .clicked()
+            {
+                let name = match state.page {
+                    Page::Kept => "kept.txt",
+                    Page::Skipped => "skipped.txt",
+                    Page::Rejected => "deleted.txt",
+                    Page::Review | Page::Folders => unreachable!(),
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export all paths in this tab")
+                    .add_filter("Plain text", &["txt"])
+                    .set_file_name(name)
+                    .save_file()
+                {
+                    *command = Some(Command::ExportPaths(state.page, path));
+                }
+            }
             ui.label(
                 RichText::new(format!(
                     "{} total",
@@ -1606,6 +1630,23 @@ mod tests {
                 Some(Command::GridView(false))
             ));
             assert!(click(&state, false, "Grid").is_none());
+        }
+    }
+
+    #[test]
+    fn saved_tabs_offer_path_export_in_both_layouts() {
+        for page in [Page::Kept, Page::Skipped, Page::Rejected] {
+            for grid_view in [true, false] {
+                let state = Snapshot {
+                    page,
+                    grid_view,
+                    ..Snapshot::default()
+                };
+                let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+                let shown = has_text(&frame, "Export paths…");
+                frame.drop_without_applying_deltas();
+                assert!(shown, "{page:?} grid {grid_view}");
+            }
         }
     }
 

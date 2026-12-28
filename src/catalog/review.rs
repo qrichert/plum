@@ -1,11 +1,12 @@
 //! Update decisions, undo history and the current queue atomically.
 
+use std::io::Write;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 
 use super::{Catalog, IndexedFile, Rejection, Result, copies::indexed_file};
-use crate::identity::{Observation, encode};
+use crate::identity::{Observation, decode, encode};
 use crate::review::Decision;
 use crate::scan::{self, MediaKind, Source};
 
@@ -443,6 +444,29 @@ impl Catalog {
             [],
             |row| row.get(0),
         )?)
+    }
+
+    /// Stream every page in display order, independent of selection.
+    pub fn export_paths(&self, decision: Decision, output: &mut impl Write) -> Result<()> {
+        let query = if decision == Decision::Delete {
+            "SELECT path FROM rejections ORDER BY volume,parent,path,id".to_owned()
+        } else {
+            let (filter, order) = saved_query(decision);
+            format!("SELECT f.path FROM visible_files f WHERE {filter} ORDER BY {order}")
+        };
+        let mut statement = self.db.prepare(&query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let path = decode(row.get(0)?);
+            let line = path
+                .to_str()
+                .ok_or("Cannot export a path that isn’t valid UTF-8.")?;
+            if line.contains(['\n', '\r']) {
+                return Err("Cannot export a path containing a line break.".into());
+            }
+            writeln!(output, "{line}")?;
+        }
+        Ok(())
     }
 
     pub fn saved(&self, decision: Decision, offset: usize, limit: usize) -> Result<Vec<Saved>> {

@@ -1,6 +1,7 @@
 //! Run library commands and background discovery without blocking egui.
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{
@@ -205,6 +206,7 @@ pub enum Command {
     Refresh,
     Sort(Sort),
     GridView(bool),
+    ExportPaths(Page, PathBuf),
     Sound(bool),
     Filter(ReviewFilters),
     Add {
@@ -600,6 +602,7 @@ impl Worker {
                 }
             }
             Command::Offset(offset) => self.state.offset = offset,
+            Command::ExportPaths(page, path) => self.export_paths(page, &path)?,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Saved(action) => self.saved_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
@@ -644,6 +647,39 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    fn export_paths(&self, page: Page, path: &Path) -> Result<()> {
+        if self.state.page != page || self.state.scanning || self.state.inspection.is_some() {
+            return Err("Return to the saved tab after scanning to export its paths.".into());
+        }
+        let decision = match page {
+            Page::Kept => Decision::Keep,
+            Page::Skipped => Decision::Skip,
+            Page::Rejected => Decision::Delete,
+            _ => return Err("Choose Kept, Skipped or Deleted to export paths.".into()),
+        };
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            return Err("Choose a .txt file for the exported paths.".into());
+        }
+        // A late encoding or write error must leave an existing list
+        // intact. Keep the temporary file on the same filesystem.
+        let temporary = path.with_file_name(format!(".plum-{:016x}.tmp", fastrand::u64(..)));
+        let file = fs::File::create_new(&temporary)?;
+        let save = || -> Result<()> {
+            let mut writer = BufWriter::new(file);
+            self.catalog.export_paths(decision, &mut writer)?;
+            writer.flush()?;
+            drop(writer);
+            fs::rename(&temporary, path)?;
+            Ok(())
+        };
+        save().inspect_err(|_| {
+            let _ = fs::remove_file(temporary);
+        })
     }
 
     fn show_page(&mut self, page: Page) -> Result<()> {
