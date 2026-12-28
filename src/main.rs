@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 launcher: Launcher::new(),
                 grid: folders::Grid::default(),
                 buttons: review_button::Buttons::new(&creation.egui_ctx),
-                last_interaction: 0.0,
+                transport: controls::Panel::default(),
                 requested_fullscreen: None,
                 fullscreen_ready_at: 0.0,
             }))
@@ -77,7 +77,7 @@ struct PlayerApp<'a> {
     launcher: Launcher,
     grid: folders::Grid,
     buttons: review_button::Buttons,
-    last_interaction: f64,
+    transport: controls::Panel,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
 }
@@ -273,13 +273,8 @@ impl eframe::App for PlayerApp<'_> {
                     self.player.image_controls(ui, viewport, idle);
                 }
                 State::Video => {
-                    let controls = controls::show(
-                        ui,
-                        viewport,
-                        &self.player,
-                        fullscreen,
-                        &mut self.last_interaction,
-                    );
+                    let controls =
+                        controls::show(ui, viewport, &self.player, fullscreen, &mut self.transport);
                     if !waiting && !copies_open {
                         action = controls.or(action);
                     }

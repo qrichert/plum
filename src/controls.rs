@@ -3,43 +3,39 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Button, Color32, FontId, Pos2, Rect, Shape, Slider, Stroke, Ui, pos2, vec2,
+    self, Align2, Button, Color32, FontId, Pos2, Rect, Shape, Slider, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 use super::{Action, Playback, Player};
+
+#[derive(Default)]
+pub struct Panel {
+    last_interaction: f64,
+    // Fraction of the space left after fitting the panel. Keep its
+    // position through fullscreen changes without saving it to disk.
+    placement: Option<Vec2>,
+}
 
 pub fn show(
     ui: &mut Ui,
     viewport: Rect,
     player: &Player<'_>,
     fullscreen: bool,
-    last_interaction: &mut f64,
+    panel: &mut Panel,
 ) -> Option<Action> {
-    let center = pos2(viewport.center().x, viewport.bottom() - 69.0);
-    let bounds = Rect::from_center_size(center, vec2((viewport.width() - 24.0).min(520.0), 78.0));
+    let bounds = panel.bounds(viewport);
     let paused = player.paused();
-    let (now, active) = ui.input(|input| {
-        let active = input.pointer.is_decidedly_dragging()
-            || input
-                .pointer
-                .hover_pos()
-                .is_some_and(|p| bounds.contains(p))
-            || input
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::Key { .. }));
-        (input.time, active)
-    });
-    if active || paused || ui.memory(|m| m.focused().is_some()) {
-        *last_interaction = now;
-    }
-    // Hide the panel after two seconds of uninterrupted playback.
-    if now - *last_interaction > 2.0 {
+    if !panel.visible(ui, bounds, paused) {
         return None;
     }
+    let bounds = panel.interact(ui, viewport, bounds);
+    let center = bounds.center();
     let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt("transport").max_rect(bounds));
     ui.painter()
         .rect_filled(bounds, 12, Color32::from_rgba_unmultiplied(44, 44, 50, 222));
+    let grip = Rect::from_center_size(bounds.center_top() + vec2(0.0, 5.0), vec2(36.0, 3.0));
+    ui.painter()
+        .rect_filled(grip, 2, Color32::from_white_alpha(110));
     ui.spacing_mut().slider_rail_height = 4.0;
     ui.visuals_mut().selection.bg_fill = Color32::from_rgb(35, 122, 246);
     ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(110);
@@ -114,6 +110,101 @@ pub fn show(
     )
     .map(Action::Playback)
     .or(action)
+}
+
+impl Panel {
+    fn bounds(&self, viewport: Rect) -> Rect {
+        let size = vec2((viewport.width() - 24.0).min(520.0), 78.0);
+        let space = (viewport.size() - size).max(Vec2::ZERO);
+        let offset = self.placement.map_or_else(
+            || vec2(space.x * 0.5, (space.y - 30.0).max(0.0)),
+            |placement| placement * space,
+        );
+        Rect::from_min_size(viewport.min + offset, size)
+    }
+
+    fn visible(&mut self, ui: &Ui, bounds: Rect, paused: bool) -> bool {
+        let (now, active) = ui.input(|input| {
+            let active = input.pointer.is_decidedly_dragging()
+                || input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| bounds.contains(p))
+                || input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::Key { .. }));
+            (input.time, active)
+        });
+        if active || paused || ui.memory(|m| m.focused().is_some()) {
+            self.last_interaction = now;
+        }
+        // Hide the panel after two seconds of uninterrupted playback.
+        now - self.last_interaction <= 2.0
+    }
+
+    fn interact(&mut self, ui: &mut Ui, viewport: Rect, bounds: Rect) -> Rect {
+        use egui::{CursorIcon, Key, Modifiers, Sense};
+
+        // Register the background first so sliders and buttons get
+        // their own gestures wherever they overlap the panel.
+        let response = ui.interact(
+            bounds,
+            ui.make_persistent_id("move transport"),
+            Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, "Move playback controls")
+        });
+        let mut delta = response.drag_delta();
+        if response.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            delta += ui.input_mut(|input| {
+                let mut arrow = |key| f32::from(input.consume_key(Modifiers::NONE, key));
+                vec2(
+                    arrow(Key::ArrowRight) - arrow(Key::ArrowLeft),
+                    arrow(Key::ArrowDown) - arrow(Key::ArrowUp),
+                ) * 12.0
+            });
+        }
+        let reset = response.double_clicked()
+            || (response.clicked() && response.interact_pointer_pos().is_none());
+        if reset {
+            self.placement = None;
+        } else if delta != Vec2::ZERO {
+            let room = (viewport.size() - bounds.size()).max(Vec2::splat(1.0));
+            self.placement = Some(
+                ((bounds.min - viewport.min + delta) / room).clamp(Vec2::ZERO, Vec2::splat(1.0)),
+            );
+        }
+        let moved = self.bounds(viewport);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                moved,
+                12,
+                (2.0, Color32::from_rgb(99, 175, 255)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let cursor = if response.dragged() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        };
+        response.on_hover_and_drag_cursor(cursor).on_hover_text(
+            "Drag or use the arrow keys to move. Double-click or press Enter to reset.",
+        );
+        moved
+    }
 }
 
 fn volume(ui: &mut Ui, x: f32, y: f32, player: &Player<'_>) -> Option<Action> {
@@ -286,6 +377,95 @@ fn clock(seconds: f64) -> String {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn dragging_the_panel_clamps_it_and_preserves_placement_on_resize() {
+        let context = egui::Context::default();
+        let mut panel = Panel::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 540.0));
+        let initial = panel.bounds(viewport);
+        assert_eq!(initial.center(), pos2(450.0, 471.0));
+        let start = initial.center_top() + vec2(0.0, 5.0);
+        let mut frame = |events| {
+            let input = RawInput {
+                screen_rect: Some(viewport),
+                events,
+                ..RawInput::default()
+            };
+            context
+                .run_ui(input, |ui| {
+                    let bounds = panel.bounds(viewport);
+                    panel.interact(ui, viewport, bounds);
+                })
+                .drop_without_applying_deltas();
+            panel.bounds(viewport)
+        };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        let moved = frame(vec![Event::PointerMoved(pos2(-30.0, -20.0))]);
+        assert_eq!(moved.min, viewport.min);
+        assert!(viewport.contains_rect(moved));
+        let small = Rect::from_min_size(pos2(0.0, 125.0), vec2(430.0, 108.0));
+        assert_eq!(panel.bounds(small).min, small.min);
+        assert!(small.contains_rect(panel.bounds(small)));
+    }
+
+    #[test]
+    fn dragging_the_timeline_leaves_the_panel_in_place() {
+        let context = egui::Context::default();
+        let mut panel = Panel::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 540.0));
+        let initial = panel.bounds(viewport);
+        let point = initial.center_bottom() - vec2(60.0, 19.0);
+        let mut action = None;
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(point), button(point, true)],
+            vec![Event::PointerMoved(point + vec2(100.0, 5.0))],
+        ] {
+            let input = RawInput {
+                screen_rect: Some(viewport),
+                events,
+                ..RawInput::default()
+            };
+            context
+                .run_ui(input, |ui| {
+                    let bounds = panel.interact(ui, viewport, initial);
+                    assert_eq!(bounds, initial);
+                    action = timeline(ui, bounds, Some(0.0), Some(100.0), false);
+                })
+                .drop_without_applying_deltas();
+        }
+        assert!(matches!(action, Some(Playback::Preview(_))));
+    }
+
+    #[test]
+    fn keyboard_moves_and_resets_the_focused_panel() {
+        let context = egui::Context::default();
+        let mut panel = Panel::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 540.0));
+        let initial = panel.bounds(viewport);
+        let mut frame = |events| {
+            context
+                .run_ui(
+                    RawInput {
+                        screen_rect: Some(viewport),
+                        events,
+                        ..RawInput::default()
+                    },
+                    |ui| {
+                        let bounds = panel.bounds(viewport);
+                        panel.interact(ui, viewport, bounds);
+                    },
+                )
+                .drop_without_applying_deltas();
+            panel.bounds(viewport)
+        };
+        frame(vec![]);
+        frame(vec![key(Key::Tab)]);
+        assert!(frame(vec![key(Key::ArrowUp)]).top() < initial.top());
+        assert_eq!(frame(vec![key(Key::Enter)]), initial);
+    }
 
     #[test]
     fn clicking_seeks_on_press_and_paints_the_target_clock_in_the_same_frame() {
