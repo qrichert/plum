@@ -367,10 +367,12 @@ fn read_stamp(row: &Row<'_>) -> rusqlite::Result<Stamp> {
 
 fn admit(db: &Connection, id: i64) -> Result<()> {
     db.prepare_cached(
-        "INSERT INTO eligible(id,size,modified,path,mark)
-        SELECT id,size,modified,path,mark FROM files WHERE id=?1 AND missing=0
+        "INSERT INTO eligible(id,size,modified,path,mark,seen)
+        SELECT id,size,modified,path,mark,
+        EXISTS(SELECT 1 FROM seen s WHERE s.id=f.id AND s.revision=f.revision)
+        FROM files f WHERE id=?1 AND missing=0
         ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified=excluded.modified,
-        path=excluded.path,mark=excluded.mark",
+        path=excluded.path,mark=excluded.mark,seen=excluded.seen",
     )?
     .execute([id])?;
     Ok(())

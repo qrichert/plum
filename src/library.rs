@@ -249,11 +249,16 @@ impl Library {
     }
 }
 
+struct Visit {
+    token: Token,
+    copy: bool,
+}
+
 struct Worker {
     catalog: Catalog,
     state: Snapshot,
     scan: Option<Receiver<Batch>>,
-    history: Vec<Token>,
+    history: Vec<Visit>,
     position: usize,
     pass: Option<i64>,
     hashing: Hashing,
@@ -672,6 +677,9 @@ impl Worker {
             Action::ReviewSkipped if current.is_none() => {
                 self.pass = self.catalog.skip_limit()?;
                 self.catalog.begin_pass()?;
+                // Skip order can differ from the first visit order.
+                // Only retrace visits made in this pass.
+                self.history.clear();
             }
             Action::Next => self.browse(true)?,
             Action::Previous => self.browse(false)?,
@@ -704,36 +712,59 @@ impl Worker {
     }
 
     fn browse(&mut self, forward: bool) -> Result<()> {
+        let origin = self.copy_review.as_ref().map(|review| review.group.origin);
         if forward && self.advance_copy()? {
             return Ok(());
+        }
+        if self.pass.is_none()
+            && let Some(item) = &self.state.current
+        {
+            if forward && let Some(origin) = origin {
+                return self.browse_selection(origin, true);
+            }
+            // An explicit copy detour may include unchecked files.
+            // Only those edges follow visit order in a normal pass.
+            let adjacent = self.adjacent(self.position, forward);
+            if !self.history[self.position].copy && !adjacent.is_some_and(|visit| visit.copy) {
+                return self.browse_selection(item.token, forward);
+            }
         }
         let mut position = if self.state.current.is_none() {
             self.history.len()
         } else {
             self.position
         };
-        loop {
-            let next = if forward {
-                position.checked_add(1)
-            } else {
-                position.checked_sub(1)
-            };
-            let Some(index) = next.filter(|&index| index < self.history.len()) else {
-                break;
-            };
-            position = index;
-            let previous = self.history[index];
+        while let Some(visit) = self.adjacent(position, forward) {
+            let previous = visit.token;
             if let Some(token) = self.catalog.current(previous.id)?
                 && token.revision == previous.revision
                 && let Some(file) = self.catalog.verify(token)?
             {
-                self.position = index;
-                self.present(token, &file)?;
-                return Ok(());
+                return self.present(token, &file);
             }
+            position = if forward { position + 1 } else { position - 1 };
         }
         if forward && self.state.current.is_some() {
             self.advance(true)?;
+        }
+        Ok(())
+    }
+
+    fn adjacent(&self, position: usize, forward: bool) -> Option<&Visit> {
+        let index = if forward {
+            position + 1
+        } else {
+            position.checked_sub(1)?
+        };
+        self.history.get(index)
+    }
+
+    fn browse_selection(&mut self, anchor: Token, forward: bool) -> Result<()> {
+        while let Some(next) = self.catalog.browse(self.state.sort, anchor.id, forward)? {
+            if let Some(file) = self.catalog.verify(next)? {
+                return self.present(next, &file);
+            }
+            self.withdraw_offline_sources()?;
         }
         Ok(())
     }
@@ -764,11 +795,11 @@ impl Worker {
         self.position = if let Some(index) = self
             .history
             .iter()
-            .rposition(|old| old.id == token.id && old.revision == token.revision)
+            .rposition(|old| old.token.id == token.id && old.token.revision == token.revision)
         {
             index
         } else {
-            self.history.push(token);
+            self.history.push(Visit { token, copy: false });
             self.history.len() - 1
         };
         self.state.current = Some(Item {

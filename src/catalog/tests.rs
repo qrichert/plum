@@ -664,28 +664,34 @@ fn successors_follow_the_same_order_as_the_queue_including_ties_and_missing_date
 }
 
 #[test]
-fn successor_lookup_seeks_the_ordered_index() {
+fn neighbor_lookups_seek_the_ordered_index_in_both_directions() {
     let dir = Fixture::new();
     let catalog = Catalog::open(&dir.database()).unwrap();
     for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
-        let mut query = catalog
-            .db
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", sort.after()))
-            .unwrap();
-        let values = vec![1; query.parameter_count()];
-        let plan = query
-            .query_map(rusqlite::params_from_iter(values), |row| {
-                row.get::<_, String>(3)
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        println!("{plan:?}");
-        assert!(
-            plan[0].contains("SEARCH eligible") && plan[0].contains(",id)>"),
-            "{plan:?}"
-        );
-        assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")));
+        for direction in [
+            review::Neighbor::Pending,
+            review::Neighbor::Next,
+            review::Neighbor::Previous,
+        ] {
+            let mut query = catalog
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", sort.neighbor(direction)))
+                .unwrap();
+            let values = vec![1; query.parameter_count()];
+            let plan = query
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            println!("{plan:?}");
+            assert!(
+                plan[0].contains("SEARCH eligible") && plan[0].contains(",id)"),
+                "{plan:?}"
+            );
+            assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")));
+        }
     }
 }
 
@@ -704,6 +710,7 @@ fn large_index_uses_ordered_lookups() {
         catalog.merge(&files).unwrap();
     }
     println!("100,000 observations in {:?}", start.elapsed());
+    check_middle_neighbors(&catalog);
     let start = Instant::now();
     for _ in 0..10 {
         for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
@@ -789,6 +796,16 @@ fn large_index_uses_ordered_lookups() {
             .any(|step| step.contains("SEARCH f USING INDEX by_digest"))
     );
     assert!(!plan.iter().any(|step| step.starts_with("SCAN f ")));
+}
+
+fn check_middle_neighbors(catalog: &Catalog) {
+    for sort in [Sort::Largest, Sort::Newest, Sort::Path] {
+        for forward in [true, false] {
+            let next = catalog.browse(sort, 50_000, forward).unwrap().unwrap();
+            let back = catalog.browse(sort, next.id, !forward).unwrap().unwrap();
+            assert_eq!(back.id, 50_000);
+        }
+    }
 }
 
 fn observation(index: u64) -> Observation {

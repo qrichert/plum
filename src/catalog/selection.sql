@@ -1,3 +1,7 @@
+-- Correction history survives a refresh, but never a replacement
+-- or a new session. Skipped passes have their own visited flag.
+CREATE TEMP TABLE seen (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+
 -- The normal queue contains verified files in the current selection.
 CREATE TEMP TABLE eligible (
     id INTEGER PRIMARY KEY,
@@ -6,6 +10,7 @@ CREATE TEMP TABLE eligible (
     path BLOB NOT NULL,
     mark INTEGER NOT NULL,
     visited INTEGER NOT NULL DEFAULT 0,
+    seen INTEGER NOT NULL DEFAULT 0,
     -- PERF: Ascending keys let SQLite seek a whole tuple, including
     -- the ID tie-breaker. Bitwise inversion reverses every signed
     -- timestamp exactly, even the smallest one. Undated files go last.
@@ -15,9 +20,12 @@ CREATE TEMP TABLE eligible (
 -- PERF: An alias for SQLite's rowid would exclude the ID from
 -- tuple seeks and force a scan through ties.
 ) WITHOUT ROWID;
-CREATE INDEX largest ON eligible(size_order, id) WHERE mark = 0;
-CREATE INDEX newest ON eligible(undated, date_order, id) WHERE mark = 0;
-CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0;
+CREATE INDEX largest ON eligible(size_order, id) WHERE mark = 0 OR seen;
+CREATE INDEX newest ON eligible(undated, date_order, id) WHERE mark = 0 OR seen;
+CREATE INDEX by_path ON eligible(path, id) WHERE mark = 0 OR seen;
+-- PERF: Count pending files without looking up the mark of every
+-- row in a browsing index, including those kept for corrections.
+CREATE INDEX remaining ON eligible(id) WHERE mark = 0;
 CREATE INDEX deferred ON eligible(mark) WHERE mark > 0;
 
 -- Explicitly visited copies participate in history and Undo without

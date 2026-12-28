@@ -16,6 +16,13 @@ pub enum Sort {
     Path,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Neighbor {
+    Pending,
+    Next,
+    Previous,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     pub id: i64,
@@ -197,7 +204,7 @@ impl Catalog {
                 )
                 .optional()?
         } else {
-            self.next_fresh_after(sort, item.id)?
+            return self.neighbor(sort, item.id, Neighbor::Pending);
         };
         match id {
             Some(id) => self.current(id),
@@ -205,7 +212,16 @@ impl Catalog {
         }
     }
 
-    fn next_fresh_after(&self, sort: Sort, id: i64) -> Result<Option<i64>> {
+    pub fn browse(&self, sort: Sort, id: i64, forward: bool) -> Result<Option<Token>> {
+        let direction = if forward {
+            Neighbor::Next
+        } else {
+            Neighbor::Previous
+        };
+        self.neighbor(sort, id, direction)
+    }
+
+    fn neighbor(&self, sort: Sort, id: i64, direction: Neighbor) -> Result<Option<Token>> {
         // PERF: Bind each component. A tuple subquery only seeks
         // the first column, which for dates is just a missing flag.
         let sql = format!("SELECT {} FROM eligible WHERE id=?1", sort.key());
@@ -221,11 +237,15 @@ impl Catalog {
         let Some(key) = key else {
             return Ok(None);
         };
-        Ok(self
+        let next = self
             .db
-            .prepare_cached(&sort.after())?
+            .prepare_cached(&sort.neighbor(direction))?
             .query_row(params_from_iter(key), |row| row.get(0))
-            .optional()?)
+            .optional()?;
+        match next {
+            Some(id) => self.current(id),
+            None => Ok(None),
+        }
     }
 
     pub fn current(&self, id: i64) -> Result<Option<Token>> {
@@ -240,8 +260,14 @@ impl Catalog {
     }
 
     pub fn visit(&self, item: Token) -> Result<()> {
-        self.db
-            .execute("UPDATE eligible SET visited=1 WHERE id=?1", [item.id])?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO seen(id,revision) VALUES(?1,?2)",
+            params![item.id, item.revision],
+        )?;
+        self.db.execute(
+            "UPDATE eligible SET visited=1,seen=1 WHERE id=?1",
+            [item.id],
+        )?;
         Ok(())
     }
 
@@ -359,12 +385,21 @@ impl Sort {
         )
     }
 
-    pub(super) fn after(self) -> String {
+    pub(super) fn neighbor(self, direction: Neighbor) -> String {
         let key = self.key();
         let values = if self == Self::Newest { "?,?,?" } else { "?,?" };
+        let (filter, comparison, order) = match direction {
+            Neighbor::Pending => ("mark=0", ">", key.to_owned()),
+            Neighbor::Next => ("mark=0 OR seen", ">", key.to_owned()),
+            Neighbor::Previous => (
+                "mark=0 OR seen",
+                "<",
+                format!("{} DESC", key.replace(',', " DESC,")),
+            ),
+        };
         format!(
-            "SELECT id FROM eligible WHERE mark=0 AND ({key}) > ({values})
-             ORDER BY {key} LIMIT 1"
+            "SELECT id FROM eligible WHERE ({filter}) AND ({key}) {comparison} ({values})
+             ORDER BY {order} LIMIT 1"
         )
     }
 

@@ -179,6 +179,7 @@ impl Worker {
                 }
                 self.catalog.admit_copy(item.token)?;
                 self.present(item.token, &item.file)?;
+                self.history[self.position].copy = true;
                 self.copy_review = Some(review);
                 return Ok(true);
             }

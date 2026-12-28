@@ -605,6 +605,132 @@ fn browsing_forward_preserves_bypassed_files() {
 }
 
 #[test]
+fn sorting_replaces_both_neighbors_without_changing_the_preview_or_undo() {
+    let dir = Fixture::new();
+    let a = media(&dir, "a.jpg", 4);
+    let b = media(&dir, "b.jpg", 2);
+    let c = media(&dir, "c.jpg", 3);
+    let d = media(&dir, "d.jpg", 1);
+    let mut worker = start_review(&dir);
+    assert_eq!(path(&worker), a.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), c.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), b.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), c.path);
+
+    let before_sort = worker.state.clone();
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.preview(), before_sort.preview());
+    for (action, expected) in [
+        (Action::Next, &d),
+        (Action::Next, &d),
+        (Action::Previous, &c),
+        (Action::Previous, &b),
+        (Action::Previous, &a),
+        (Action::Previous, &a),
+    ] {
+        act(&mut worker, action);
+        assert_eq!(path(&worker), expected.path);
+    }
+    assert_eq!(worker.state.undo, before_sort.undo);
+
+    worker.handle(Command::Sort(Sort::Largest)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), a.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), c.path);
+}
+
+#[test]
+fn sorting_during_a_skipped_pass_keeps_skip_order_even_after_browsing() {
+    let dir = Fixture::new();
+    let first = media(&dir, "a.jpg", 3);
+    let second = media(&dir, "b.jpg", 2);
+    let third = media(&dir, "c.jpg", 1);
+    let mut worker = start_review(&dir);
+    act(&mut worker, Action::Next);
+    act(&mut worker, Action::Next);
+    for expected in [&third, &first, &second] {
+        assert_eq!(path(&worker), expected.path);
+        decide(&mut worker, Decision::Skip);
+    }
+    act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(path(&worker), third.path);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), first.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), third.path);
+}
+
+#[test]
+fn sorted_browsing_includes_an_unseen_predecessor_and_updates_for_new_batches() {
+    let dir = Fixture::new();
+    let first = media(&dir, "a.jpg", 2);
+    let middle = media(&dir, "c.jpg", 3);
+    let last = media(&dir, "e.jpg", 1);
+    let mut worker = start_review(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), first.path);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), middle.path);
+
+    let before = media(&dir, "b.jpg", 1);
+    let after = media(&dir, "d.jpg", 1);
+    worker
+        .receive(Batch::Files(vec![before.clone(), after.clone()]))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(path(&worker), middle.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), before.path);
+    act(&mut worker, Action::Next);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), after.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), middle.path);
+    fs::remove_file(after.path).unwrap();
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), last.path);
+}
+
+#[test]
+fn sorted_browsing_includes_a_kept_file_only_during_its_review_session() {
+    let dir = Fixture::new();
+    let first = media(&dir, "a.jpg", 2);
+    let kept = media(&dir, "b.jpg", 3);
+    let last = media(&dir, "c.jpg", 1);
+    let mut worker = start_review(&dir);
+    assert_eq!(path(&worker), kept.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), first.path);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), kept.path);
+    assert_eq!(
+        worker.state.current.as_ref().unwrap().token.decision(),
+        Some(Decision::Keep)
+    );
+    drop(worker);
+
+    let mut worker = open(&dir);
+    assert_eq!(worker.state.sort, Sort::Path);
+    if !kept.reliable {
+        return;
+    }
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(path(&worker), first.path);
+    worker.handle(Command::Sort(Sort::Largest)).unwrap();
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), last.path);
+}
+
+#[test]
 fn keeping_after_browsing_continues_forward_then_wraps_to_pending_files() {
     let dir = Fixture::new();
     let files: Vec<_> = (1..=6)
