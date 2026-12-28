@@ -291,7 +291,14 @@ impl PlayerApp<'_> {
             }
             return Some((bounds, false));
         };
+        let sound_enabled = library.state.sound_enabled;
         let (changed, resume) = library.poll();
+        if let Some(enabled) = library.state.sound_enabled
+            && sound_enabled != Some(enabled)
+            && let Err(error) = self.player.set_sound_enabled(enabled)
+        {
+            eprintln!("Could not restore sound: {error}");
+        }
         if let Some((token, seconds)) = resume {
             self.player.restore_playhead(
                 PreviewId::Library {
@@ -349,6 +356,15 @@ impl PlayerApp<'_> {
                     }
                     if let Err(error) = self.player.control(command) {
                         eprintln!("Could not change playback: {error}");
+                    } else if matches!(command, Playback::Mute | Playback::Volume(_))
+                        && let Session::Library(library) = &mut self.review
+                    {
+                        // A volume drag also unmutes. Persist only the
+                        // transition, never each slider movement.
+                        let enabled = !self.player.muted();
+                        if library.state.sound_enabled != Some(enabled) {
+                            library.send(Command::Sound(enabled));
+                        }
                     }
                 }
                 false

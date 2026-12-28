@@ -179,7 +179,7 @@ impl<'a> Player<'a> {
             Playback::Speed(rate) => self.mpv.set_property("speed", rate),
             Playback::Volume(volume) => {
                 self.mpv.set_property("volume", volume)?;
-                self.mpv.set_property("mute", false)
+                self.set_sound_enabled(true)
             }
             Playback::Seek(seconds) => {
                 let position = self.seeks.target().map_or_else(
@@ -232,7 +232,11 @@ impl<'a> Player<'a> {
     }
 
     pub fn muted(&self) -> bool {
-        self.mpv.get_property::<String>("mute").as_deref() == Ok("yes")
+        self.mpv.get_property::<String>("mute").as_deref() != Ok("no")
+    }
+
+    pub fn set_sound_enabled(&self, enabled: bool) -> libmpv2::Result<()> {
+        self.mpv.set_property("mute", !enabled)
     }
 
     pub fn number(&self, property: &str) -> Option<f64> {
@@ -665,6 +669,15 @@ mod tests {
         assert!(seeks.submit(&mpv, command).is_err());
         assert!(!seeks.busy());
         assert_eq!(seeks.target(), None);
+    }
+
+    #[test]
+    fn sound_starts_muted_and_unmuting_does_not_play() {
+        let mpv = engine().unwrap();
+        assert_eq!(mpv.get_property::<String>("mute").unwrap(), "yes");
+        mpv.command("cycle", &["mute"]).unwrap();
+        assert_eq!(mpv.get_property::<String>("mute").unwrap(), "no");
+        assert_eq!(State::Video.playing(&mpv), Some(false));
     }
 
     #[test]

@@ -392,6 +392,34 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
 }
 
 #[test]
+fn sound_migration_keeps_the_saved_session_muted_by_default() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    for migration in [
+        include_str!("schema.sql"),
+        include_str!("fingerprints.sql"),
+        include_str!("trash.sql"),
+        include_str!("grid.sql"),
+        include_str!("session.sql"),
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch("UPDATE settings SET tab='kept',maximum=5000000,grid_view=1,playhead=12.5")
+        .unwrap();
+    drop(db);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert!(!catalog.sound_enabled().unwrap());
+    assert_eq!(catalog.saved_tab().unwrap().as_deref(), Some("kept"));
+    assert_eq!(catalog.filters().unwrap().maximum_mb(), "5");
+    assert!(catalog.grid_view().unwrap());
+    let seconds: f64 = catalog
+        .db
+        .query_row("SELECT playhead FROM settings", [], |row| row.get(0))
+        .unwrap();
+    assert!((seconds - 12.5).abs() < f64::EPSILON);
+}
+
+#[test]
 fn session_migration_preserves_layout_and_sort_and_distinguishes_zero_from_blank() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();

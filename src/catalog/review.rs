@@ -184,6 +184,20 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn sound_enabled(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT sound_enabled FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn set_sound_enabled(&self, enabled: bool) -> Result<()> {
+        self.db
+            .execute("UPDATE settings SET sound_enabled=?1 WHERE id=1", [enabled])?;
+        Ok(())
+    }
+
     pub fn filters(&self) -> Result<ReviewFilters> {
         Ok(self.db.query_row(
             "SELECT kind,minimum,maximum,duplicates_only FROM settings WHERE id=1",

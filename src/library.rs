@@ -59,6 +59,8 @@ pub struct Snapshot {
     pub sources: Vec<(Source, Option<Status>)>,
     pub sort: Sort,
     pub grid_view: bool,
+    // Unknown until the library opens, including after a retry.
+    pub sound_enabled: Option<bool>,
     pub filters: ReviewFilters,
     pub scanning: bool,
     pub found: usize,
@@ -172,6 +174,7 @@ pub enum Command {
     Refresh,
     Sort(Sort),
     GridView(bool),
+    Sound(bool),
     Filter(ReviewFilters),
     Add {
         paths: Vec<PathBuf>,
@@ -329,12 +332,14 @@ impl Worker {
     fn new(catalog: Catalog) -> Result<Self> {
         let sort = catalog.sort()?;
         let grid_view = catalog.grid_view()?;
+        let sound_enabled = catalog.sound_enabled()?;
         let filters = catalog.filters()?;
         let mut worker = Self {
             catalog,
             state: Snapshot {
                 sort,
                 grid_view,
+                sound_enabled: Some(sound_enabled),
                 filters,
                 ..Snapshot::default()
             },
@@ -529,6 +534,10 @@ impl Worker {
             Command::GridView(enabled) => {
                 self.catalog.set_grid_view(enabled)?;
                 self.state.grid_view = enabled;
+            }
+            Command::Sound(enabled) => {
+                self.catalog.set_sound_enabled(enabled)?;
+                self.state.sound_enabled = Some(enabled);
             }
             Command::Filter(filters) => {
                 if self.state.filters != filters {

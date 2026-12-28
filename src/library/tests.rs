@@ -1297,6 +1297,21 @@ fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
 }
 
 #[test]
+fn library_sound_starts_off_and_remembers_both_choices() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    assert_eq!(worker.state.sound_enabled, Some(false));
+    for enabled in [true, false] {
+        worker.handle(Command::Sound(enabled)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(worker.state.sound_enabled, Some(enabled));
+        drop(worker);
+        worker = open(&dir);
+        assert_eq!(worker.state.sound_enabled, Some(enabled));
+    }
+}
+
+#[test]
 fn saved_grid_view_is_shared_across_tabs_and_restarts() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
