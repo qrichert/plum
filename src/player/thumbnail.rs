@@ -137,8 +137,75 @@ const END: Param = Param {
 mod tests {
     use std::fs;
 
+    use crate::player::image::View;
+    use eframe::egui;
+
     use super::*;
     use crate::test_support::Fixture;
+
+    #[test]
+    fn image_zoom_shows_the_selected_quadrant_then_resets_for_the_next_file() {
+        let dir = Fixture::new();
+        let photo = dir.0.join("quadrants.ppm");
+        let mut bytes = b"P6\n640 360\n255\n".to_vec();
+        for y in 0..360 {
+            for x in 0..640 {
+                bytes.extend(if x >= 320 && y >= 180 {
+                    [0, 0, 255]
+                } else {
+                    [255, 0, 0]
+                });
+            }
+        }
+        fs::write(&photo, bytes).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let fit = decoder.capture(&photo).unwrap();
+        let sample = (WIDTH / 4, HEIGHT / 4);
+        assert!(fit[sample].r() > 230);
+        let mut view = View::from_image(&decoder.mpv).unwrap();
+        let context = egui::Context::default();
+        for events in [
+            vec![],
+            vec![
+                egui::Event::PointerMoved(egui::pos2(300.0, 160.0)),
+                egui::Event::Zoom(2.0),
+            ],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 180.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            context
+                .run_ui(input, |ui| {
+                    view.show(ui, ui.max_rect(), true);
+                })
+                .drop_without_applying_deltas();
+        }
+        view.apply(&decoder.mpv).unwrap();
+        // The paused frame must update without reloading the file.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "Zoom never reached the blue quadrant"
+            );
+            decoder.mpv.wait_event(0.005);
+            // SAFETY: This test exclusively owns the live decoder.
+            if unsafe { ffi::mpv_render_context_update(decoder.context) } != 0 {
+                decoder.render().unwrap();
+                let pixel = decoder.pixels[sample.1 * WIDTH + sample.0].to_ne_bytes();
+                if pixel[2] > 230 {
+                    break;
+                }
+            }
+        }
+        view.reset(&decoder.mpv).unwrap();
+        assert!(decoder.capture(&photo).unwrap()[sample].r() > 230);
+    }
 
     #[test]
     fn captures_video_and_stills_while_another_player_advances() {

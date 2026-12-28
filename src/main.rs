@@ -242,15 +242,11 @@ impl eframe::App for PlayerApp<'_> {
             .then(|| review_shortcut(ui, fullscreen, loading, busy))
             .flatten();
         let mut copy_command = None;
-        if let Some(path) = self.review.current() {
+        if let Some((id, path)) = self.review.preview() {
             let enabled = !busy && !self.launcher.pending() && !copies_open;
-            let revision = match &self.review {
-                Session::Library(library) => library
-                    .state
-                    .current
-                    .as_ref()
-                    .map(|item| (item.token.id, item.token.revision)),
-                Session::Files(_) => None,
+            let revision = match id {
+                PreviewId::Library { id, revision } => Some((id, revision)),
+                PreviewId::Argument(_) => None,
             };
             let (mut viewport, file_action) = show_path(ui, bounds, path, revision, enabled);
             if let Some(selected) = file_action {
@@ -269,6 +265,10 @@ impl eframe::App for PlayerApp<'_> {
             ui.painter().rect_filled(viewport, 0, Color32::BLACK);
             self.player.draw(ui, frame, viewport);
             match &self.player.state {
+                State::Image => {
+                    let idle = enabled && !waiting && !popup && !egui::Popup::is_any_open(ui.ctx());
+                    self.player.image_controls(ui, viewport, idle);
+                }
                 State::Video => {
                     let controls = controls::show(
                         ui,
@@ -294,7 +294,7 @@ impl eframe::App for PlayerApp<'_> {
                     }
                 }
                 State::WaitingForStart(_) | State::Loading(_) => message(ui, viewport, "Loading…"),
-                _ => {}
+                State::Idle => {}
             }
         } else {
             self.finished(ui, bounds, &mut action);

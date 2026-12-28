@@ -1,5 +1,6 @@
 //! Play a single local file on the window's OpenGL context.
 
+mod image;
 pub mod thumbnail;
 
 use std::collections::HashMap;
@@ -44,6 +45,7 @@ pub struct Player<'a> {
     mpv: &'a Mpv,
     renderer: RenderContext<'a>,
     target: Option<Surface>,
+    image: Option<image::View>,
     pub state: State,
     playheads: Playheads,
     seeks: Seeks,
@@ -126,6 +128,7 @@ impl<'a> Player<'a> {
             mpv,
             renderer,
             target: None,
+            image: None,
             state: State::Idle,
             playheads: Playheads::default(),
             seeks: Seeks::Idle,
@@ -142,6 +145,12 @@ impl<'a> Player<'a> {
         });
         let start = self.playheads.switch(preview.map(|(id, _)| id), outgoing);
         self.seeks = Seeks::Idle;
+        // mpv keeps its crop across files, including videos.
+        if let Some(mut view) = self.image.take()
+            && let Err(error) = view.reset(self.mpv)
+        {
+            eprintln!("Could not reset image zoom: {error}");
+        }
         self.state = State::open(self.mpv, preview.map(|(_, path)| path), start)
             .unwrap_or_else(|error| State::Failed(error.to_string()));
     }
@@ -171,6 +180,18 @@ impl<'a> Player<'a> {
     pub fn draw(&mut self, ui: &egui::Ui, frame: &mut eframe::Frame, rect: Rect) {
         if let Err(error) = self.paint(ui, frame, rect) {
             self.state = State::Failed(error.to_string());
+        }
+    }
+
+    pub fn image_controls(&mut self, ui: &mut egui::Ui, viewport: Rect, enabled: bool) {
+        if self.image.is_none() {
+            self.image = image::View::from_image(self.mpv).ok();
+        }
+        if let Some(view) = &mut self.image
+            && view.show(ui, viewport, enabled)
+            && let Err(error) = view.apply(self.mpv)
+        {
+            eprintln!("Could not change image zoom: {error}");
         }
     }
 
