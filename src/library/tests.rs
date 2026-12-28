@@ -719,6 +719,45 @@ fn browsing_forward_preserves_bypassed_files() {
 }
 
 #[test]
+fn live_filter_updates_keep_decisions_locked_until_the_last_response() {
+    let (commands, requests) = mpsc::channel();
+    let (updates, receiver) = mpsc::sync_channel(2);
+    let mut library = Library {
+        commands,
+        updates: receiver,
+        state: Snapshot::default(),
+        failed: false,
+        pending: 0,
+        playback_busy: Arc::new(AtomicBool::new(false)),
+    };
+    let videos = ReviewFilters::parse(Some(MediaKind::Video), "", "", false).unwrap();
+    library.send(Command::Filter(videos));
+    library.send(Command::Filter(ReviewFilters::default()));
+    assert!(matches!(requests.try_recv(), Ok(Command::Filter(value)) if value == videos));
+    assert!(
+        matches!(requests.try_recv(), Ok(Command::Filter(value)) if value == ReviewFilters::default())
+    );
+    updates.send((Snapshot::default(), false)).unwrap();
+    updates
+        .send((
+            Snapshot {
+                filters: videos,
+                ..Snapshot::default()
+            },
+            true,
+        ))
+        .unwrap();
+    library.poll();
+    assert!(library.busy());
+    library.send(Command::Review(Action::Decide(Decision::Delete), None));
+    assert!(requests.try_recv().is_err());
+    updates.send((Snapshot::default(), true)).unwrap();
+    library.poll();
+    assert!(!library.busy());
+    assert_eq!(library.state.filters, ReviewFilters::default());
+}
+
+#[test]
 fn filters_keep_a_matching_preview_and_survive_reopening() {
     let dir = Fixture::new();
     let video = media(&dir, "movie.mp4", 3);
@@ -1275,7 +1314,7 @@ fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
         updates: receiver,
         state: worker.state.clone(),
         failed: false,
-        busy: true,
+        pending: 1,
         playback_busy: Arc::new(AtomicBool::new(false)),
     };
     library

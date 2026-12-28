@@ -333,14 +333,14 @@ impl PlayerApp<'_> {
         let (area, command) = folders::show(
             ui,
             &library.state,
-            library.busy,
+            library.busy(),
             &mut self.launcher,
             &mut self.grid,
         );
         if let Some(command) = command {
             library.send(command);
         }
-        Some((area?, library.busy))
+        Some((area?, library.busy()))
     }
 
     fn apply(&mut self, context: &egui::Context, action: Action) {
@@ -528,7 +528,7 @@ impl PlayerApp<'_> {
             ),
             Session::Library(library) => (
                 library.state.summary(),
-                library.state.skipped > 0 && !library.state.scanning && !library.busy,
+                library.state.skipped > 0 && !library.state.scanning && !library.busy(),
             ),
         };
         message(ui, bounds, &text);

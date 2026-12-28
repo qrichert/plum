@@ -36,7 +36,7 @@ pub const PAGE_SIZE: usize = 32;
 
 pub struct Library {
     pub state: Snapshot,
-    pub busy: bool,
+    pending: usize,
     pub failed: bool,
     commands: Sender<Command>,
     updates: Receiver<(Snapshot, bool)>,
@@ -232,7 +232,8 @@ impl Library {
         });
         Self {
             state: Snapshot::default(),
-            busy: true,
+            // The first worker snapshot acknowledges startup.
+            pending: 1,
             failed: false,
             commands,
             updates: receiver,
@@ -244,9 +245,18 @@ impl Library {
         self.playback_busy.store(busy, Ordering::Relaxed);
     }
 
+    pub const fn busy(&self) -> bool {
+        self.pending > 0
+    }
+
     pub fn send(&mut self, command: Command) {
-        if !self.busy && !self.failed {
-            self.busy = self.commands.send(command).is_ok();
+        // Filters are absolute settings, so successive edits can
+        // queue safely. Decisions must wait for the final preview.
+        if !self.failed
+            && (!self.busy() || matches!(command, Command::Filter(_)))
+            && self.commands.send(command).is_ok()
+        {
+            self.pending += 1;
         }
     }
 
@@ -262,7 +272,7 @@ impl Library {
                     resume = state.resume.take().or(resume);
                     self.state = state;
                     if ack {
-                        self.busy = false;
+                        self.pending = self.pending.saturating_sub(1);
                     }
                 }
                 Err(TryRecvError::Empty) => return (changed, resume),

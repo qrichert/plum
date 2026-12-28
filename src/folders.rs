@@ -848,18 +848,145 @@ mod tests {
     }
 
     #[test]
-    fn applying_review_filters_combines_media_type_and_duplicates() {
+    fn filter_toggles_apply_immediately_and_stay_open_across_worker_updates() {
+        let mut state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        open_filters(&context, &state);
+        for (label, kind, duplicates) in [
+            ("Videos", Some(MediaKind::Video), false),
+            ("Duplicates only", Some(MediaKind::Video), true),
+            ("Both", None, true),
+        ] {
+            let (frame, _) = draw(&context, &state, Vec::new());
+            let toggle = node(&frame, label);
+            assert!(!has_text(&frame, "Apply"));
+            frame.drop_without_applying_deltas();
+            let (frame, command) = draw(&context, &state, vec![access(Action::Click, toggle)]);
+            frame.drop_without_applying_deltas();
+            let expected = ReviewFilters::parse(kind, "", "", duplicates).unwrap();
+            assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+            context
+                .run_ui(input(Vec::new()), |ui| {
+                    assert!(
+                        show_list(ui, &state, true, &mut Launcher::new())
+                            .1
+                            .is_none()
+                    );
+                })
+                .drop_without_applying_deltas();
+            assert!(filters_open(&context));
+            state.filters = expected;
+        }
+    }
+
+    #[test]
+    fn size_filters_wait_for_focus_loss_and_do_not_apply_partial_numbers() {
+        let mut state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        open_filters(&context, &state);
+        for text in ["5", "00"] {
+            let (frame, command) = draw(&context, &state, vec![egui::Event::Text(text.into())]);
+            frame.drop_without_applying_deltas();
+            assert!(command.is_none());
+        }
+        let (frame, command) = draw(&context, &state, vec![key(egui::Key::Tab, true)]);
+        frame.drop_without_applying_deltas();
+        let expected = ReviewFilters::parse(None, "500", "", false).unwrap();
+        assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+        assert!(filters_open(&context));
+        context
+            .run_ui(input(Vec::new()), |ui| {
+                assert!(
+                    show_list(ui, &state, true, &mut Launcher::new())
+                        .1
+                        .is_none()
+                );
+            })
+            .drop_without_applying_deltas();
+        state.filters = expected;
+        let (frame, command) = draw(
+            &context,
+            &state,
+            vec![egui::Event::Text("600".into()), key(egui::Key::Enter, true)],
+        );
+        frame.drop_without_applying_deltas();
+        let expected = ReviewFilters::parse(None, "500", "600", false).unwrap();
+        assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+        assert!(!filters_open(&context));
+    }
+
+    #[test]
+    fn closing_filters_by_clicking_outside_commits_a_valid_size() {
         let state = Snapshot {
             page: Page::Review,
             ..Snapshot::default()
         };
-        let expected = ReviewFilters::parse(Some(MediaKind::Video), "", "", true).unwrap();
-        let command = click_widgets(
-            vec2(430.0, 360.0),
-            &["Filters", "Videos", "Duplicates only", "Apply"],
-            |ui| show_list(ui, &state, false, &mut Launcher::new()).1,
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        open_filters(&context, &state);
+        let (frame, command) = draw(&context, &state, vec![egui::Event::Text("42".into())]);
+        frame.drop_without_applying_deltas();
+        assert!(command.is_none());
+        let pos = egui::pos2(10.0, 340.0);
+        let mut applied = Vec::new();
+        for pressed in [true, false] {
+            let (frame, command) = draw(
+                &context,
+                &state,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame.drop_without_applying_deltas();
+            if let Some(Command::Filter(filters)) = command {
+                applied.push(filters);
+            }
+        }
+        assert_eq!(
+            applied,
+            [ReviewFilters::parse(None, "42", "", false).unwrap()]
         );
+        assert!(!filters_open(&context));
+    }
+
+    #[test]
+    fn invalid_size_edits_do_not_block_toggles_or_clear_committed_bounds() {
+        let mut state = Snapshot {
+            page: Page::Review,
+            ..Snapshot::default()
+        };
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        open_filters(&context, &state);
+        let (frame, _) = draw(&context, &state, vec![egui::Event::Text("-1".into())]);
+        let images = node(&frame, "Images");
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, images)]);
+        let error = ReviewFilters::parse(None, "-1", "", false).unwrap_err();
+        let visible = has_text(&frame, error);
+        frame.drop_without_applying_deltas();
+        let expected = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
         assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
+        assert!(visible);
+        state.filters = expected;
+        let (frame, command) = draw(&context, &state, vec![key(egui::Key::Escape, true)]);
+        frame.drop_without_applying_deltas();
+        assert!(command.is_none());
+        assert!(!filters_open(&context));
     }
 
     #[test]
