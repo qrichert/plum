@@ -491,23 +491,16 @@ pub(super) fn file(
     let path = row.file.path.display().to_string();
     if inspecting {
         ui.label(path);
-    } else {
-        let mut selected = details.selected;
-        let checkbox = ui
-            .add_enabled(
-                !busy && details.issue.is_none(),
-                Checkbox::new(&mut selected, &path),
-            )
-            .accessible_name(format!("Select file {path}"));
-        if checkbox.changed() {
-            *command = Some(Command::Select(
-                Selection::File(row.token, row.file.path.clone()),
-                selected,
-            ));
-        }
-        if checkbox.gained_focus() {
-            checkbox.scroll_to_me(None);
-        }
+    } else if let Some(selected) = super::file_checkbox(
+        ui,
+        &path,
+        details.selected,
+        !busy && details.issue.is_none(),
+    ) {
+        *command = Some(Command::Select(
+            Selection::File(row.token, row.file.path.clone()),
+            selected,
+        ));
     }
     ui.label(
         RichText::new(format_size(details.size))

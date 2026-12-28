@@ -119,6 +119,76 @@ fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
 }
 
 #[test]
+fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_drives() {
+    let dir = Fixture::new();
+    let trip = dir.0.join("trip");
+    let private = trip.join("private");
+    fs::create_dir_all(&private).unwrap();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut files: Vec<_> = (1..=7).map(observation).collect();
+    files[4].volume = "another drive".into();
+    for (file, name) in files.iter_mut().zip([
+        "trip/one.jpg",
+        "trip/day/two.jpg",
+        "trip/private/three.jpg",
+        "trip 2/one.jpg",
+        "trip/one.jpg",
+        "trip/skip.jpg",
+        "trip/rejected.jpg",
+    ]) {
+        file.path = dir.0.join(name);
+    }
+    catalog.merge(&files).unwrap();
+    for id in 1..=7 {
+        let decision = match id {
+            6 => Decision::Skip,
+            7 => Decision::Delete,
+            _ => Decision::Keep,
+        };
+        let item = catalog.current(id).unwrap().unwrap();
+        catalog.change(item, Some(decision)).unwrap();
+    }
+    catalog.add(&[private], true).unwrap();
+    catalog.select_kept_folder("drive A", &trip).unwrap();
+    catalog.select_kept_folder("drive A", &trip).unwrap();
+    assert_eq!(catalog.kept_selected().unwrap(), 2);
+    catalog.return_selected_kept(2).unwrap();
+    assert_eq!(catalog.kept_selected().unwrap(), 0);
+    let source = catalog.sources().unwrap().remove(0);
+    catalog.toggle(source.id, false).unwrap();
+    let counts = catalog.counts().unwrap();
+    assert_eq!((counts.kept, counts.skipped, counts.rejected), (3, 1, 1));
+    for id in 1..=5 {
+        let decision = catalog.current(id).unwrap().unwrap().decision();
+        assert_eq!(decision, (id > 2).then_some(Decision::Keep));
+    }
+}
+
+#[test]
+fn kept_selection_rolls_back_every_action_if_a_selected_name_changes() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let files = [observation(1), observation(2)];
+    catalog.merge(&files).unwrap();
+    for id in 1..=2 {
+        let token = catalog.current(id).unwrap().unwrap();
+        catalog.change(token, Some(Decision::Keep)).unwrap();
+    }
+    let undo = catalog.undo_target().unwrap();
+    catalog
+        .select_kept_folder("drive A", files[0].path.parent().unwrap())
+        .unwrap();
+    catalog
+        .db
+        .execute("UPDATE files SET path=?1 WHERE id=2", [encode(&dir.0)])
+        .unwrap();
+    assert!(catalog.return_selected_kept(2).is_err());
+    assert_eq!(catalog.counts().unwrap().kept, 2);
+    assert_eq!(catalog.undo_target().unwrap(), undo);
+    assert_eq!(catalog.kept_selected().unwrap(), 2);
+}
+
+#[test]
 fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();

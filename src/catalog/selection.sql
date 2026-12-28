@@ -87,6 +87,13 @@ CREATE TEMP VIEW actionable AS
 -- Retry unreadable and offline targets on the next pass.
 CREATE TEMP TABLE hash_blocked (id INTEGER PRIMARY KEY);
 
+-- PERF: Only chosen paths need to survive page changes in Kept.
+CREATE TEMP TABLE kept_selection (
+    id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    path BLOB NOT NULL
+);
+
 -- A rename may preserve a revision. Keep the exact path shown when
 -- selecting a rejection, including its original native encoding.
 CREATE TEMP TABLE rejections (

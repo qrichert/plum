@@ -127,6 +127,7 @@ pub struct Saved {
     pub token: Token,
     pub file: Observation,
     pub available: bool,
+    pub kept_selected: bool,
     pub rejection: Option<Rejection>,
 }
 
@@ -249,7 +250,8 @@ impl Catalog {
         };
         let mut query = self.db.prepare(&format!(
             "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
-            f.created,f.changed,f.links,f.id,f.revision,f.mark,e.id IS NOT NULL
+            f.created,f.changed,f.links,f.id,f.revision,f.mark,e.id IS NOT NULL,
+            EXISTS(SELECT 1 FROM kept_selection WHERE id=f.id)
             FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
             WHERE {selection} LIMIT ?1 OFFSET ?2"
         ))?;
@@ -259,10 +261,73 @@ impl Catalog {
                 token: item.token,
                 file: item.file,
                 available: row.get(13)?,
+                kept_selected: row.get(14)?,
                 rejection: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn kept_selected(&self) -> Result<usize> {
+        Ok(self
+            .db
+            .query_row("SELECT COUNT(*) FROM kept_selection", [], |row| row.get(0))?)
+    }
+
+    pub fn select_kept_file(&self, item: Token, path: &Path, selected: bool) -> Result<()> {
+        let query = if selected {
+            "INSERT OR IGNORE INTO kept_selection(id,revision,path)
+             SELECT id,revision,path FROM visible_files
+             WHERE id=?1 AND revision=?2 AND path=?3 AND mark=-1"
+        } else {
+            "DELETE FROM kept_selection WHERE id=?1 AND revision=?2 AND path=?3"
+        };
+        self.db
+            .execute(query, params![item.id, item.revision, encode(path)])?;
+        Ok(())
+    }
+
+    pub fn select_kept_folder(&self, volume: &str, folder: &Path) -> Result<()> {
+        // A trailing separator keeps a sibling like `Trip 2` out of
+        // `Trip`, even when the path is not representable in UTF-8.
+        self.db.execute(
+            "INSERT OR IGNORE INTO kept_selection(id,revision,path)
+             SELECT id,revision,path FROM visible_files
+             WHERE mark<0 AND mark=-1 AND volume=?1 AND substr(path,1,length(?2))=?2",
+            params![volume, encode(&folder.join(""))],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_kept_selection(&self) -> Result<()> {
+        self.db.execute("DELETE FROM kept_selection", [])?;
+        Ok(())
+    }
+
+    pub fn return_selected_kept(&mut self, expected: usize) -> Result<()> {
+        if expected == 0 || self.kept_selected()? != expected {
+            return Err("The kept selection changed. Refresh to try again.".into());
+        }
+        let tx = self.db.transaction()?;
+        // A rename can preserve the revision. Validate each original
+        // path while recording one undo action per returned file.
+        let matched = tx.execute(
+            "INSERT INTO actions(file,revision,before_mark,after_mark)
+             SELECT f.id,f.revision,f.mark,0 FROM kept_selection s
+             CROSS JOIN visible_files f ON f.id=s.id AND f.revision=s.revision
+             AND f.path=s.path AND f.mark=-1 ORDER BY s.id",
+            [],
+        )?;
+        if matched != expected {
+            return Err("The kept selection changed. Refresh to try again.".into());
+        }
+        tx.execute_batch(
+            "UPDATE files SET mark=0 WHERE id IN (SELECT id FROM kept_selection);
+             UPDATE eligible SET mark=0,visited=0 WHERE id IN (SELECT id FROM kept_selection);
+             DELETE FROM kept_selection;",
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The upper bound keeps new skips out of the pass in progress.
@@ -507,6 +572,9 @@ impl Catalog {
         write_mark(&tx, item, mark)?;
         if item.mark == Mark::Rejected && decision.is_none() {
             tx.execute("DELETE FROM rejections WHERE id=?1", [item.id])?;
+        }
+        if item.mark == Mark::Kept {
+            tx.execute("DELETE FROM kept_selection WHERE id=?1", [item.id])?;
         }
         tx.commit()?;
         Ok(())

@@ -1353,6 +1353,102 @@ fn refreshing_respects_new_exclusions_while_preserving_the_other_file() {
 }
 
 #[test]
+fn kept_selection_spans_pages_and_can_be_adjusted_before_returning_files() {
+    let dir = Fixture::new();
+    for index in 0..=PAGE_SIZE {
+        media(&dir, &format!("{index}.jpg"), 4);
+    }
+    let mut worker = start_review(&dir);
+    for _ in 0..=PAGE_SIZE {
+        decide(&mut worker, Decision::Keep);
+    }
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    let first = worker.state.rows[0].clone();
+    worker
+        .handle(Command::Kept(KeptAction::Folder(
+            first.token,
+            first.file.path.clone(),
+            dir.0.clone(),
+        )))
+        .unwrap();
+    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker.handle(Command::GridView(true)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.kept_selected, PAGE_SIZE + 1);
+    let last = worker.state.rows[0].clone();
+    assert!(last.kept_selected);
+    worker
+        .handle(Command::Kept(KeptAction::File(
+            last.token,
+            last.file.path.clone(),
+            false,
+        )))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.kept_selected, PAGE_SIZE);
+    worker
+        .handle(Command::Kept(KeptAction::ReturnSelected))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.offset, 0);
+    assert_eq!(worker.state.kept_selected, 0);
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(worker.state.rows[0].token, last.token);
+    assert_eq!(worker.state.remaining, PAGE_SIZE);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.kept, 2);
+    assert_eq!(worker.state.remaining, PAGE_SIZE - 1);
+}
+
+#[test]
+fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Keep);
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = worker.state.rows[0].clone();
+    let pick = || Command::Kept(KeptAction::File(row.token, row.file.path.clone(), true));
+    assert!(
+        worker
+            .handle(Command::Kept(KeptAction::File(
+                row.token,
+                dir.0.join("different.jpg"),
+                true,
+            )))
+            .is_err()
+    );
+    assert!(
+        worker
+            .handle(Command::Kept(KeptAction::Folder(
+                row.token,
+                row.file.path.clone(),
+                dir.0.join("unrelated"),
+            )))
+            .is_err()
+    );
+    worker.handle(pick()).unwrap();
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    assert!(worker.handle(pick()).is_err());
+    worker.handle(Command::Show(Page::Kept)).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.kept_selected, 0);
+    worker.handle(pick()).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    assert!(worker.handle(pick()).is_err());
+    finish(&mut worker);
+    assert_eq!(worker.state.kept_selected, 0);
+    worker.handle(pick()).unwrap();
+    worker
+        .handle(Command::Reset(row.token, row.file.path))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.kept_selected, 0);
+}
+
+#[test]
 fn saved_reset_is_durable_and_undoable() {
     let dir = Fixture::new();
     let mut worker = review(&dir);

@@ -5,7 +5,7 @@ use eframe::egui::{
 
 use crate::catalog::{Saved, Sort};
 use crate::external::Launcher;
-use crate::library::{Command, Inspection, PAGE_SIZE, Page, Snapshot};
+use crate::library::{Command, Inspection, KeptAction, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
 
 mod filters;
@@ -91,6 +91,7 @@ pub fn show(
         Page::Kept | Page::Skipped | Page::Rejected => {
             if state.page == Page::Kept {
                 panel.heading("Kept files");
+                kept_selection(&mut panel, state, busy, &mut command);
             } else if state.page == Page::Skipped {
                 panel.heading("Skipped files");
             } else if !rejected::header(
@@ -116,6 +117,25 @@ pub fn show(
         Page::Review => unreachable!(),
     }
     (None, command)
+}
+
+fn kept_selection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    if state.rows.is_empty() && state.kept_selected == 0 {
+        return;
+    }
+    let enabled = !busy && !state.scanning && state.kept_selected > 0;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{} selected", state.kept_selected));
+        if ui.add_enabled(enabled, Button::new("Clear")).clicked() {
+            *command = Some(Command::Kept(KeptAction::Clear));
+        }
+        if ui
+            .add_enabled(enabled, Button::new("Return selected to review"))
+            .clicked()
+        {
+            *command = Some(Command::Kept(KeptAction::ReturnSelected));
+        }
+    });
 }
 
 fn navigation(
@@ -626,13 +646,37 @@ fn saved_details(
         rejected::file(ui, row, details, busy, state.inspection.is_some(), command);
         return;
     }
-    ui.add(egui::Label::new(row.file.path.display().to_string()).wrap());
+    if state.page == Page::Kept {
+        let path = row.file.path.to_string_lossy();
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+        if let Some(selected) =
+            file_checkbox(ui, &path, row.kept_selected, !busy && !state.scanning)
+        {
+            *command = Some(Command::Kept(KeptAction::File(
+                row.token,
+                row.file.path.clone(),
+                selected,
+            )));
+        }
+    } else {
+        ui.add(egui::Label::new(row.file.path.display().to_string()).wrap());
+    }
     let (text, color) = if row.available {
         ("Available", SECONDARY)
     } else {
         ("Unavailable", WARNING)
     };
     ui.label(RichText::new(text).size(12.0).color(color));
+}
+
+fn file_checkbox(ui: &mut Ui, path: &str, mut selected: bool, enabled: bool) -> Option<bool> {
+    let checkbox = ui
+        .add_enabled(enabled, egui::Checkbox::new(&mut selected, path))
+        .accessible_name(format!("Select file {path}"));
+    if checkbox.gained_focus() {
+        checkbox.scroll_to_me(None);
+    }
+    checkbox.changed().then_some(selected)
 }
 
 fn saved_actions(
@@ -659,6 +703,9 @@ fn saved_actions(
     if reset.gained_focus() {
         reset.scroll_to_me(None);
     }
+    if state.page == Page::Kept {
+        kept_folder_menu(ui, row, state, !busy && !state.scanning, command);
+    }
     if row.available {
         let (menu, action) = crate::file_menu(ui, !busy && !launcher.pending(), false);
         if menu.gained_focus() {
@@ -674,6 +721,55 @@ fn saved_actions(
                 request,
             });
         }
+    }
+}
+
+fn kept_folder_menu(
+    ui: &mut Ui,
+    row: &Saved,
+    state: &Snapshot,
+    enabled: bool,
+    command: &mut Option<Command>,
+) {
+    let menu = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.menu_button("Select folder…", |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                ui.set_width((ui.ctx().content_rect().width() - 48.0).min(440.0));
+                ui.label("Includes files in subfolders.");
+                // Leave room for the menu title and the invoking
+                // row when a deep path needs scrolling.
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() * 0.43).min(320.0))
+                    .show(ui, |ui| {
+                        for folder in state.kept_folders(row) {
+                            let choice = ui.add(
+                                Button::new(folder.display().to_string())
+                                    .frame_when_inactive(false)
+                                    .wrap(),
+                            );
+                            if choice.gained_focus() {
+                                choice.scroll_to_me(None);
+                            }
+                            if choice.clicked() {
+                                *command = Some(Command::Kept(KeptAction::Folder(
+                                    row.token,
+                                    row.file.path.clone(),
+                                    folder.to_owned(),
+                                )));
+                                ui.close();
+                            }
+                        }
+                    });
+            })
+        })
+        .inner
+        .response
+        .accessible_name(format!("Select folder for {}", row.file.path.display()));
+    if menu.gained_focus() {
+        menu.scroll_to_me(None);
     }
 }
 
@@ -1117,6 +1213,102 @@ mod tests {
                 if token == second.token && request.path == second.file.path
             ));
         }
+    }
+
+    #[test]
+    fn kept_file_checkboxes_target_the_saved_revision_in_both_layouts() {
+        let mut state = kept_selection_fixture();
+        for (grid_view, selected) in [(false, false), (true, true)] {
+            state.grid_view = grid_view;
+            state.rows[0].kept_selected = selected;
+            let row = &state.rows[0];
+            let label = format!("Select file {}", row.file.path.display());
+            assert!(matches!(
+                click(&state, false, &label),
+                Some(Command::Kept(KeptAction::File(token, path, next)))
+                    if token == row.token && path == row.file.path && next != selected
+            ));
+        }
+    }
+
+    #[test]
+    fn kept_folder_menu_stops_at_the_outer_same_volume_root() {
+        let mut state = kept_selection_fixture();
+        let row = &state.rows[0];
+        let parent = row.file.path.parent().unwrap();
+        let root = parent.parent().unwrap();
+        let above_root = root.parent().unwrap();
+        state.sources = [
+            (parent, row.file.volume.as_str(), true, false),
+            (root, row.file.volume.as_str(), false, false),
+            (above_root, row.file.volume.as_str(), true, true),
+            (above_root, "Different volume", true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (path, volume, enabled, exclude))| {
+            (
+                Source {
+                    id: i64::try_from(index).unwrap(),
+                    path: path.to_owned(),
+                    volume: volume.to_owned(),
+                    relative: PathBuf::new(),
+                    object: None,
+                    enabled,
+                    exclude,
+                },
+                None,
+            )
+        })
+        .collect();
+
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let (frame, _) = draw(&context, &state, Vec::new());
+        let trigger = node(
+            &frame,
+            &format!("Select folder for {}", row.file.path.display()),
+        );
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, trigger)]);
+        assert!(command.is_none());
+        frame.drop_without_applying_deltas();
+        let (frame, _) = draw(&context, &state, Vec::new());
+        assert!(has_text(&frame, "Includes files in subfolders."));
+        assert!(has_text(&frame, parent.to_str().unwrap()));
+        assert!(!has_text(&frame, above_root.to_str().unwrap()));
+        let folder = node(&frame, root.to_str().unwrap());
+        frame.drop_without_applying_deltas();
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, folder)]);
+        assert!(matches!(
+            command,
+            Some(Command::Kept(KeptAction::Folder(token, path, folder)))
+                if token == row.token && path == row.file.path && folder.as_path() == root
+        ));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn kept_bulk_controls_use_the_selection_count_and_wait_for_scans() {
+        let mut state = kept_selection_fixture();
+        state.kept_selected = 3;
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(has_text(&frame, "3 selected"));
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
+            click(&state, false, "Clear"),
+            Some(Command::Kept(KeptAction::Clear))
+        ));
+        assert!(matches!(
+            click(&state, false, "Return selected to review"),
+            Some(Command::Kept(KeptAction::ReturnSelected))
+        ));
+        assert!(click(&state, true, "Return selected to review").is_none());
+        state.scanning = true;
+        assert!(click(&state, false, "Clear").is_none());
+        assert!(click(&state, false, "Return selected to review").is_none());
+        let label = format!("Select file {}", state.rows[0].file.path.display());
+        assert!(click(&state, false, &label).is_none());
     }
 
     #[test]
@@ -1704,6 +1896,26 @@ mod tests {
             page: Page::Rejected,
             rows,
             selection,
+            ..Snapshot::default()
+        }
+    }
+
+    fn kept_selection_fixture() -> Snapshot {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Photos/2027/Trip/frame.jpg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, []).unwrap();
+        let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+        let token = catalog
+            .next_candidate(Sort::Path, None, false)
+            .unwrap()
+            .unwrap();
+        catalog.decide(token, Decision::Keep).unwrap();
+        catalog.begin_scan().unwrap();
+        Snapshot {
+            page: Page::Kept,
+            rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
         }
     }

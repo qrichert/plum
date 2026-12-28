@@ -68,6 +68,7 @@ pub struct Snapshot {
     pub remaining: usize,
     pub skipped: usize,
     pub kept: usize,
+    pub kept_selected: usize,
     pub rejected: usize,
     pub rows: Vec<Saved>,
     pub selection: Totals,
@@ -157,6 +158,13 @@ pub struct Item {
     pub details: String,
 }
 
+pub enum KeptAction {
+    File(Token, PathBuf, bool),
+    Folder(Token, PathBuf, PathBuf),
+    Clear,
+    ReturnSelected,
+}
+
 pub enum Command {
     Show(Page),
     Refresh,
@@ -171,6 +179,7 @@ pub enum Command {
     Remove(i64),
     Offset(usize),
     Reset(Token, PathBuf),
+    Kept(KeptAction),
     Select(Selection, bool),
     Inspect,
     PrepareTrash,
@@ -461,9 +470,7 @@ impl Worker {
         }
         match command {
             Command::Show(page) => {
-                if self.state.page == Page::Rejected {
-                    self.leave_rejections()?;
-                }
+                self.clear_selections()?;
                 if page == Page::Rejected && self.scan.is_none() {
                     self.catalog.begin_rejections()?;
                 }
@@ -510,6 +517,7 @@ impl Worker {
             }
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
+            Command::Kept(action) => self.kept_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
             Command::Inspect => self.inspect(false)?,
             Command::PrepareTrash => self.inspect(true)?,
@@ -550,6 +558,48 @@ impl Worker {
         Ok(())
     }
 
+    fn clear_selections(&mut self) -> Result<()> {
+        match self.state.page {
+            Page::Rejected => self.leave_rejections()?,
+            Page::Kept => {
+                self.catalog.clear_kept_selection()?;
+                self.state.kept_selected = 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn kept_action(&mut self, action: KeptAction) -> Result<()> {
+        if self.state.page != Page::Kept || self.scan.is_some() {
+            return Err("Open Kept after scanning to select files.".into());
+        }
+        let saved = |token: Token, path: &Path| {
+            self.state
+                .rows
+                .iter()
+                .find(|row| row.token == token && row.file.path == path)
+                .ok_or("The list of kept files changed.")
+        };
+        match action {
+            KeptAction::File(token, path, selected) => {
+                saved(token, &path)?;
+                self.catalog.select_kept_file(token, &path, selected)
+            }
+            KeptAction::Folder(token, path, folder) => {
+                let row = saved(token, &path)?;
+                if !self.state.kept_folders(row).any(|p| p == folder) {
+                    return Err("Choose a listed folder containing this file.".into());
+                }
+                self.catalog.select_kept_folder(&row.file.volume, &folder)
+            }
+            KeptAction::Clear => self.clear_selections(),
+            KeptAction::ReturnSelected => {
+                self.catalog.return_selected_kept(self.state.kept_selected)
+            }
+        }
+    }
+
     fn external_file(&self, page: Page, token: Token, path: &Path) -> Result<Observation> {
         // A refresh can change a path without changing its revision.
         // Bind the request to the exact row or preview that was shown.
@@ -577,9 +627,7 @@ impl Worker {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        if self.state.page == Page::Rejected {
-            self.leave_rejections()?;
-        }
+        self.clear_selections()?;
         let sources = self.catalog.sources()?;
         self.hashing.cancel();
         self.state.hashing = HashProgress {
@@ -692,7 +740,10 @@ impl Worker {
             self.update_rejections()?;
         } else {
             let (decision, total) = match self.state.page {
-                Page::Kept => (Decision::Keep, counts.kept),
+                Page::Kept => {
+                    self.state.kept_selected = self.catalog.kept_selected()?;
+                    (Decision::Keep, counts.kept)
+                }
                 Page::Skipped => (Decision::Skip, self.catalog.saved_skips()?),
                 Page::Rejected => (Decision::Delete, counts.rejected),
                 Page::Folders | Page::Review => return Ok(()),
@@ -957,6 +1008,27 @@ impl Worker {
 }
 
 impl Snapshot {
+    /// Offer ancestors up to the outermost indexed root on this
+    /// drive. A removed root still permits the immediate parent.
+    pub fn kept_folders<'a>(&'a self, row: &'a Saved) -> impl Iterator<Item = &'a Path> {
+        let path = &row.file.path;
+        let root = self
+            .sources
+            .iter()
+            .map(|(source, _)| source)
+            .filter(|source| {
+                !source.exclude
+                    && source.volume == row.file.volume
+                    && path.starts_with(&source.path)
+            })
+            .map(|source| source.path.as_path())
+            .min_by_key(|path| path.components().count())
+            .or_else(|| path.parent());
+        path.ancestors()
+            .skip(1)
+            .take_while(move |folder| root.is_some_and(|root| folder.starts_with(root)))
+    }
+
     pub fn preview(&self) -> Option<(i64, i64, &std::path::Path)> {
         if self.page != Page::Review {
             return None;
