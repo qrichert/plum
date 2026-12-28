@@ -205,6 +205,14 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn volume(&self) -> Result<f64> {
+        Ok(self
+            .db
+            .query_row("SELECT volume FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
     pub fn filters(&self) -> Result<ReviewFilters> {
         Ok(self.db.query_row(
             "SELECT kind,minimum,maximum,duplicates_only FROM settings WHERE id=1",
@@ -245,16 +253,18 @@ impl Catalog {
         current: Option<Token>,
         pass: Option<i64>,
         seconds: Option<f64>,
+        volume: Option<f64>,
     ) -> Result<()> {
         self.db.execute(
             "UPDATE settings SET tab=?1,current_file=?2,current_revision=?3,
-             skip_limit=?4,playhead=?5 WHERE id=1",
+             skip_limit=?4,playhead=?5,volume=coalesce(?6,volume) WHERE id=1",
             params![
                 tab,
                 current.map(|t| t.id),
                 current.map(|t| t.revision),
                 pass,
-                seconds
+                seconds,
+                volume
             ],
         )?;
         Ok(())

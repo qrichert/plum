@@ -1238,7 +1238,7 @@ fn resume_restores_the_same_video_before_scanning_and_after_switching_tabs() {
     assert_eq!(path(&worker), video.path);
     worker.handle(Command::Show(Page::Kept)).unwrap();
     worker
-        .handle(Command::Shutdown(Some((token, 12.5))))
+        .handle(Command::Shutdown(Some((token, 12.5)), None))
         .unwrap();
     drop(worker);
 
@@ -1267,7 +1267,7 @@ fn resume_discards_a_replaced_or_missing_preview_and_its_position() {
         act(&mut worker, Action::Next);
         let token = worker.state.current.as_ref().unwrap().token;
         worker
-            .handle(Command::Shutdown(Some((token, 11.0))))
+            .handle(Command::Shutdown(Some((token, 11.0)), None))
             .unwrap();
         drop(worker);
         fs::remove_file(video.path).unwrap();
@@ -1295,7 +1295,7 @@ fn resume_never_reopens_a_kept_correction_or_a_filtered_preview() {
             worker.handle(Command::Filter(images)).unwrap();
         }
         worker
-            .handle(Command::Shutdown(Some((token, 11.0))))
+            .handle(Command::Shutdown(Some((token, 11.0)), None))
             .unwrap();
         drop(worker);
         let worker = open(&dir);
@@ -1318,7 +1318,7 @@ fn resume_preserves_the_skipped_pass_cutoff() {
     act(&mut worker, Action::ReviewSkipped);
     decide(&mut worker, Decision::Skip);
     let current = path(&worker).to_owned();
-    worker.handle(Command::Shutdown(None)).unwrap();
+    worker.handle(Command::Shutdown(None, None)).unwrap();
     drop(worker);
     let mut worker = open(&dir);
     assert_eq!(path(&worker), current);
@@ -1341,7 +1341,7 @@ fn resume_opens_rejected_without_restoring_selection_or_inspection() {
         worker.handle(Command::Inspect).unwrap();
         finish_inspection(&mut worker);
     }
-    worker.handle(Command::Shutdown(None)).unwrap();
+    worker.handle(Command::Shutdown(None, None)).unwrap();
     drop(worker);
     let worker = open(&dir);
     assert_eq!(worker.state.page, Page::Rejected);
@@ -1373,13 +1373,32 @@ fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
             .run(&requests, &updates, &egui::Context::default())
             .unwrap();
     });
-    library.shutdown(Some((outgoing, 42.0)));
+    library.shutdown(Some((outgoing, 42.0)), Some(22.5));
     thread.join().unwrap();
     let worker = open(&dir);
+    assert_eq!(worker.state.initial_volume, Some(22.5));
     if Observation::read(path(&worker)).unwrap().reliable {
         assert_eq!(path(&worker), dir.0.join("one.jpg"));
     }
     assert!(worker.state.resume.is_none());
+}
+
+#[test]
+fn library_volume_survives_mute_and_an_exit_before_settings_load() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    for (enabled, level, expected) in [
+        (true, Some(0.0), 0.0),
+        (false, Some(38.5), 38.5),
+        (true, None, 38.5),
+    ] {
+        worker.handle(Command::Sound(enabled)).unwrap();
+        worker.handle(Command::Shutdown(None, level)).unwrap();
+        drop(worker);
+        worker = open(&dir);
+        assert_eq!(worker.state.sound_enabled, Some(enabled));
+        assert_eq!(worker.state.initial_volume, Some(expected));
+    }
 }
 
 #[test]

@@ -61,6 +61,7 @@ pub struct Snapshot {
     pub grid_view: bool,
     // Unknown until the library opens, including after a retry.
     pub sound_enabled: Option<bool>,
+    pub initial_volume: Option<f64>,
     pub filters: ReviewFilters,
     pub scanning: bool,
     pub found: usize,
@@ -172,7 +173,7 @@ pub enum KeptAction {
 }
 
 pub enum Command {
-    Shutdown(Option<(Token, f64)>),
+    Shutdown(Option<(Token, f64)>, Option<f64>),
     Show(Page),
     Refresh,
     Sort(Sort),
@@ -292,10 +293,14 @@ impl Library {
         }
     }
 
-    pub fn shutdown(&self, position: Option<(Token, f64)>) {
+    pub fn shutdown(&self, position: Option<(Token, f64)>, volume: Option<f64>) {
         // A command may still be in flight. Drain the bounded update
         // channel so the worker can reach the final save and exit.
-        if self.commands.send(Command::Shutdown(position)).is_ok() {
+        if self
+            .commands
+            .send(Command::Shutdown(position, volume))
+            .is_ok()
+        {
             while let Ok((state, _)) = self.updates.recv() {
                 if let Some(error) = state.error {
                     eprintln!("Library error during shutdown: {error}");
@@ -348,6 +353,7 @@ impl Worker {
         let sort = catalog.sort()?;
         let grid_view = catalog.grid_view()?;
         let sound_enabled = catalog.sound_enabled()?;
+        let initial_volume = catalog.volume()?;
         let filters = catalog.filters()?;
         let mut worker = Self {
             catalog,
@@ -355,6 +361,7 @@ impl Worker {
                 sort,
                 grid_view,
                 sound_enabled: Some(sound_enabled),
+                initial_volume: Some(initial_volume),
                 filters,
                 ..Snapshot::default()
             },
@@ -476,7 +483,7 @@ impl Worker {
             };
             let ack = request.is_some();
             if let Some(command) = request {
-                if matches!(command, Command::Shutdown(_)) {
+                if matches!(command, Command::Shutdown(..)) {
                     return self.handle(command);
                 }
                 self.state.error = None;
@@ -512,12 +519,12 @@ impl Worker {
 
     fn handle(&mut self, command: Command) -> Result<()> {
         if matches!(self.state.inspection, Some(Inspection::Moving { .. }))
-            && !matches!(command, Command::StopTrash | Command::Shutdown(_))
+            && !matches!(command, Command::StopTrash | Command::Shutdown(..))
         {
             return Err("Stop the move before changing the library.".into());
         }
         match command {
-            Command::Shutdown(position) => self.save_session(position)?,
+            Command::Shutdown(position, volume) => self.save_session(position, volume)?,
             Command::Show(page) => {
                 self.clear_selections()?;
                 if page == Page::Rejected && self.scan.is_none() {
@@ -613,7 +620,7 @@ impl Worker {
         Ok(())
     }
 
-    fn save_session(&self, position: Option<(Token, f64)>) -> Result<()> {
+    fn save_session(&self, position: Option<(Token, f64)>, volume: Option<f64>) -> Result<()> {
         let tab = match self.state.page {
             Page::Review => "review",
             Page::Folders => "folders",
@@ -627,7 +634,8 @@ impl Worker {
         let seconds = position
             .filter(|(token, time)| Some(*token) == current && time.is_finite() && *time > 0.0)
             .map(|(_, time)| time);
-        self.catalog.save_session(tab, current, self.pass, seconds)
+        self.catalog
+            .save_session(tab, current, self.pass, seconds, volume)
     }
 
     fn clear_selections(&mut self) -> Result<()> {

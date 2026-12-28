@@ -40,7 +40,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -57,10 +57,13 @@ impl Catalog {
                 if version < 5 {
                     tx.execute_batch(include_str!("catalog/session.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/sound.sql"))?;
+                if version < 6 {
+                    tx.execute_batch(include_str!("catalog/sound.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/volume.sql"))?;
                 tx.commit()?;
             }
-            6 => {}
+            7 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."

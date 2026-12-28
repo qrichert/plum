@@ -205,7 +205,13 @@ impl eframe::App for PlayerApp<'_> {
                     .committed_position(id)
                     .map(|seconds| (item.token, seconds))
             });
-            library.shutdown(position);
+            // Closing during startup must not overwrite the saved
+            // level with the engine default.
+            let volume = library
+                .state
+                .initial_volume
+                .and_then(|_| self.player.number("volume"));
+            library.shutdown(position, volume);
         }
     }
 
@@ -332,7 +338,14 @@ impl PlayerApp<'_> {
             return Some((bounds, false));
         };
         let sound_enabled = library.state.sound_enabled;
+        let starting = library.state.initial_volume.is_none();
         let (changed, resume) = library.poll();
+        if starting
+            && let Some(level) = library.state.initial_volume
+            && let Err(error) = self.player.restore_volume(level)
+        {
+            eprintln!("Could not restore volume: {error}");
+        }
         if let Some(enabled) = library.state.sound_enabled
             && sound_enabled != Some(enabled)
             && let Err(error) = self.player.set_sound_enabled(enabled)

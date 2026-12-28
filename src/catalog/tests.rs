@@ -408,6 +408,28 @@ fn reject_files(catalog: &mut Catalog, files: &[Observation]) {
 }
 
 #[test]
+fn volume_migration_preserves_the_sound_preference() {
+    let dir = Fixture::new();
+    let db = Connection::open(dir.database()).unwrap();
+    for migration in [
+        include_str!("schema.sql"),
+        include_str!("fingerprints.sql"),
+        include_str!("trash.sql"),
+        include_str!("grid.sql"),
+        include_str!("session.sql"),
+        include_str!("sound.sql"),
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch("UPDATE settings SET sound_enabled=1")
+        .unwrap();
+    drop(db);
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    assert!(catalog.sound_enabled().unwrap());
+    assert!((catalog.volume().unwrap() - 100.0).abs() < f64::EPSILON);
+}
+
+#[test]
 fn sound_migration_keeps_the_saved_session_muted_by_default() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();

@@ -235,6 +235,11 @@ impl<'a> Player<'a> {
         self.mpv.get_property::<String>("mute").as_deref() != Ok("no")
     }
 
+    /// Restoring the level must leave a muted library silent.
+    pub fn restore_volume(&self, level: f64) -> libmpv2::Result<()> {
+        self.mpv.set_property("volume", level.clamp(0.0, 100.0))
+    }
+
     pub fn set_sound_enabled(&self, enabled: bool) -> libmpv2::Result<()> {
         self.mpv.set_property("mute", !enabled)
     }
