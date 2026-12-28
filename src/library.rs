@@ -219,6 +219,7 @@ pub enum Command {
     Reset(Token, PathBuf),
     Saved(SavedAction),
     Select(Selection, bool),
+    SelectOnly(Page, Token, PathBuf),
     UnmarkSelected,
     Inspect,
     PrepareTrash,
@@ -606,6 +607,7 @@ impl Worker {
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
             Command::Saved(action) => self.saved_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
+            Command::SelectOnly(page, token, path) => self.select_only(page, token, &path)?,
             Command::UnmarkSelected => self.unmark_selected()?,
             Command::Inspect => self.inspect(false)?,
             Command::PrepareTrash => self.inspect(true)?,
@@ -754,6 +756,27 @@ impl Worker {
             }
             SavedAction::Clear => self.clear_selections(),
             SavedAction::ReturnSelected => self.catalog.reset_selection(self.state.saved_selected),
+        }
+    }
+
+    fn select_only(&mut self, page: Page, token: Token, path: &Path) -> Result<()> {
+        if self.state.page != page || self.state.scanning || self.state.inspection.is_some() {
+            return Err("Return to the saved tab after scanning to change the selection.".into());
+        }
+        if !self
+            .state
+            .rows
+            .iter()
+            .any(|row| row.token == token && row.file.path == path)
+        {
+            return Err("The list of saved files changed.".into());
+        }
+        match page {
+            Page::Kept | Page::Skipped => self.catalog.select_only_saved_file(token, path),
+            Page::Rejected => self.catalog.select_only_rejection(token, path),
+            Page::Review | Page::Folders => {
+                Err("Choose Kept, Skipped or Deleted to select files.".into())
+            }
         }
     }
 

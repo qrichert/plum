@@ -492,6 +492,10 @@ pub(super) fn file(
             selected,
         ));
     }
+    file_details(ui, details, inspecting);
+}
+
+pub(super) fn file_details(ui: &mut Ui, details: &Rejection, inspecting: bool) {
     ui.label(
         RichText::new(format_size(details.size))
             .size(12.0)

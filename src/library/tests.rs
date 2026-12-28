@@ -357,6 +357,16 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
             .is_err()
     );
     assert!(worker.handle(Command::UnmarkSelected).is_err());
+    let inspected = &worker.state.rows[0];
+    assert!(
+        worker
+            .handle(Command::SelectOnly(
+                Page::Rejected,
+                inspected.token,
+                inspected.file.path.clone(),
+            ))
+            .is_err()
+    );
     worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
     worker.update_snapshot().unwrap();
     worker
@@ -2041,6 +2051,67 @@ fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.saved_selected, 0);
+}
+
+#[test]
+fn saved_select_only_replaces_selection_across_pages_without_losing_it_on_stale_input() {
+    for (page, decision) in [
+        (Page::Kept, Decision::Keep),
+        (Page::Skipped, Decision::Skip),
+        (Page::Rejected, Decision::Delete),
+    ] {
+        let dir = Fixture::new();
+        for index in 0..=PAGE_SIZE {
+            media(&dir, &format!("{index}.jpg"), index + 1);
+        }
+        let mut worker = start_review(&dir);
+        for _ in 0..=PAGE_SIZE {
+            decide(&mut worker, decision);
+        }
+        worker.handle(Command::Show(page)).unwrap();
+        worker.update_snapshot().unwrap();
+        let first = worker.state.rows[0].clone();
+        let only = |row: &Saved| Command::SelectOnly(page, row.token, row.file.path.clone());
+        let selected = |worker: &Worker| match page {
+            Page::Rejected => worker.state.selection.chosen(),
+            _ => worker.state.saved_selected,
+        };
+        worker.handle(only(&first)).unwrap();
+        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker.update_snapshot().unwrap();
+        let last = worker.state.rows[0].clone();
+        let add = if page == Page::Rejected {
+            Command::Select(Selection::File(last.token, last.file.path.clone()), true)
+        } else {
+            Command::Saved(SavedAction::File(last.token, last.file.path.clone(), true))
+        };
+        worker.handle(add).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(selected(&worker), 2);
+        assert!(worker.handle(only(&first)).is_err());
+        worker.update_snapshot().unwrap();
+        assert_eq!(selected(&worker), 2);
+
+        worker.handle(only(&last)).unwrap();
+        worker.handle(Command::Offset(0)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(selected(&worker), 1);
+        assert!(!worker.state.rows[0].selected);
+
+        worker.catalog.reset(first.token, &first.file.path).unwrap();
+        assert!(worker.handle(only(&first)).is_err());
+        worker.update_snapshot().unwrap();
+        assert_eq!(selected(&worker), 1);
+        assert!(
+            worker
+                .state
+                .rows
+                .iter()
+                .filter(|row| row.selected)
+                .map(|row| row.token)
+                .eq([last.token])
+        );
+    }
 }
 
 #[test]

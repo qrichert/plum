@@ -513,6 +513,22 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn select_only_saved_file(&mut self, item: Token, path: &Path) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let matched = tx.execute(
+            "INSERT OR REPLACE INTO saved_selection(id,revision,path,mark)
+             SELECT id,revision,path,mark FROM visible_files
+             WHERE id=?1 AND revision=?2 AND path=?3 AND mark=?4 AND (mark=-1 OR mark>0)",
+            params![item.id, item.revision, encode(path), item.mark.value()],
+        )?;
+        if matched != 1 {
+            return Err("The list of saved files changed.".into());
+        }
+        tx.execute("DELETE FROM saved_selection WHERE id<>?1", [item.id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn select_kept_folder(&self, volume: &str, folder: &Path) -> Result<()> {
         // A trailing separator keeps a sibling like `Trip 2` out of
         // `Trip`, even when the path is not representable in UTF-8.

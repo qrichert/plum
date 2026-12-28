@@ -682,15 +682,21 @@ fn file_menu(
         enabled,
         ("File", desktop::chevron(Color32::WHITE)),
         |ui| {
-            for action in [FileAction::Open, FileAction::Reveal] {
-                if ui.add(file_button(ui, action, shortcuts)).clicked() {
-                    ui.close();
-                    selected = Some(action);
-                }
-            }
+            selected = file_actions(ui, shortcuts);
         },
     );
     (button, selected)
+}
+
+fn file_actions(ui: &mut egui::Ui, shortcuts: bool) -> Option<FileAction> {
+    let mut selected = None;
+    for action in [FileAction::Open, FileAction::Reveal] {
+        if ui.add(file_button(ui, action, shortcuts)).clicked() {
+            ui.close();
+            selected = Some(action);
+        }
+    }
+    selected
 }
 
 fn menu_button<'a>(

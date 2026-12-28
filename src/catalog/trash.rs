@@ -1,6 +1,6 @@
 //! Keep selected paths until the reviewer leaves Rejected.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -173,6 +173,24 @@ impl Catalog {
         )?;
         if changed == 0 {
             return Err("Selection unavailable. Refresh to check the folder.".into());
+        }
+        Ok(())
+    }
+
+    pub fn select_only_rejection(&self, item: Token, path: &Path) -> Result<()> {
+        // Verify the live row before changing any selection. Offline
+        // and unchecked files are still valid for Unmark.
+        let changed = self.db.execute(
+            "UPDATE rejections SET selected=(id=?1)
+             WHERE (selected=1 OR id=?1) AND EXISTS (
+                 SELECT 1 FROM rejections r JOIN visible_files f
+                 ON f.id=r.id AND f.revision=r.revision AND f.path=r.path
+                 WHERE r.id=?1 AND r.revision=?2 AND r.path=?3 AND f.mark=?4 AND f.mark=-2
+             )",
+            params![item.id, item.revision, encode(path), item.mark.value()],
+        )?;
+        if changed == 0 {
+            return Err("The list of deleted files changed.".into());
         }
         Ok(())
     }

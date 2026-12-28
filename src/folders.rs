@@ -686,7 +686,7 @@ fn saved_files(
                 previous_volume = Some(volume);
             }
             if tiled {
-                // Leave room for both actions on narrow cards.
+                // Keep filenames legible in a narrow window.
                 let mut columns = 1;
                 let mut needed = 185.0;
                 while needed + 185.0 + ui.spacing().item_spacing.x <= ui.available_width()
@@ -837,23 +837,16 @@ fn saved_row(
     // Bind a press and release to the same decision even
     // when a scan reorders the visible rows.
     ui.push_id((row.token.id, row.token.revision, &row.file.path), |ui| {
+        if let Some(grid) = grid {
+            grid.card(ui, row, state, busy, launcher, command);
+            return;
+        }
         Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(10)
             .inner_margin(10)
             .show(ui, |ui| {
-                if let Some(grid) = grid {
-                    grid.show(ui, row, state.scanning);
-                    saved_details(ui, row, state, busy, command);
-                    ui.horizontal_wrapped(|ui| {
-                        // Wrap between buttons even when the path
-                        // above needs to wrap inside a long name.
-                        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                        saved_actions(ui, row, state, busy, launcher, command);
-                    });
-                    return;
-                }
                 ui.horizontal_top(|ui| {
                     let width = ui.available_width() - 125.0;
                     ui.allocate_ui_with_layout(
@@ -943,6 +936,9 @@ fn saved_actions(
         .accessible_name(name);
     if reset.clicked() {
         *command = Some(Command::Reset(row.token, row.file.path.clone()));
+        if state.grid_view {
+            ui.close();
+        }
     }
     if reset.gained_focus() {
         reset.scroll_to_me(None);
@@ -951,11 +947,19 @@ fn saved_actions(
         kept_folder_menu(ui, row, state, !busy && !state.scanning, command);
     }
     if row.available {
-        let (menu, action) = crate::file_menu(ui, !busy && !launcher.pending(), false);
-        if menu.gained_focus() {
-            menu.scroll_to_me(None);
-        }
-        menu.accessible_name(format!("File actions for {path}"));
+        let enabled = !busy && !launcher.pending();
+        let action = if state.grid_view {
+            ui.separator();
+            ui.add_enabled_ui(enabled, |ui| crate::file_actions(ui, false))
+                .inner
+        } else {
+            let (menu, action) = crate::file_menu(ui, enabled, false);
+            if menu.gained_focus() {
+                menu.scroll_to_me(None);
+            }
+            menu.accessible_name(format!("File actions for {path}"));
+            action
+        };
         if let Some(action) = action
             && let Some(request) = launcher.request(ui.ctx(), action, &row.file.path)
         {
@@ -1754,7 +1758,10 @@ mod tests {
                 for shape in &frame.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label = text.galley.text();
-                        if label.starts_with("Drive ") || label.starts_with("Media/") {
+                        if label.starts_with("Drive ")
+                            || label.starts_with("Media/")
+                            || matches!(label, "a.jpg" | "b.jpg" | "c.jpg" | "d.jpg")
+                        {
                             labels.push(label.to_owned());
                         }
                     }
@@ -1765,13 +1772,21 @@ mod tests {
                     [
                         "Drive Media · 12345678",
                         "Media/Trip",
-                        "Media/Trip/a.jpg",
-                        "Media/Trip/b.jpg",
+                        if grid { "a.jpg" } else { "Media/Trip/a.jpg" },
+                        if grid { "b.jpg" } else { "Media/Trip/b.jpg" },
                         "Media/Trip/Day",
-                        "Media/Trip/Day/c.jpg",
+                        if grid {
+                            "c.jpg"
+                        } else {
+                            "Media/Trip/Day/c.jpg"
+                        },
                         "Drive Media · abcdefgh",
                         "Media/Trip/Day",
-                        "Media/Trip/Day/d.jpg",
+                        if grid {
+                            "d.jpg"
+                        } else {
+                            "Media/Trip/Day/d.jpg"
+                        },
                     ],
                     "{page:?} grid {grid}"
                 );
@@ -1794,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_keeps_rejection_checkboxes_bound_to_the_file_and_folder() {
+    fn deleted_grid_clicks_target_the_tile_or_its_folder() {
         let mut state = rejected_selection();
         state.grid_view = true;
         let row = &state.rows[0];
@@ -1809,7 +1824,7 @@ mod tests {
                 show(ui, &state, false, &mut Launcher::new(), &mut grid).1
             });
             match command {
-                Some(Command::Select(Selection::File(token, selected), false)) if file => {
+                Some(Command::SelectOnly(Page::Rejected, token, selected)) if file => {
                     assert_eq!((token, &selected), (row.token, path));
                 }
                 Some(Command::Select(Selection::Folder(token, selected), false)) if !file => {
@@ -1845,15 +1860,22 @@ mod tests {
                 saved_selected: 1,
                 ..state.clone()
             };
-            assert!(matches!(click(&state, false, &label),
-                Some(Command::Saved(SavedAction::File(target, saved, true)))
-                if target == state.rows[0].token && saved == path));
+            match click(&state, false, &label) {
+                Some(Command::Saved(SavedAction::File(target, saved, true))) if !grid_view => {
+                    assert_eq!((target, &saved), (state.rows[0].token, &path));
+                }
+                Some(Command::SelectOnly(Page::Skipped, target, saved)) if grid_view => {
+                    assert_eq!((target, &saved), (state.rows[0].token, &path));
+                }
+                _ => panic!("Wrong selection for {label}"),
+            }
             assert!(matches!(
                 click(&state, false, "Unskip selected"),
                 Some(Command::Saved(SavedAction::ReturnSelected))
             ));
         }
-        let command = click_widgets(vec2(430.0, 360.0), &[&reset], |ui| {
+        let menu = format!("File actions for {}", path.display());
+        let command = click_widgets(vec2(430.0, 360.0), &[&menu, &reset], |ui| {
             show(ui, &state, false, &mut Launcher::new(), &mut grid).1
         });
         assert!(matches!(command, Some(Command::Reset(target, saved))
@@ -1861,8 +1883,8 @@ mod tests {
     }
 
     #[test]
-    fn grid_actions_wrap_as_whole_buttons_inside_the_card() {
-        for page in [Page::Kept, Page::Rejected, Page::Skipped] {
+    fn grid_modifier_click_toggles_the_tile_in_each_saved_tab() {
+        for page in [Page::Kept, Page::Skipped, Page::Rejected] {
             let mut state = if page == Page::Rejected {
                 rejected_selection()
             } else {
@@ -1870,64 +1892,159 @@ mod tests {
             };
             state.page = page;
             state.grid_view = true;
-            state.rows[0].available = true;
-            let mut grid = Grid::default();
+            let row = &state.rows[0];
             let context = egui::Context::default();
-            crate::desktop::configure(&context);
-            for width in [185.0, 205.0, 220.0, 236.0, 280.0, 360.0] {
-                let mut cards = Vec::new();
-                let frame = context.run_ui(egui::RawInput::default(), |ui| {
-                    cards.clear();
-                    ui.set_width(width * 2.0 + ui.spacing().item_spacing.x);
-                    ui.columns(2, |columns| {
-                        for cell in columns {
-                            cards.push(cell.max_rect().shrink(10.0));
-                            saved_row(
-                                cell,
-                                &state.rows[0],
-                                &state,
-                                false,
-                                &mut Launcher::new(),
-                                Some(&mut grid),
-                                &mut None,
-                            );
-                        }
-                    });
-                });
-                let mut labels = Vec::new();
-                for shape in &frame.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        let label = text.galley.text();
-                        if matches!(
-                            label,
-                            "Return to review" | "Unskip" | "Unmark" | "Select folder…" | "File"
-                        ) {
-                            labels.push((
-                                label.to_owned(),
-                                text.galley.rows.len(),
-                                Rect::from_min_size(text.pos, text.galley.size()),
-                            ));
-                        }
-                    }
+            let command = grid_click(
+                &context,
+                &state,
+                egui::PointerButton::Primary,
+                egui::Modifiers::COMMAND,
+            );
+            match command {
+                Some(Command::Select(Selection::File(token, path), selected))
+                    if page == Page::Rejected =>
+                {
+                    assert_eq!(
+                        (token, &path, selected),
+                        (row.token, &row.file.path, !row.selected)
+                    );
                 }
-                frame.drop_without_applying_deltas();
-                let per_card = if page == Page::Kept { 3 } else { 2 };
-                assert_eq!(labels.len(), 2 * per_card, "{page:?} {width} {labels:?}");
-                for (card, buttons) in cards.iter().zip(labels.chunks(per_card)) {
-                    for (label, lines, bounds) in buttons {
-                        assert_eq!(*lines, 1, "{page:?} {width} {label}");
-                        assert!(
-                            card.contains_rect(*bounds),
-                            "{page:?} {width} {label} {card:?} {bounds:?}"
-                        );
-                    }
+                Some(Command::Saved(SavedAction::File(token, path, selected)))
+                    if page != Page::Rejected =>
+                {
+                    assert_eq!(
+                        (token, &path, selected),
+                        (row.token, &row.file.path, !row.selected)
+                    );
                 }
+                _ => panic!("Missing modifier click on {page:?}"),
             }
         }
     }
 
     #[test]
-    fn grid_displays_distinct_full_paths_and_resets_the_clicked_file() {
+    fn grid_right_click_opens_the_file_menu_without_changing_selection() {
+        let mut state = kept_selection_fixture();
+        state.grid_view = true;
+        let context = egui::Context::default();
+        assert!(
+            grid_click(
+                &context,
+                &state,
+                egui::PointerButton::Secondary,
+                egui::Modifiers::NONE
+            )
+            .is_none()
+        );
+        let (frame, command) = draw(&context, &state, vec![]);
+        let name = format!("Return {} to review", state.rows[0].file.path.display());
+        let reset = node(&frame, &name);
+        frame.drop_without_applying_deltas();
+        assert!(command.is_none());
+        let (frame, command) = draw(&context, &state, vec![access(Action::Click, reset)]);
+        frame.drop_without_applying_deltas();
+        assert!(matches!(command, Some(Command::Reset(token, path))
+            if token == state.rows[0].token && path == state.rows[0].file.path));
+    }
+
+    fn grid_click(
+        context: &egui::Context,
+        state: &Snapshot,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) -> Option<Command> {
+        context.enable_accesskit();
+        let size = vec2(900.0, 680.0);
+        let mut grid = Grid::default();
+        let mut command = None;
+        let mut render = |events| {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(result) = show(ui, state, false, &mut Launcher::new(), &mut grid).1
+                    {
+                        assert!(command.replace(result).is_none());
+                    }
+                },
+            )
+        };
+        let frame = render(Vec::new());
+        let label = format!("Select file {}", state.rows[0].file.path.display());
+        let bounds = frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(&label))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        frame.drop_without_applying_deltas();
+        #[expect(clippy::cast_possible_truncation)]
+        let pos = egui::pos2(bounds.x0 as f32 + 40.0, bounds.y0 as f32 + 45.0);
+        for pressed in [true, false] {
+            render(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ])
+            .drop_without_applying_deltas();
+        }
+        command
+    }
+
+    #[test]
+    fn grid_limits_long_names_to_two_lines_without_inline_actions() {
+        let mut state = kept_selection_fixture();
+        state.grid_view = true;
+        let name = "Long filename of a video from a vacation ".repeat(5) + ".mp4";
+        state.rows[0].file.path.set_file_name(&name);
+        for width in [185.0, 205.0, 280.0, 360.0] {
+            let frame = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                saved_row(
+                    ui,
+                    &state.rows[0],
+                    &state,
+                    false,
+                    &mut Launcher::new(),
+                    Some(&mut Grid::default()),
+                    &mut None,
+                );
+            });
+            let filename = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => Some((
+                    text.galley.rows.len(),
+                    text.galley.elided,
+                    text.galley.size().x,
+                )),
+                _ => None,
+            });
+            let actions =
+                has_text(&frame, "Return to review") || has_text(&frame, "Select folder…");
+            frame.drop_without_applying_deltas();
+            assert!(
+                matches!(filename, Some((2, true, w)) if w <= width),
+                "{filename:?}"
+            );
+            assert!(!actions);
+        }
+    }
+
+    #[test]
+    fn grid_distinguishes_identical_filenames_by_full_path_in_the_menu() {
         let dir = Fixture::new();
         let mut catalog = Catalog::open(&dir.database()).unwrap();
         catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
@@ -1954,7 +2071,8 @@ mod tests {
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut grid = Grid::default();
             let reset = format!("Return {} to review", row.file.path.display());
-            let command = click_widgets(size, &[&reset], |ui| {
+            let menu = format!("File actions for {}", row.file.path.display());
+            let command = click_widgets(size, &[&menu, &reset], |ui| {
                 show(ui, &state, false, &mut Launcher::new(), &mut grid).1
             });
             assert!(
@@ -1971,10 +2089,10 @@ mod tests {
                     show(ui, &state, false, &mut Launcher::new(), &mut grid);
                 },
             );
-            let paths = state
-                .rows
-                .iter()
-                .all(|row| has_text(&frame, row.file.path.to_str().unwrap()));
+            let paths = state.rows.iter().all(|row| {
+                has_text(&frame, row.file.path.parent().unwrap().to_str().unwrap())
+                    && !has_text(&frame, row.file.path.to_str().unwrap())
+            }) && has_text(&frame, "A.jpg");
             let unavailable = has_text(&frame, "Unavailable");
             frame.drop_without_applying_deltas();
             assert!(paths && unavailable);
@@ -2003,25 +2121,30 @@ mod tests {
             rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
             ..Snapshot::default()
         };
-        let second = &state.rows[1];
-        let menu = format!("File actions for {}", second.file.path.display());
-        for action in [crate::FileAction::Open, crate::FileAction::Reveal] {
-            let mut launcher = Launcher::new();
-            let command = click_widgets(vec2(430.0, 360.0), &[&menu, action.label()], |ui| {
-                show_list(ui, &state, false, &mut launcher).1
-            });
-            assert!(matches!(command,
-                Some(Command::External { page: Page::Kept, token, request })
-                if token == second.token && request.path == second.file.path
-            ));
+        for grid_view in [false, true] {
+            let state = Snapshot {
+                grid_view,
+                ..state.clone()
+            };
+            let second = &state.rows[1];
+            let menu = format!("File actions for {}", second.file.path.display());
+            for action in [crate::FileAction::Open, crate::FileAction::Reveal] {
+                let mut launcher = Launcher::new();
+                let command = click_widgets(vec2(430.0, 360.0), &[&menu, action.label()], |ui| {
+                    show_list(ui, &state, false, &mut launcher).1
+                });
+                assert!(matches!(command,
+                    Some(Command::External { page: Page::Kept, token, request })
+                    if token == second.token && request.path == second.file.path
+                ));
+            }
         }
     }
 
     #[test]
-    fn kept_file_checkboxes_target_the_saved_revision_in_both_layouts() {
+    fn kept_list_checkboxes_target_the_saved_revision() {
         let mut state = kept_selection_fixture();
-        for (grid_view, selected) in [(false, false), (true, true)] {
-            state.grid_view = grid_view;
+        for selected in [false, true] {
             state.rows[0].selected = selected;
             let row = &state.rows[0];
             let label = format!("Select file {}", row.file.path.display());
