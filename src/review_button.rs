@@ -43,7 +43,9 @@ impl Buttons {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, response.enabled(), label));
         let pressed = response.is_pointer_button_down_on();
         let hovered = response.hovered();
-        let fill = background(command, response.enabled(), hovered, pressed);
+        // A brief request locks input before the row visibly dims.
+        // Undo still needs its own disabled palette during that wait.
+        let fill = background(command, enabled, hovered, pressed);
         let scale = if self.glow.is_some() && response.enabled() {
             let target = if pressed {
                 0.98
@@ -95,7 +97,7 @@ impl Buttons {
                 StrokeKind::Outside,
             );
         }
-        let ink = if response.enabled() {
+        let ink = if enabled {
             Color32::WHITE
         } else {
             Color32::from_gray(171)

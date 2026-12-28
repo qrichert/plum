@@ -9,6 +9,7 @@ use eframe::egui::{
 
 use crate::FileAction;
 use crate::catalog::{CopyAction, DuplicateTotals, Token, format_size};
+use crate::desktop::LibraryUi;
 use crate::external::Launcher;
 use crate::library::{Command, CopyDirection, CopyMarker, CopyRow, Item, PreparedCopies, Snapshot};
 use crate::review::Decision;
@@ -67,7 +68,7 @@ pub fn show(
     );
     let was_open = is_open(ui.ctx());
     if busy && !was_open {
-        slot.disable();
+        slot.block_input();
     }
     let ink = Color32::from_rgb(50, 35, 10);
     let badge = Button::new((

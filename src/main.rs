@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align2, Button, Color32, FontId, Key, Rect, ViewportCommand, pos2, vec2};
 
+use desktop::LibraryUi;
 use external::{Action as FileAction, Launcher};
 use library::{Command, Library, Page};
 use player::{Playback, Player, PreviewId, State};
@@ -316,9 +317,8 @@ impl eframe::App for PlayerApp<'_> {
             self.finished(ui, bounds, &mut action);
         }
 
-        ui.add_enabled_ui(!waiting && !copies_open, |ui| {
-            self.actions(ui, bounds, &mut action);
-        });
+        let modal = copies_open || editing_filters;
+        self.review_actions(ui, bounds, waiting, modal, &mut action);
         if loading && !self.player.state.loading() {
             ui.ctx().request_repaint();
         }
@@ -525,7 +525,30 @@ impl PlayerApp<'_> {
         }
     }
 
-    fn actions(&self, ui: &mut egui::Ui, bounds: Rect, action: &mut Option<Action>) {
+    fn review_actions(
+        &self,
+        ui: &mut egui::Ui,
+        bounds: Rect,
+        waiting: bool,
+        modal: bool,
+        action: &mut Option<Action>,
+    ) {
+        let brief = desktop::short_wait(ui, egui::Id::unique("review wait"), waiting && !modal);
+        ui.add_enabled_ui(!waiting && !modal, |ui| {
+            if brief {
+                ui.set_opacity(1.0);
+            }
+            self.actions(ui, bounds, action, brief || ui.is_enabled());
+        });
+    }
+
+    fn actions(
+        &self,
+        ui: &mut egui::Ui,
+        bounds: Rect,
+        action: &mut Option<Action>,
+        available: bool,
+    ) {
         let center = pos2(bounds.center().x, bounds.bottom() - 49.0);
         let width = ((bounds.width() - 54.0) / 4.0).min(118.0);
         for (offset, label, command) in [
@@ -546,7 +569,7 @@ impl PlayerApp<'_> {
                 center + vec2(offset * (width + 8.0), 0.0),
                 vec2(width, 32.0),
             );
-            let enabled = !matches!(command, Action::Undo) || self.review.can_undo();
+            let enabled = available && (!matches!(command, Action::Undo) || self.review.can_undo());
             if self
                 .buttons
                 .show(ui, rect, label, command, enabled)
@@ -678,7 +701,7 @@ fn menu_button<'a>(
 ) -> egui::Response {
     // Let the parent wrap the entire button. A child scope starts
     // in the remaining space and cannot wrap to the next full row.
-    ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+    ui.add_ready(!enabled, true, |ui: &mut egui::Ui| {
         ui.menu_button(label, |ui| {
             // A popup can outlive its enabled parent.
             if !enabled {
@@ -704,7 +727,7 @@ fn failed_preview(ui: &mut egui::Ui, reason: &str, enabled: bool) -> Option<File
         Color32::WHITE,
     );
     if !enabled {
-        ui.disable();
+        ui.block_input();
     }
     for (offset, action) in [(-76.0, FileAction::Open), (76.0, FileAction::Reveal)] {
         let rect = Rect::from_center_size(center + vec2(offset, 23.0), vec2(144.0, 30.0));

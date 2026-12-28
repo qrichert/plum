@@ -2,6 +2,7 @@ use eframe::egui::{self, Button, Key, Popup, PopupCloseBehavior, RectAlign, Text
 
 use super::WARNING;
 use crate::catalog::ReviewFilters;
+use crate::desktop::LibraryUi;
 use crate::scan::MediaKind;
 
 #[derive(Clone)]
@@ -27,7 +28,11 @@ pub(super) fn close(ctx: &egui::Context) {
 pub(super) fn show(ui: &mut Ui, current: ReviewFilters, busy: bool) -> Option<ReviewFilters> {
     let active = current != ReviewFilters::default();
     let label = if active { "Filters active" } else { "Filters" };
-    let trigger = ui.add_enabled(!busy, Button::new(label).selected(active).corner_radius(6));
+    let trigger = ui.add_ready(
+        busy,
+        true,
+        Button::new(label).selected(active).corner_radius(6),
+    );
     let was_open = is_open(ui.ctx());
     if !was_open && !trigger.clicked() {
         return None;

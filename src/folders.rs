@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::catalog::{HashSpeed, Saved, Sort};
-use crate::desktop::{BORDER, CANVAS, SECONDARY, SURFACE};
+use crate::desktop::{BORDER, CANVAS, LibraryUi, SECONDARY, SURFACE};
 use crate::external::Launcher;
 use crate::library::{Command, Inspection, PAGE_SIZE, Page, SavedAction, Snapshot};
 use crate::scan::{Source, Status};
@@ -29,6 +29,7 @@ pub fn show(
     launcher: &mut Launcher,
     grid: &mut Grid,
 ) -> (Option<Rect>, Option<Command>) {
+    crate::desktop::track_request(ui, busy && state.inspection.is_none());
     grid.update(ui.ctx(), state);
     let bounds = ui.max_rect();
     ui.painter().rect_filled(bounds, 0, CANVAS);
@@ -124,7 +125,7 @@ fn saved_selection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Opti
     if state.rows.is_empty() && state.saved_selected == 0 {
         return;
     }
-    let enabled = !busy && !state.scanning && state.saved_selected > 0;
+    let enabled = !state.scanning && state.saved_selected > 0;
     let action = if state.page == Page::Skipped {
         "Unskip selected"
     } else {
@@ -132,10 +133,10 @@ fn saved_selection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Opti
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{} selected", state.saved_selected));
-        if ui.add_enabled(enabled, Button::new("Clear")).clicked() {
+        if ui.add_ready(busy, enabled, Button::new("Clear")).clicked() {
             *command = Some(Command::Saved(SavedAction::Clear));
         }
-        if ui.add_enabled(enabled, Button::new(action)).clicked() {
+        if ui.add_ready(busy, enabled, Button::new(action)).clicked() {
             *command = Some(Command::Saved(SavedAction::ReturnSelected));
         }
     });
@@ -168,11 +169,11 @@ fn navigation(
                 .selected(selected)
                 .frame_when_inactive(selected)
                 .corner_radius(6);
-            if ui.add_enabled(!busy, button).clicked() && !selected {
+            if ui.add_ready(busy, true, button).clicked() && !selected {
                 *command = Some(Command::Show(page));
             }
         }
-        let refresh = ui.add_enabled(!busy, Button::new("Refresh").corner_radius(6));
+        let refresh = ui.add_ready(busy, true, Button::new("Refresh").corner_radius(6));
         if refresh.clicked() {
             *command = Some(Command::Refresh);
         }
@@ -183,7 +184,12 @@ fn navigation(
             if ui.available_size_before_wrap().x < SORT_WIDTH + 100.0 {
                 ui.end_row();
             }
-            ui.add_enabled_ui(!busy, |ui| sort_order(ui, state.sort, command));
+            ui.scope(|ui| {
+                if busy {
+                    ui.block_input();
+                }
+                sort_order(ui, state.sort, command);
+            });
             if let Some(filters) = filters::show(ui, state.filters, busy) {
                 *command = Some(Command::Filter(filters));
             }
@@ -191,15 +197,16 @@ fn navigation(
             let target = state.current.as_ref().map(|item| item.token);
             let pending = state.remaining > 0 || state.skipped > 0;
             if ui
-                .add_enabled(!busy && pending, Button::new("First"))
+                .add_ready(busy, pending, Button::new("First"))
                 .on_hover_text("Jump to the first pending file (Home)")
                 .clicked()
             {
                 *command = Some(Command::Review(crate::Action::First, target));
             }
             if ui
-                .add_enabled(
-                    !busy && pending,
+                .add_ready(
+                    busy,
+                    pending,
                     Button::new(if compact { "R" } else { "Random" }),
                 )
                 .accessible_name("Random")
@@ -278,7 +285,7 @@ fn sort_order(ui: &mut Ui, current: Sort, command: &mut Option<Command>) {
 
 pub fn show_error(ui: &mut Ui, error: &str, busy: bool) -> bool {
     ui.horizontal_top(|ui| {
-        let dismiss = ui.add_enabled(!busy, Button::new("Dismiss")).clicked();
+        let dismiss = ui.add_ready(busy, true, Button::new("Dismiss")).clicked();
         ScrollArea::vertical()
             .id_salt("library error")
             // Keep space for preview when the error needs a scrollbar.
@@ -358,7 +365,7 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 ui.heading("Duplicate detection");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if progress.paused { "Resume" } else { "Pause" };
-                    if ui.add_enabled(!busy, Button::new(label)).clicked() {
+                    if ui.add_ready(busy, true, Button::new(label)).clicked() {
                         *command = Some(Command::HashPause(!progress.paused));
                     }
                 });
@@ -371,7 +378,7 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 ] {
                     let selected = speed == progress.speed;
                     if ui
-                        .add_enabled(!busy, Button::new(label).selected(selected))
+                        .add_ready(busy, true, Button::new(label).selected(selected))
                         .clicked()
                         && !selected
                     {
@@ -527,7 +534,7 @@ fn source_group(
                             "Choose folders to include"
                         };
                         if ui
-                            .add_enabled(!busy, Button::new("Add folders…"))
+                            .add_ready(busy, true, Button::new("Add folders…"))
                             .accessible_name(picker_title)
                             .clicked()
                             && let Some(paths) = rfd::FileDialog::new()
@@ -568,7 +575,8 @@ fn source_row(
             ui.set_width(width);
             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
             let mut enabled = source.enabled;
-            let checkbox = ui.add_enabled(!busy, egui::Checkbox::new(&mut enabled, path.as_str()));
+            let checkbox =
+                ui.add_ready(busy, true, egui::Checkbox::new(&mut enabled, path.as_str()));
             if checkbox.changed() {
                 *command = Some(Command::Toggle(source.id, enabled));
             }
@@ -585,7 +593,7 @@ fn source_row(
             ui.add(egui::Label::new(RichText::new(description).size(12.0).color(color)).wrap());
         });
         let remove = ui
-            .add_enabled(!busy, Button::new("Remove"))
+            .add_ready(busy, true, Button::new("Remove"))
             .accessible_name(format!("Remove {path}"));
         if remove.clicked() {
             *command = Some(Command::Remove(source.id));
@@ -700,7 +708,10 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
             state.inspection,
             Some(Inspection::Ready { direct: true, .. })
         ) {
-            ui.add_enabled_ui(!busy, |ui| {
+            ui.scope(|ui| {
+                if busy {
+                    ui.block_input();
+                }
                 let mut tiled = state.grid_view;
                 ui.selectable_value(&mut tiled, false, "List");
                 ui.selectable_value(&mut tiled, true, "Grid");
@@ -722,13 +733,13 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
             return;
         }
         if ui
-            .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
+            .add_ready(busy, state.offset > 0, Button::new("Previous"))
             .clicked()
         {
             *command = Some(Command::Offset(state.offset.saturating_sub(PAGE_SIZE)));
         }
         if ui
-            .add_enabled(!busy && state.has_more, Button::new("Next"))
+            .add_ready(busy, state.has_more, Button::new("Next"))
             .clicked()
         {
             *command = Some(Command::Offset(state.offset + PAGE_SIZE));
@@ -805,7 +816,7 @@ fn saved_details(
     if matches!(state.page, Page::Kept | Page::Skipped) {
         let path = row.file.path.to_string_lossy();
         ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-        if let Some(selected) = file_checkbox(ui, &path, row.selected, !busy && !state.scanning) {
+        if let Some(selected) = file_checkbox(ui, &path, row.selected, busy, !state.scanning) {
             *command = Some(Command::Saved(SavedAction::File(
                 row.token,
                 row.file.path.clone(),
@@ -823,9 +834,15 @@ fn saved_details(
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 
-fn file_checkbox(ui: &mut Ui, path: &str, mut selected: bool, enabled: bool) -> Option<bool> {
+fn file_checkbox(
+    ui: &mut Ui,
+    path: &str,
+    mut selected: bool,
+    busy: bool,
+    enabled: bool,
+) -> Option<bool> {
     let checkbox = ui
-        .add_enabled(enabled, egui::Checkbox::new(&mut selected, path))
+        .add_ready(busy, enabled, egui::Checkbox::new(&mut selected, path))
         .accessible_name(format!("Select file {path}"));
     if checkbox.gained_focus() {
         checkbox.scroll_to_me(None);
@@ -854,7 +871,7 @@ fn saved_actions(
         _ => ("Return to review", format!("Return {path} to review")),
     };
     let reset = ui
-        .add_enabled(!busy, Button::new(label))
+        .add_ready(busy, true, Button::new(label))
         .accessible_name(name);
     if reset.clicked() {
         *command = Some(Command::Reset(row.token, row.file.path.clone()));
@@ -1282,6 +1299,48 @@ mod tests {
                 Some(Command::Filter(filters)) if filters == ReviewFilters::default()
             ));
         }
+    }
+
+    #[test]
+    fn quick_requests_keep_the_toolbar_steady_without_brightening_unavailable_actions() {
+        let context = egui::Context::default();
+        let state = Snapshot {
+            page: Page::Kept,
+            has_more: true,
+            ..Snapshot::default()
+        };
+        let toolbar = |time, busy| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let frame = context.run_ui(input, |ui| {
+                show_list(ui, &state, busy, &mut Launcher::new());
+            });
+            let labels = ["Review", "Refresh", "List", "Grid", "Next", "Previous"].map(|label| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|paint| match &paint.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some((
+                            text.pos,
+                            text.override_text_color.unwrap_or(text.fallback_color).a(),
+                        )),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing {label}"))
+            });
+            frame.drop_without_applying_deltas();
+            labels
+        };
+        let ready = toolbar(0.0, false);
+        assert_eq!(toolbar(0.1, true), ready);
+        assert_eq!(toolbar(0.2, true), ready);
+        let waiting = toolbar(0.3, true);
+        assert!(waiting[0].1 < ready[0].1);
+        assert_eq!(waiting[5], ready[5]);
+        assert_eq!(toolbar(0.4, false), ready);
+        assert!(click(&state, true, "Grid").is_none());
     }
 
     #[test]

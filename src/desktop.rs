@@ -71,6 +71,76 @@ pub fn configure(ctx: &egui::Context) {
     });
 }
 
+/// A fast acknowledgement can arrive just one frame after a click.
+/// Delay dimming for 150 ms while blocking input immediately.
+pub fn short_wait(ui: &egui::Ui, id: egui::Id, waiting: bool) -> bool {
+    if !waiting {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return false;
+    }
+    let now = ui.input(|input| input.time);
+    let deadline = ui.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || now + 0.15));
+    if now < deadline {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+        true
+    } else {
+        false
+    }
+}
+
+pub fn track_request(ui: &egui::Ui, busy: bool) {
+    let brief = short_wait(ui, egui::Id::unique("library wait"), busy);
+    ui.data_mut(|data| data.insert_temp(egui::Id::unique("brief request"), brief));
+}
+
+fn brief_request(ui: &egui::Ui) -> bool {
+    ui.data(|data| {
+        data.get_temp(egui::Id::unique("brief request"))
+            .unwrap_or(false)
+    })
+}
+
+/// Keep an unavailable control dim even when its neighbors are
+/// waiting briefly for a library request.
+pub trait LibraryUi {
+    fn add_ready(
+        &mut self,
+        busy: bool,
+        available: bool,
+        widget: impl egui::Widget,
+    ) -> egui::Response;
+    fn block_input(&mut self);
+}
+
+impl LibraryUi for egui::Ui {
+    fn add_ready(
+        &mut self,
+        busy: bool,
+        available: bool,
+        widget: impl egui::Widget,
+    ) -> egui::Response {
+        if !busy || !available {
+            return self.add_enabled(available, widget);
+        }
+        let opacity = self.opacity();
+        self.add_enabled(false, |ui: &mut egui::Ui| {
+            if brief_request(ui) {
+                ui.set_opacity(opacity);
+            }
+            ui.add(widget)
+        })
+    }
+
+    fn block_input(&mut self) {
+        let opacity = self.opacity();
+        self.disable();
+        if brief_request(self) {
+            self.set_opacity(opacity);
+        }
+    }
+}
+
 /// Draw the chevron even when the font has no dropdown glyph.
 pub fn chevron(color: Color32) -> egui::Atom<'static> {
     egui::Atom::paint(vec2(9.0, 6.0), move |ui, args| {

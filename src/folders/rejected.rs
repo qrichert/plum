@@ -6,6 +6,7 @@ use eframe::egui::{self, Button, Checkbox, Event, Id, Key, Modal, RichText, Text
 
 use super::{SECONDARY, WARNING};
 use crate::catalog::{Rejection, Saved, Selection, Totals, Warnings, format_size};
+use crate::desktop::LibraryUi;
 use crate::library::{Command, Inspection, Page, Snapshot};
 
 const CONFIRMATION: &str = "trash confirmation";
@@ -101,32 +102,32 @@ pub(super) fn header(
         ui.horizontal_wrapped(|ui| {
             let all = totals.chosen() == totals.count;
             if ui
-                .add_enabled(!busy && !all, Button::new("Select all"))
+                .add_ready(busy, !all, Button::new("Select all"))
                 .clicked()
             {
                 *command = Some(Command::Select(Selection::All, true));
             }
-            let enabled = !busy && totals.chosen() > 0;
-            if ui.add_enabled(enabled, Button::new("Clear")).clicked() {
+            let enabled = totals.chosen() > 0;
+            if ui.add_ready(busy, enabled, Button::new("Clear")).clicked() {
                 *command = Some(Command::Select(Selection::All, false));
             }
             if ui
-                .add_enabled(enabled, Button::new("Unmark selected"))
+                .add_ready(busy, enabled, Button::new("Unmark selected"))
                 .clicked()
             {
                 *command = Some(Command::UnmarkSelected);
             }
             let enabled = enabled && totals.blocked == 0;
-            let inspect = ui.add_enabled(enabled, Button::new("Inspect selection"));
-            if changed && enabled && !from_direct {
+            let inspect = ui.add_ready(busy, enabled, Button::new("Inspect selection"));
+            if changed && !busy && enabled && !from_direct {
                 inspect.request_focus();
             }
             if inspect.clicked() {
                 *command = Some(Command::Inspect);
             }
             if crate::trash::available() {
-                let trash = ui.add_enabled(enabled, Button::new("Move to Trash…"));
-                if changed && enabled && from_direct {
+                let trash = ui.add_ready(busy, enabled, Button::new("Move to Trash…"));
+                if changed && !busy && enabled && from_direct {
                     trash.request_focus();
                 }
                 if fresh_click(ui, &trash) {
@@ -485,7 +486,11 @@ pub(super) fn group(
         let mut all = folder.chosen() == folder.count;
         let partial = folder.chosen() > 0 && !all;
         let checkbox = ui
-            .add_enabled(!busy, Checkbox::new(&mut all, title).indeterminate(partial))
+            .add_ready(
+                busy,
+                true,
+                Checkbox::new(&mut all, title).indeterminate(partial),
+            )
             .accessible_name(format!("Select folder {path}"));
         if checkbox.changed() {
             *command = Some(Command::Select(
@@ -511,7 +516,7 @@ pub(super) fn file(
     let path = row.file.path.display().to_string();
     if inspecting {
         ui.label(path);
-    } else if let Some(selected) = super::file_checkbox(ui, &path, row.selected, !busy) {
+    } else if let Some(selected) = super::file_checkbox(ui, &path, row.selected, busy, true) {
         *command = Some(Command::Select(
             Selection::File(row.token, row.file.path.clone()),
             selected,
