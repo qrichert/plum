@@ -72,7 +72,7 @@ pub struct Snapshot {
     pub queue_position: Option<usize>,
     pub skipped: usize,
     pub kept: usize,
-    pub kept_selected: usize,
+    pub saved_selected: usize,
     pub rejected: usize,
     pub rows: Vec<Saved>,
     pub selection: Totals,
@@ -168,7 +168,7 @@ pub struct Item {
     pub details: String,
 }
 
-pub enum KeptAction {
+pub enum SavedAction {
     File(Token, PathBuf, bool),
     Folder(Token, PathBuf, PathBuf),
     Clear,
@@ -191,7 +191,7 @@ pub enum Command {
     Remove(i64),
     Offset(usize),
     Reset(Token, PathBuf),
-    Kept(KeptAction),
+    Saved(SavedAction),
     Select(Selection, bool),
     Inspect,
     PrepareTrash,
@@ -540,6 +540,7 @@ impl Worker {
                     self.catalog.begin_rejections()?;
                 }
                 self.state.page = page;
+                self.state.rows.clear();
                 self.state.offset = 0;
                 if page == Page::Review {
                     self.revalidate()?;
@@ -586,7 +587,7 @@ impl Worker {
             }
             Command::Offset(offset) => self.state.offset = offset,
             Command::Reset(token, path) => self.return_to_review(token, &path)?,
-            Command::Kept(action) => self.kept_action(action)?,
+            Command::Saved(action) => self.saved_action(action)?,
             Command::Select(target, selected) => self.select(&target, selected)?,
             Command::Inspect => self.inspect(false)?,
             Command::PrepareTrash => self.inspect(true)?,
@@ -651,42 +652,42 @@ impl Worker {
     fn clear_selections(&mut self) -> Result<()> {
         match self.state.page {
             Page::Rejected => self.leave_rejections()?,
-            Page::Kept => {
-                self.catalog.clear_kept_selection()?;
-                self.state.kept_selected = 0;
+            Page::Kept | Page::Skipped => {
+                self.catalog.clear_saved_selection()?;
+                self.state.saved_selected = 0;
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn kept_action(&mut self, action: KeptAction) -> Result<()> {
-        if self.state.page != Page::Kept || self.scan.is_some() {
-            return Err("Open Kept after scanning to select files.".into());
+    fn saved_action(&mut self, action: SavedAction) -> Result<()> {
+        if !matches!(self.state.page, Page::Kept | Page::Skipped) || self.scan.is_some() {
+            return Err("Open Kept or Skipped after scanning to select files.".into());
         }
         let saved = |token: Token, path: &Path| {
             self.state
                 .rows
                 .iter()
                 .find(|row| row.token == token && row.file.path == path)
-                .ok_or("The list of kept files changed.")
+                .ok_or("The list of saved files changed.")
         };
         match action {
-            KeptAction::File(token, path, selected) => {
+            SavedAction::File(token, path, selected) => {
                 saved(token, &path)?;
-                self.catalog.select_kept_file(token, &path, selected)
+                self.catalog.select_saved_file(token, &path, selected)
             }
-            KeptAction::Folder(token, path, folder) => {
+            SavedAction::Folder(token, path, folder) => {
                 let row = saved(token, &path)?;
-                if !self.state.kept_folders(row).any(|p| p == folder) {
+                if self.state.page != Page::Kept
+                    || !self.state.kept_folders(row).any(|p| p == folder)
+                {
                     return Err("Choose a listed folder containing this file.".into());
                 }
                 self.catalog.select_kept_folder(&row.file.volume, &folder)
             }
-            KeptAction::Clear => self.clear_selections(),
-            KeptAction::ReturnSelected => {
-                self.catalog.return_selected_kept(self.state.kept_selected)
-            }
+            SavedAction::Clear => self.clear_selections(),
+            SavedAction::ReturnSelected => self.catalog.reset_selection(self.state.saved_selected),
         }
     }
 
@@ -836,11 +837,11 @@ impl Worker {
         if self.state.page == Page::Rejected && !self.state.scanning {
             self.update_rejections()?;
         } else {
+            if matches!(self.state.page, Page::Kept | Page::Skipped) {
+                self.state.saved_selected = self.catalog.saved_selected()?;
+            }
             let (decision, total) = match self.state.page {
-                Page::Kept => {
-                    self.state.kept_selected = self.catalog.kept_selected()?;
-                    (Decision::Keep, counts.kept)
-                }
+                Page::Kept => (Decision::Keep, counts.kept),
                 Page::Skipped => (Decision::Skip, self.catalog.saved_skips()?),
                 Page::Rejected => (Decision::Delete, counts.rejected),
                 Page::Folders | Page::Review => return Ok(()),

@@ -6,7 +6,7 @@ use eframe::egui::{
 use crate::catalog::{Saved, Sort};
 use crate::desktop::{BORDER, CANVAS, SECONDARY, SURFACE};
 use crate::external::Launcher;
-use crate::library::{Command, Inspection, KeptAction, PAGE_SIZE, Page, Snapshot};
+use crate::library::{Command, Inspection, PAGE_SIZE, Page, SavedAction, Snapshot};
 use crate::scan::{Source, Status};
 
 mod filters;
@@ -86,11 +86,13 @@ pub fn show(
     match state.page {
         Page::Folders => folders(&mut panel, state, busy, &mut command),
         Page::Kept | Page::Skipped | Page::Rejected => {
-            if state.page == Page::Kept {
-                panel.heading("Kept files");
-                kept_selection(&mut panel, state, busy, &mut command);
-            } else if state.page == Page::Skipped {
-                panel.heading("Skipped files");
+            if matches!(state.page, Page::Kept | Page::Skipped) {
+                panel.heading(if state.page == Page::Kept {
+                    "Kept files"
+                } else {
+                    "Skipped files"
+                });
+                saved_selection(&mut panel, state, busy, &mut command);
             } else if !rejected::header(
                 &mut panel,
                 state,
@@ -116,21 +118,23 @@ pub fn show(
     (None, command)
 }
 
-fn kept_selection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
-    if state.rows.is_empty() && state.kept_selected == 0 {
+fn saved_selection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Command>) {
+    if state.rows.is_empty() && state.saved_selected == 0 {
         return;
     }
-    let enabled = !busy && !state.scanning && state.kept_selected > 0;
+    let enabled = !busy && !state.scanning && state.saved_selected > 0;
+    let action = if state.page == Page::Skipped {
+        "Unskip selected"
+    } else {
+        "Return selected to review"
+    };
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} selected", state.kept_selected));
+        ui.label(format!("{} selected", state.saved_selected));
         if ui.add_enabled(enabled, Button::new("Clear")).clicked() {
-            *command = Some(Command::Kept(KeptAction::Clear));
+            *command = Some(Command::Saved(SavedAction::Clear));
         }
-        if ui
-            .add_enabled(enabled, Button::new("Return selected to review"))
-            .clicked()
-        {
-            *command = Some(Command::Kept(KeptAction::ReturnSelected));
+        if ui.add_enabled(enabled, Button::new(action)).clicked() {
+            *command = Some(Command::Saved(SavedAction::ReturnSelected));
         }
     });
 }
@@ -724,13 +728,11 @@ fn saved_details(
         rejected::file(ui, row, details, busy, state.inspection.is_some(), command);
         return;
     }
-    if state.page == Page::Kept {
+    if matches!(state.page, Page::Kept | Page::Skipped) {
         let path = row.file.path.to_string_lossy();
         ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-        if let Some(selected) =
-            file_checkbox(ui, &path, row.kept_selected, !busy && !state.scanning)
-        {
-            *command = Some(Command::Kept(KeptAction::File(
+        if let Some(selected) = file_checkbox(ui, &path, row.selected, !busy && !state.scanning) {
+            *command = Some(Command::Saved(SavedAction::File(
                 row.token,
                 row.file.path.clone(),
                 selected,
@@ -772,9 +774,14 @@ fn saved_actions(
         return;
     }
     let path = row.file.path.display();
+    let (label, name) = if state.page == Page::Skipped {
+        ("Unskip", format!("Unskip {path}"))
+    } else {
+        ("Return to review", format!("Return {path} to review"))
+    };
     let reset = ui
-        .add_enabled(!busy, Button::new("Return to review"))
-        .accessible_name(format!("Return {path} to review"));
+        .add_enabled(!busy, Button::new(label))
+        .accessible_name(name);
     if reset.clicked() {
         *command = Some(Command::Reset(row.token, row.file.path.clone()));
     }
@@ -827,7 +834,7 @@ fn kept_folder_menu(
                         choice.scroll_to_me(None);
                     }
                     if choice.clicked() {
-                        *command = Some(Command::Kept(KeptAction::Folder(
+                        *command = Some(Command::Saved(SavedAction::Folder(
                             row.token,
                             row.file.path.clone(),
                             folder.to_owned(),
@@ -1405,7 +1412,22 @@ mod tests {
             ..Snapshot::default()
         };
         let mut grid = Grid::default();
-        let reset = format!("Return {} to review", path.display());
+        let reset = format!("Unskip {}", path.display());
+        let label = format!("Select file {}", path.display());
+        for grid_view in [false, true] {
+            let state = Snapshot {
+                grid_view,
+                saved_selected: 1,
+                ..state.clone()
+            };
+            assert!(matches!(click(&state, false, &label),
+                Some(Command::Saved(SavedAction::File(target, saved, true)))
+                if target == state.rows[0].token && saved == path));
+            assert!(matches!(
+                click(&state, false, "Unskip selected"),
+                Some(Command::Saved(SavedAction::ReturnSelected))
+            ));
+        }
         let command = click_widgets(vec2(430.0, 360.0), &[&reset], |ui| {
             show(ui, &state, false, &mut Launcher::new(), &mut grid).1
         });
@@ -1451,7 +1473,10 @@ mod tests {
                 for shape in &frame.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label = text.galley.text();
-                        if matches!(label, "Return to review" | "Select folder…" | "File") {
+                        if matches!(
+                            label,
+                            "Return to review" | "Unskip" | "Select folder…" | "File"
+                        ) {
                             labels.push((
                                 label.to_owned(),
                                 text.galley.rows.len(),
@@ -1568,12 +1593,12 @@ mod tests {
         let mut state = kept_selection_fixture();
         for (grid_view, selected) in [(false, false), (true, true)] {
             state.grid_view = grid_view;
-            state.rows[0].kept_selected = selected;
+            state.rows[0].selected = selected;
             let row = &state.rows[0];
             let label = format!("Select file {}", row.file.path.display());
             assert!(matches!(
                 click(&state, false, &label),
-                Some(Command::Kept(KeptAction::File(token, path, next)))
+                Some(Command::Saved(SavedAction::File(token, path, next)))
                     if token == row.token && path == row.file.path && next != selected
             ));
         }
@@ -1630,7 +1655,7 @@ mod tests {
         let (frame, command) = draw(&context, &state, vec![access(Action::Click, folder)]);
         assert!(matches!(
             command,
-            Some(Command::Kept(KeptAction::Folder(token, path, folder)))
+            Some(Command::Saved(SavedAction::Folder(token, path, folder)))
                 if token == row.token && path == row.file.path && folder.as_path() == root
         ));
         frame.drop_without_applying_deltas();
@@ -1639,17 +1664,17 @@ mod tests {
     #[test]
     fn kept_bulk_controls_use_the_selection_count_and_wait_for_scans() {
         let mut state = kept_selection_fixture();
-        state.kept_selected = 3;
+        state.saved_selected = 3;
         let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
         assert!(has_text(&frame, "3 selected"));
         frame.drop_without_applying_deltas();
         assert!(matches!(
             click(&state, false, "Clear"),
-            Some(Command::Kept(KeptAction::Clear))
+            Some(Command::Saved(SavedAction::Clear))
         ));
         assert!(matches!(
             click(&state, false, "Return selected to review"),
-            Some(Command::Kept(KeptAction::ReturnSelected))
+            Some(Command::Saved(SavedAction::ReturnSelected))
         ));
         assert!(click(&state, true, "Return selected to review").is_none());
         state.scanning = true;

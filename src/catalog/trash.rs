@@ -239,7 +239,7 @@ impl Catalog {
                 },
                 file,
                 available: row.get(13)?,
-                kept_selected: false,
+                selected: false,
                 rejection: Some(rejection),
             });
         }

@@ -167,9 +167,9 @@ fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_dr
     catalog.add(&[private], true).unwrap();
     catalog.select_kept_folder("drive A", &trip).unwrap();
     catalog.select_kept_folder("drive A", &trip).unwrap();
-    assert_eq!(catalog.kept_selected().unwrap(), 2);
-    catalog.return_selected_kept(2).unwrap();
-    assert_eq!(catalog.kept_selected().unwrap(), 0);
+    assert_eq!(catalog.saved_selected().unwrap(), 2);
+    catalog.reset_selection(2).unwrap();
+    assert_eq!(catalog.saved_selected().unwrap(), 0);
     let source = catalog
         .sources()
         .unwrap()
@@ -203,10 +203,34 @@ fn kept_selection_rolls_back_every_action_if_a_selected_name_changes() {
         .db
         .execute("UPDATE files SET path=?1 WHERE id=2", [encode(&dir.0)])
         .unwrap();
-    assert!(catalog.return_selected_kept(2).is_err());
+    assert!(catalog.reset_selection(2).is_err());
     assert_eq!(catalog.counts().unwrap().kept, 2);
     assert_eq!(catalog.undo_target().unwrap(), undo);
-    assert_eq!(catalog.kept_selected().unwrap(), 2);
+    assert_eq!(catalog.saved_selected().unwrap(), 2);
+}
+
+#[test]
+fn unskip_rolls_back_if_a_file_was_skipped_again() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    catalog.merge(&[observation(1), observation(2)]).unwrap();
+    for id in 1..=2 {
+        let token = catalog.current(id).unwrap().unwrap();
+        catalog.change(token, Some(Decision::Skip)).unwrap();
+    }
+    for row in catalog.saved(Decision::Skip, 0, 2).unwrap() {
+        catalog
+            .select_saved_file(row.token, &row.file.path, true)
+            .unwrap();
+    }
+    catalog
+        .db
+        .execute("UPDATE files SET mark=99 WHERE id=2", [])
+        .unwrap();
+    let undo = catalog.undo_target().unwrap();
+    assert!(catalog.reset_selection(2).is_err());
+    assert_eq!(catalog.saved_skips().unwrap(), 2);
+    assert_eq!(catalog.undo_target().unwrap(), undo);
 }
 
 #[test]

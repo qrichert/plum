@@ -1599,6 +1599,132 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
 }
 
 #[test]
+fn unskip_selected_spans_pages_and_can_undo_each_available_file() {
+    let dir = Fixture::new();
+    let main = dir.0.join("main");
+    let unchecked = dir.0.join("unchecked");
+    fs::create_dir(&main).unwrap();
+    fs::create_dir(&unchecked).unwrap();
+    let unavailable = media(&dir, "unchecked/photo.jpg", 1);
+    if !unavailable.reliable {
+        return;
+    }
+    for index in 0..=PAGE_SIZE {
+        media(&dir, &format!("main/{index}.jpg"), index + 2);
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![main, unchecked.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    worker.update_snapshot().unwrap();
+    for _ in 0..PAGE_SIZE + 2 {
+        decide(&mut worker, Decision::Skip);
+    }
+    let source = worker
+        .state
+        .sources
+        .iter()
+        .find(|(source, _)| source.path == unchecked)
+        .unwrap()
+        .0
+        .id;
+    worker.handle(Command::Toggle(source, false)).unwrap();
+    finish(&mut worker);
+
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    let select = |worker: &mut Worker, index: usize| {
+        let row = &worker.state.rows[index];
+        worker
+            .handle(Command::Saved(SavedAction::File(
+                row.token,
+                row.file.path.clone(),
+                true,
+            )))
+            .unwrap();
+    };
+    let first = worker.state.rows[0].token;
+    select(&mut worker, 0);
+    worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+    worker.update_snapshot().unwrap();
+    let second = worker.state.rows[0].token;
+    assert!(worker.state.rows[0].available);
+    assert_eq!(worker.state.rows[1].file.path, unavailable.path);
+    assert!(!worker.state.rows[1].available);
+    select(&mut worker, 0);
+    select(&mut worker, 1);
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.saved_selected, 3);
+
+    worker
+        .handle(Command::Saved(SavedAction::ReturnSelected))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.saved_selected, 0);
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.catalog.saved_skips().unwrap(), PAGE_SIZE - 1);
+
+    worker.handle(Command::Show(Page::Review)).unwrap();
+    let mut restored = Vec::new();
+    for remaining in [1, 0] {
+        act(&mut worker, Action::Undo);
+        assert_eq!(worker.state.remaining, remaining);
+        restored.push(worker.state.current.as_ref().unwrap().token);
+    }
+    assert!(restored.contains(&first));
+    assert!(restored.contains(&second));
+    assert_eq!(worker.catalog.saved_skips().unwrap(), PAGE_SIZE + 1);
+}
+
+#[test]
+fn skipped_rejects_folder_selection_even_for_a_listed_ancestor() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = worker.state.rows[0].clone();
+    assert!(
+        worker
+            .handle(Command::Saved(SavedAction::Folder(
+                row.token,
+                row.file.path,
+                dir.0.clone(),
+            )))
+            .is_err()
+    );
+    assert_eq!(worker.catalog.saved_selected().unwrap(), 0);
+}
+
+#[test]
+fn refresh_clears_the_skipped_selection() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    worker.handle(Command::Show(Page::Skipped)).unwrap();
+    worker.update_snapshot().unwrap();
+    let row = worker.state.rows[0].clone();
+    let select = || Command::Saved(SavedAction::File(row.token, row.file.path.clone(), true));
+    worker.handle(select()).unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.saved_selected, 1);
+
+    worker.handle(Command::Refresh).unwrap();
+    assert!(worker.handle(select()).is_err());
+    finish(&mut worker);
+    assert_eq!(worker.state.saved_selected, 0);
+    if row.file.reliable {
+        assert_eq!(worker.state.rows[0].token, row.token);
+        assert!(!worker.state.rows[0].selected);
+    }
+}
+
+#[test]
 fn browsing_skipped_files_preserves_their_skip_positions_and_undo() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
@@ -1726,7 +1852,7 @@ fn kept_selection_spans_pages_and_can_be_adjusted_before_returning_files() {
     worker.update_snapshot().unwrap();
     let first = worker.state.rows[0].clone();
     worker
-        .handle(Command::Kept(KeptAction::Folder(
+        .handle(Command::Saved(SavedAction::Folder(
             first.token,
             first.file.path.clone(),
             dir.0.clone(),
@@ -1735,24 +1861,24 @@ fn kept_selection_spans_pages_and_can_be_adjusted_before_returning_files() {
     worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
     worker.handle(Command::GridView(true)).unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.kept_selected, PAGE_SIZE + 1);
+    assert_eq!(worker.state.saved_selected, PAGE_SIZE + 1);
     let last = worker.state.rows[0].clone();
-    assert!(last.kept_selected);
+    assert!(last.selected);
     worker
-        .handle(Command::Kept(KeptAction::File(
+        .handle(Command::Saved(SavedAction::File(
             last.token,
             last.file.path.clone(),
             false,
         )))
         .unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.kept_selected, PAGE_SIZE);
+    assert_eq!(worker.state.saved_selected, PAGE_SIZE);
     worker
-        .handle(Command::Kept(KeptAction::ReturnSelected))
+        .handle(Command::Saved(SavedAction::ReturnSelected))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.offset, 0);
-    assert_eq!(worker.state.kept_selected, 0);
+    assert_eq!(worker.state.saved_selected, 0);
     assert_eq!(worker.state.kept, 1);
     assert_eq!(worker.state.rows[0].token, last.token);
     assert_eq!(worker.state.remaining, PAGE_SIZE);
@@ -1770,10 +1896,10 @@ fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
     worker.handle(Command::Show(Page::Kept)).unwrap();
     worker.update_snapshot().unwrap();
     let row = worker.state.rows[0].clone();
-    let pick = || Command::Kept(KeptAction::File(row.token, row.file.path.clone(), true));
+    let pick = || Command::Saved(SavedAction::File(row.token, row.file.path.clone(), true));
     assert!(
         worker
-            .handle(Command::Kept(KeptAction::File(
+            .handle(Command::Saved(SavedAction::File(
                 row.token,
                 dir.0.join("different.jpg"),
                 true,
@@ -1782,7 +1908,7 @@ fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
     );
     assert!(
         worker
-            .handle(Command::Kept(KeptAction::Folder(
+            .handle(Command::Saved(SavedAction::Folder(
                 row.token,
                 row.file.path.clone(),
                 dir.0.join("unrelated"),
@@ -1794,18 +1920,18 @@ fn kept_selection_is_bound_to_the_visible_row_and_cleared_on_exit_or_refresh() {
     assert!(worker.handle(pick()).is_err());
     worker.handle(Command::Show(Page::Kept)).unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.kept_selected, 0);
+    assert_eq!(worker.state.saved_selected, 0);
     worker.handle(pick()).unwrap();
     worker.handle(Command::Refresh).unwrap();
     assert!(worker.handle(pick()).is_err());
     finish(&mut worker);
-    assert_eq!(worker.state.kept_selected, 0);
+    assert_eq!(worker.state.saved_selected, 0);
     worker.handle(pick()).unwrap();
     worker
         .handle(Command::Reset(row.token, row.file.path))
         .unwrap();
     worker.update_snapshot().unwrap();
-    assert_eq!(worker.state.kept_selected, 0);
+    assert_eq!(worker.state.saved_selected, 0);
 }
 
 #[test]
