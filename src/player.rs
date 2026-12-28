@@ -290,7 +290,7 @@ impl<'a> Player<'a> {
 
     pub fn control(&mut self, action: Playback) -> libmpv2::Result<()> {
         match action {
-            Playback::Toggle => self.mpv.command("cycle", &["pause"]),
+            Playback::Toggle => self.seeks.toggle_playback(self.mpv),
             Playback::Mute => self.mpv.command("cycle", &["mute"]),
             Playback::NextFrame => self.seeks.step_frame(self.mpv, false),
             Playback::PreviousFrame => self.seeks.step_frame(self.mpv, true),
@@ -501,6 +501,20 @@ impl Seeks {
             Some(Seek::Preview { origin, .. }) => origin,
             Some(Seek::Exact(seconds)) => Some(seconds),
             None => reported,
+        }
+    }
+
+    fn toggle_playback(&mut self, mpv: &Mpv) -> libmpv2::Result<()> {
+        // With `keep-open`, unpausing at EOF immediately pauses again.
+        // Let any seek away from the last frame take precedence.
+        if matches!(self, Self::Idle)
+            && mpv.get_property::<String>("eof-reached").as_deref() == Ok("yes")
+        {
+            let command = self.request(Seek::Exact(0.0));
+            self.submit(mpv, command)?;
+            mpv.set_property("pause", false)
+        } else {
+            mpv.command("cycle", &["pause"])
         }
     }
 
@@ -899,6 +913,41 @@ mod tests {
         }
         mpv.set_property("pause", false).unwrap();
         seeks.step_frame(&mpv, true).unwrap();
+        assert_eq!(state.playing(&mpv), Some(false));
+    }
+
+    #[test]
+    fn play_restarts_a_finished_video_only_on_request() {
+        let dir = Fixture::new();
+        let file = test_video(&dir);
+        let mpv = engine().unwrap();
+        mpv.set_property("vo", "null").unwrap();
+        let mut state = State::open(&mpv, Some(&file), Some(1.7)).unwrap();
+        while state.loading() {
+            let event = mpv.wait_event(5.0).expect("Timed out opening video");
+            state.receive(&mpv, event).unwrap();
+        }
+        let mut seeks = Seeks::default();
+        seeks.toggle_playback(&mpv).unwrap();
+        assert!(mpv.get_property::<f64>("time-pos").unwrap() >= 1.6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.playing(&mpv) != Some(false) {
+            assert!(std::time::Instant::now() < deadline, "Expected EOF pause");
+            let _ = mpv.wait_event(0.01);
+        }
+        assert!(mpv.get_property::<f64>("time-pos").unwrap() >= 1.8);
+        seeks.toggle_playback(&mpv).unwrap();
+        loop {
+            if matches!(
+                mpv.wait_event(5.0).expect("Replay timed out"),
+                Ok(Event::PlaybackRestart)
+            ) {
+                break;
+            }
+        }
+        assert_eq!(state.playing(&mpv), Some(true));
+        assert!(mpv.get_property::<f64>("time-pos").unwrap() < 1.0);
+        seeks.toggle_playback(&mpv).unwrap();
         assert_eq!(state.playing(&mpv), Some(false));
     }
 
