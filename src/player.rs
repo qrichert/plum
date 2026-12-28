@@ -1,5 +1,7 @@
 //! Play a single local file on the window's OpenGL context.
 
+pub mod thumbnail;
+
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;

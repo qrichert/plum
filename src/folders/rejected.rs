@@ -355,7 +355,7 @@ pub(super) fn group(
     inspecting: bool,
     command: &mut Option<Command>,
 ) {
-    let Some(parent) = row.path.parent() else {
+    let Some(parent) = row.file.path.parent() else {
         return;
     };
     if previous == Some((&details.volume, Some(parent))) {
@@ -404,7 +404,7 @@ pub(super) fn group(
             .accessible_name(format!("Select folder {path}"));
         if checkbox.changed() {
             *command = Some(Command::Select(
-                Selection::Folder(row.token, row.path.clone()),
+                Selection::Folder(row.token, row.file.path.clone()),
                 all,
             ));
         }
@@ -423,7 +423,7 @@ pub(super) fn file(
     command: &mut Option<Command>,
 ) {
     ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-    let path = row.path.display().to_string();
+    let path = row.file.path.display().to_string();
     if inspecting {
         ui.label(path);
     } else {
@@ -436,7 +436,7 @@ pub(super) fn file(
             .accessible_name(format!("Select file {path}"));
         if checkbox.changed() {
             *command = Some(Command::Select(
-                Selection::File(row.token, row.path.clone()),
+                Selection::File(row.token, row.file.path.clone()),
                 selected,
             ));
         }

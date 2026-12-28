@@ -61,7 +61,7 @@ impl Worker {
                 .state
                 .rows
                 .iter()
-                .any(|row| row.token == token && row.path == path)
+                .any(|row| row.token == token && row.file.path == path)
         {
             return Err("The saved file changed. Refresh to try again.".into());
         }
@@ -78,7 +78,7 @@ impl Worker {
                 .state
                 .rows
                 .iter()
-                .any(|row| row.token == *token && row.path == *path)
+                .any(|row| row.token == *token && row.file.path == *path)
         {
             return Err("The list of rejected files changed.".into());
         }

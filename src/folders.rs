@@ -9,9 +9,11 @@ use crate::library::{Command, Inspection, PAGE_SIZE, Page, Snapshot};
 use crate::scan::{Source, Status};
 
 mod filters;
+mod grid;
 mod rejected;
 
 pub use filters::is_open as filters_open;
+pub use grid::Grid;
 
 const SORT_WIDTH: f32 = 130.0;
 const CANVAS: Color32 = Color32::from_rgb(25, 25, 29);
@@ -26,7 +28,9 @@ pub fn show(
     state: &Snapshot,
     busy: bool,
     launcher: &mut Launcher,
+    grid: &mut Grid,
 ) -> (Option<Rect>, Option<Command>) {
+    grid.update(ui.ctx(), state);
     let bounds = ui.max_rect();
     ui.painter().rect_filled(bounds, 0, CANVAS);
     let mut library = ui.new_child(
@@ -96,7 +100,14 @@ pub fn show(
                 return (None, command);
             }
             let blocked = confirming || rejected::confirming(&panel, state);
-            saved_files(&mut panel, state, busy || blocked, launcher, &mut command);
+            saved_files(
+                &mut panel,
+                state,
+                busy || blocked,
+                launcher,
+                grid,
+                &mut command,
+            );
         }
         Page::Review => unreachable!(),
     }
@@ -418,10 +429,16 @@ fn saved_files(
     state: &Snapshot,
     busy: bool,
     launcher: &mut Launcher,
+    grid: &mut Grid,
     command: &mut Option<Command>,
 ) {
-    if state.offset > 0 || state.has_more {
-        ui.horizontal(|ui| {
+    let paged = state.offset > 0 || state.has_more;
+    if paged || matches!(state.page, Page::Kept | Page::Rejected) {
+        ui.horizontal_wrapped(|ui| {
+            grid.toggle(ui, state.page, busy);
+            if !paged {
+                return;
+            }
             if ui
                 .add_enabled(!busy && state.offset > 0, Button::new("Previous"))
                 .clicked()
@@ -459,34 +476,55 @@ fn saved_files(
         ui.label(RichText::new(empty).color(SECONDARY));
         return;
     }
-    let scroll = ScrollArea::vertical().id_salt(("saved files", state.page, state.offset));
     let inspecting = state.inspection.is_some();
-    let scroll = if inspecting {
-        scroll.id_salt(("inspection", state.offset))
-    } else {
-        scroll
-    };
+    let tiled = grid.enabled(state.page);
+    let scroll = ScrollArea::vertical().id_salt((
+        "saved files",
+        state.page,
+        state.offset,
+        inspecting,
+        tiled,
+    ));
     scroll.auto_shrink([false, false]).show(ui, |ui| {
         if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
             rejected::warnings(ui, warnings);
         }
         let mut previous = None;
-        for row in &state.rows {
-            // Bind a press and release to the same decision even
-            // when a scan reorders the visible rows.
-            ui.push_id((row.token.id, row.token.revision, &row.path), |ui| {
-                if let Some(details) = &row.rejection {
-                    rejected::group(ui, row, details, previous, busy, inspecting, command);
-                    previous = Some((details.volume.as_str(), row.path.parent()));
+        // A folder checkbox always spans the full width of its group.
+        for group in state.rows.chunk_by(|left, right| {
+            left.rejection.is_none()
+                || (left.file.volume == right.file.volume
+                    && left.file.path.parent() == right.file.path.parent())
+        }) {
+            let first = &group[0];
+            if let Some(details) = &first.rejection {
+                ui.push_id((&first.file.volume, first.file.path.parent()), |ui| {
+                    rejected::group(ui, first, details, previous, busy, inspecting, command);
+                });
+                previous = Some((details.volume.as_str(), first.file.path.parent()));
+            }
+            if tiled {
+                // Leave room for both actions on narrow cards.
+                let mut columns = 1;
+                let mut needed = 185.0;
+                while needed + 185.0 + ui.spacing().item_spacing.x <= ui.available_width()
+                    && columns < PAGE_SIZE
+                {
+                    columns += 1;
+                    needed += 185.0 + ui.spacing().item_spacing.x;
                 }
-                Frame::new()
-                    .fill(SURFACE)
-                    .corner_radius(6)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        saved_row(ui, row, state, busy, launcher, command);
+                for line in group.chunks(columns) {
+                    ui.columns(columns, |cells| {
+                        for (cell, row) in cells.iter_mut().zip(line) {
+                            saved_row(cell, row, state, busy, launcher, Some(grid), command);
+                        }
                     });
-            });
+                }
+            } else {
+                for row in group {
+                    saved_row(ui, row, state, busy, launcher, None, command);
+                }
+            }
         }
     });
 }
@@ -497,53 +535,95 @@ fn saved_row(
     state: &Snapshot,
     busy: bool,
     launcher: &mut Launcher,
+    grid: Option<&mut Grid>,
     command: &mut Option<Command>,
 ) {
-    ui.horizontal_top(|ui| {
-        let width = ui.available_width() - 125.0;
-        let path = row.path.display().to_string();
-        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(width);
-            if let Some(details) = &row.rejection {
-                rejected::file(ui, row, details, busy, state.inspection.is_some(), command);
-                return;
-            }
-            ui.add(egui::Label::new(path.as_str()).wrap());
-            let (text, color) = if row.available {
-                ("Available", SECONDARY)
-            } else {
-                ("Unavailable", WARNING)
-            };
-            ui.label(RichText::new(text).size(12.0).color(color));
-        });
-        ui.vertical(|ui| {
-            let reset = ui
-                .add_enabled(!busy, Button::new("Return to review"))
-                .accessible_name(format!("Return {path} to review"));
-            if reset.clicked() {
-                *command = Some(Command::Reset(row.token, row.path.clone()));
-            }
-            if reset.gained_focus() {
-                reset.scroll_to_me(None);
-            }
-            if row.available {
-                let (menu, action) = crate::file_menu(ui, !busy && !launcher.pending(), false);
-                if menu.gained_focus() {
-                    menu.scroll_to_me(None);
-                }
-                menu.accessible_name(format!("File actions for {path}"));
-                if let Some(action) = action
-                    && let Some(request) = launcher.request(ui.ctx(), action, &row.path)
-                {
-                    *command = Some(Command::External {
-                        page: state.page,
-                        token: row.token,
-                        request,
+    // Bind a press and release to the same decision even
+    // when a scan reorders the visible rows.
+    ui.push_id((row.token.id, row.token.revision, &row.file.path), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .corner_radius(6)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                if let Some(grid) = grid {
+                    grid.show(ui, row, state.scanning);
+                    saved_details(ui, row, state, busy, command);
+                    ui.horizontal_wrapped(|ui| {
+                        saved_actions(ui, row, state, busy, launcher, command);
                     });
+                    return;
                 }
-            }
-        });
+                ui.horizontal_top(|ui| {
+                    let width = ui.available_width() - 125.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            saved_details(ui, row, state, busy, command);
+                        },
+                    );
+                    ui.vertical(|ui| saved_actions(ui, row, state, busy, launcher, command));
+                });
+            });
     });
+}
+
+fn saved_details(
+    ui: &mut Ui,
+    row: &Saved,
+    state: &Snapshot,
+    busy: bool,
+    command: &mut Option<Command>,
+) {
+    if let Some(details) = &row.rejection {
+        rejected::file(ui, row, details, busy, state.inspection.is_some(), command);
+        return;
+    }
+    ui.add(egui::Label::new(row.file.path.display().to_string()).wrap());
+    let (text, color) = if row.available {
+        ("Available", SECONDARY)
+    } else {
+        ("Unavailable", WARNING)
+    };
+    ui.label(RichText::new(text).size(12.0).color(color));
+}
+
+fn saved_actions(
+    ui: &mut Ui,
+    row: &Saved,
+    state: &Snapshot,
+    busy: bool,
+    launcher: &mut Launcher,
+    command: &mut Option<Command>,
+) {
+    let path = row.file.path.display();
+    let reset = ui
+        .add_enabled(!busy, Button::new("Return to review"))
+        .accessible_name(format!("Return {path} to review"));
+    if reset.clicked() {
+        *command = Some(Command::Reset(row.token, row.file.path.clone()));
+    }
+    if reset.gained_focus() {
+        reset.scroll_to_me(None);
+    }
+    if row.available {
+        let (menu, action) = crate::file_menu(ui, !busy && !launcher.pending(), false);
+        if menu.gained_focus() {
+            menu.scroll_to_me(None);
+        }
+        menu.accessible_name(format!("File actions for {path}"));
+        if let Some(action) = action
+            && let Some(request) = launcher.request(ui.ctx(), action, &row.file.path)
+        {
+            *command = Some(Command::External {
+                page: state.page,
+                token: row.token,
+                request,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -621,7 +701,7 @@ mod tests {
         let command = click_widgets(
             vec2(430.0, 360.0),
             &["Filters", "Videos", "Duplicates only", "Apply"],
-            |ui| show(ui, &state, false, &mut Launcher::new()).1,
+            |ui| show_list(ui, &state, false, &mut Launcher::new()).1,
         );
         assert!(matches!(command, Some(Command::Filter(filters)) if filters == expected));
     }
@@ -712,7 +792,7 @@ mod tests {
             .drop_without_applying_deltas();
         context
             .run_ui(input(vec![key(egui::Key::Space, true)]), |ui| {
-                show(ui, &state, false, &mut Launcher::new());
+                show_list(ui, &state, false, &mut Launcher::new());
                 assert!(!filters_open(&context));
                 assert!(matches!(
                     crate::review_shortcut(ui, false, false, false),
@@ -736,7 +816,7 @@ mod tests {
         };
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let command = click_widgets(size, &["Filters active", "Clear filters"], |ui| {
-                let (preview, command) = show(ui, &state, false, &mut Launcher::new());
+                let (preview, command) = show_list(ui, &state, false, &mut Launcher::new());
                 let preview = preview.unwrap();
                 assert!(ui.max_rect().contains_rect(preview));
                 assert!(preview.height() >= 230.0, "Review bounds are {preview:?}");
@@ -797,6 +877,105 @@ mod tests {
     }
 
     #[test]
+    fn list_and_grid_choices_are_independent_for_kept_and_rejected() {
+        let mut grid = Grid::default();
+        for (page, label, expected) in [
+            (Page::Kept, "Grid", (true, false)),
+            (Page::Rejected, "Grid", (true, true)),
+            (Page::Kept, "List", (false, true)),
+        ] {
+            let state = Snapshot {
+                page,
+                ..Snapshot::default()
+            };
+            let command = click_widgets(vec2(430.0, 360.0), &[label], |ui| {
+                show(ui, &state, false, &mut Launcher::new(), &mut grid).1
+            });
+            assert!(command.is_none());
+            assert_eq!(
+                (grid.enabled(Page::Kept), grid.enabled(Page::Rejected)),
+                expected
+            );
+            assert!(!grid.enabled(Page::Skipped));
+        }
+    }
+
+    #[test]
+    fn grid_keeps_rejection_checkboxes_bound_to_the_file_and_folder() {
+        let state = rejected_selection();
+        let row = &state.rows[0];
+        let path = &row.file.path;
+        let folder = path.parent().unwrap();
+        for (label, file) in [
+            (format!("Select file {}", path.display()), true),
+            (format!("Select folder {}", folder.display()), false),
+        ] {
+            let mut grid = Grid::default();
+            let command = click_widgets(vec2(900.0, 680.0), &["Grid", &label], |ui| {
+                show(ui, &state, false, &mut Launcher::new(), &mut grid).1
+            });
+            match command {
+                Some(Command::Select(Selection::File(token, selected), false)) if file => {
+                    assert_eq!((token, &selected), (row.token, path));
+                }
+                Some(Command::Select(Selection::Folder(token, selected), false)) if !file => {
+                    assert_eq!((token, &selected), (row.token, path));
+                }
+                _ => panic!("Wrong target for {label}"),
+            }
+        }
+    }
+
+    #[test]
+    fn grid_displays_distinct_full_paths_and_resets_the_clicked_file() {
+        let dir = Fixture::new();
+        let mut catalog = Catalog::open(&dir.database()).unwrap();
+        for folder in ["Trip", "tmp"] {
+            let path = dir.0.join(folder).join("A.jpg");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+            catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
+            let token = catalog
+                .next_candidate(Sort::Path, None, false)
+                .unwrap()
+                .unwrap();
+            catalog.decide(token, Decision::Keep).unwrap();
+        }
+        // Unavailable files still need their paths and reset actions.
+        catalog.begin_scan().unwrap();
+        let state = Snapshot {
+            page: Page::Kept,
+            rows: catalog.saved(Decision::Keep, 0, PAGE_SIZE).unwrap(),
+            ..Snapshot::default()
+        };
+        let row = &state.rows[1];
+        for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
+            let mut grid = Grid::default();
+            let reset = format!("Return {} to review", row.file.path.display());
+            let command = click_widgets(size, &["Grid", &reset], |ui| {
+                show(ui, &state, false, &mut Launcher::new(), &mut grid).1
+            });
+            assert!(
+                matches!(command, Some(Command::Reset(token, path)) if token==row.token && path==row.file.path)
+            );
+            let frame = egui::Context::default().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, &state, false, &mut Launcher::new(), &mut grid);
+                },
+            );
+            for file in &state.rows {
+                assert!(has_text(&frame, file.file.path.to_str().unwrap()));
+            }
+            assert!(has_text(&frame, "Unavailable"));
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn saved_file_actions_target_the_clicked_row() {
         let fixture = Fixture::new();
         let mut catalog = Catalog::open(&fixture.database()).unwrap();
@@ -816,15 +995,15 @@ mod tests {
             ..Snapshot::default()
         };
         let second = &state.rows[1];
-        let menu = format!("File actions for {}", second.path.display());
+        let menu = format!("File actions for {}", second.file.path.display());
         for action in [crate::FileAction::Open, crate::FileAction::Reveal] {
             let mut launcher = Launcher::new();
             let command = click_widgets(vec2(430.0, 360.0), &[&menu, action.label()], |ui| {
-                show(ui, &state, false, &mut launcher).1
+                show_list(ui, &state, false, &mut launcher).1
             });
             assert!(matches!(command,
                 Some(Command::External { page: Page::Kept, token, request })
-                if token == second.token && request.path == second.path
+                if token == second.token && request.path == second.file.path
             ));
         }
     }
@@ -851,7 +1030,7 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         let frame = context.run_ui(input(Vec::new()), |ui| {
-            show(ui, &state, false, &mut Launcher::new());
+            show_list(ui, &state, false, &mut Launcher::new());
         });
         let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
         assert!(!tree.nodes.iter().any(|(_, node)| {
@@ -869,20 +1048,25 @@ mod tests {
     fn rejection_checkboxes_identify_the_file_and_its_folder_at_both_widths() {
         let state = rejected_selection();
         let row = &state.rows[0];
-        let file = format!("Select file {}", row.path.display());
-        let folder = format!("Select folder {}", row.path.parent().unwrap().display());
+        let file = format!("Select file {}", row.file.path.display());
+        let folder = format!(
+            "Select folder {}",
+            row.file.path.parent().unwrap().display()
+        );
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut launcher = Launcher::new();
             let mut click = |name: &str| {
-                click_widgets(size, &[name], |ui| show(ui, &state, false, &mut launcher).1)
+                click_widgets(size, &[name], |ui| {
+                    show_list(ui, &state, false, &mut launcher).1
+                })
             };
             assert!(
                 matches!(click(&file), Some(Command::Select(Selection::File(token, path), false))
-                if token == row.token && path == row.path)
+                if token == row.token && path == row.file.path)
             );
             assert!(
                 matches!(click(&folder), Some(Command::Select(Selection::Folder(token, path), false))
-                if token == row.token && path == row.path)
+                if token == row.token && path == row.file.path)
             );
             assert!(matches!(click("Inspect selection"), Some(Command::Inspect)));
             assert!(matches!(
@@ -913,12 +1097,12 @@ mod tests {
         }
         context
             .run_ui(input(Vec::new()), |ui| {
-                show(ui, &state, false, &mut Launcher::new());
+                show_list(ui, &state, false, &mut Launcher::new());
             })
             .drop_without_applying_deltas();
         state.inspection = None;
         let frame = context.run_ui(input(Vec::new()), |ui| {
-            show(ui, &state, false, &mut Launcher::new());
+            show_list(ui, &state, false, &mut Launcher::new());
         });
         let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
         assert!(
@@ -932,13 +1116,13 @@ mod tests {
     #[test]
     fn long_rejected_paths_wrap_before_the_action_column() {
         let mut state = rejected_selection();
-        state.rows[0].path = PathBuf::from(format!("/Photos/{}/clip.mp4", "A".repeat(90)));
-        let path = state.rows[0].path.display().to_string();
+        state.rows[0].file.path = PathBuf::from(format!("/Photos/{}/clip.mp4", "A".repeat(90)));
+        let path = state.rows[0].file.path.display().to_string();
         for size in [vec2(430.0, 360.0), vec2(900.0, 680.0)] {
             let mut input = input(Vec::new());
             input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, size));
             let frame = egui::Context::default().run_ui(input, |ui| {
-                show(ui, &state, false, &mut Launcher::new());
+                show_list(ui, &state, false, &mut Launcher::new());
             });
             let text = |label: &str| {
                 frame
@@ -968,7 +1152,7 @@ mod tests {
         context.enable_accesskit();
         state.inspection = Some(ready(1));
         let frame = context.run_ui(input(vec![key(egui::Key::Escape, true)]), |ui| {
-            let command = show(ui, &state, false, &mut Launcher::new()).1;
+            let command = show_list(ui, &state, false, &mut Launcher::new()).1;
             assert!(matches!(command, Some(Command::CloseInspection)));
             assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
         });
@@ -977,7 +1161,7 @@ mod tests {
         frame.drop_without_applying_deltas();
         state.inspection = None;
         let frame = context.run_ui(input(Vec::new()), |ui| {
-            show(ui, &state, false, &mut Launcher::new());
+            show_list(ui, &state, false, &mut Launcher::new());
         });
         let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
         assert!(
@@ -1004,7 +1188,7 @@ mod tests {
             let mut launcher = Launcher::new();
             assert!(matches!(
                 click_widgets(size, &["Move to Trash…", "Move to Trash"], |ui| {
-                    show(ui, &state, false, &mut launcher).1
+                    show_list(ui, &state, false, &mut launcher).1
                 }),
                 Some(Command::MoveToTrash(37))
             ));
@@ -1070,7 +1254,11 @@ mod tests {
         let escape_frame = || {
             context
                 .run_ui(input(vec![key(egui::Key::Escape, true)]), |ui| {
-                    assert!(show(ui, &state, false, &mut Launcher::new()).1.is_none());
+                    assert!(
+                        show_list(ui, &state, false, &mut Launcher::new())
+                            .1
+                            .is_none()
+                    );
                     assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
                 })
                 .drop_without_applying_deltas();
@@ -1173,7 +1361,7 @@ mod tests {
     ) -> (egui::FullOutput, Option<Command>) {
         let mut command = None;
         let frame = context.run_ui(input(events), |ui| {
-            if let Some(result) = show(ui, state, false, &mut Launcher::new()).1 {
+            if let Some(result) = show_list(ui, state, false, &mut Launcher::new()).1 {
                 assert!(command.replace(result).is_none());
             }
         });
@@ -1279,7 +1467,7 @@ mod tests {
             .run_ui(input(Vec::new()), |ui| {
                 layout = Some((
                     ui.max_rect(),
-                    show(ui, &state, false, &mut Launcher::new()).0,
+                    show_list(ui, &state, false, &mut Launcher::new()).0,
                 ));
             })
             .drop_without_applying_deltas();
@@ -1289,10 +1477,19 @@ mod tests {
         assert!(viewport.height() >= 230.0, "Review bounds are {viewport:?}");
     }
 
+    fn show_list(
+        ui: &mut Ui,
+        state: &Snapshot,
+        busy: bool,
+        launcher: &mut Launcher,
+    ) -> (Option<Rect>, Option<Command>) {
+        show(ui, state, busy, launcher, &mut Grid::default())
+    }
+
     fn click(state: &Snapshot, busy: bool, label: &str) -> Option<Command> {
         let mut launcher = Launcher::new();
         click_widgets(vec2(430.0, 360.0), &[label], |ui| {
-            show(ui, state, busy, &mut launcher).1
+            show_list(ui, state, busy, &mut launcher).1
         })
     }
 

@@ -547,7 +547,7 @@ impl Worker {
                 .state
                 .rows
                 .iter()
-                .any(|row| row.available && row.token == token && row.path == path),
+                .any(|row| row.available && row.token == token && row.file.path == path),
             Page::Folders => false,
         };
         if self.state.page == page

@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 review,
                 player,
                 launcher: Launcher::new(),
+                grid: folders::Grid::default(),
                 last_interaction: 0.0,
                 requested_fullscreen: None,
                 fullscreen_ready_at: 0.0,
@@ -74,6 +75,7 @@ struct PlayerApp<'a> {
     review: Session,
     player: Player<'a>,
     launcher: Launcher,
+    grid: folders::Grid,
     last_interaction: f64,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
@@ -294,7 +296,13 @@ impl PlayerApp<'_> {
             }
             return None;
         }
-        let (area, command) = folders::show(ui, &library.state, library.busy, &mut self.launcher);
+        let (area, command) = folders::show(
+            ui,
+            &library.state,
+            library.busy,
+            &mut self.launcher,
+            &mut self.grid,
+        );
         if let Some(command) = command {
             library.send(command);
         }
@@ -826,7 +834,13 @@ mod tests {
             ..library::Snapshot::default()
         };
         let open = click_widgets(vec2(430.0, 360.0), &["Filters"], |ui| {
-            folders::show(ui, &state, false, &mut Launcher::new());
+            folders::show(
+                ui,
+                &state,
+                false,
+                &mut Launcher::new(),
+                &mut folders::Grid::default(),
+            );
             if !folders::filters_open(ui.ctx()) {
                 return None;
             }

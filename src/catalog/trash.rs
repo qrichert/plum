@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Catalog, IndexedFile, Result, Saved, Token, copies::indexed_file, review::Mark};
+use super::{
+    Catalog, IndexedFile, Result, Saved, Token, copies::indexed_file, read_observation,
+    review::Mark,
+};
 use crate::identity::{decode, encode};
 use crate::scan;
 
@@ -163,8 +166,9 @@ impl Catalog {
     pub fn rejections(&self, offset: usize, limit: usize, inspecting: bool) -> Result<Vec<Saved>> {
         let filter = if inspecting { "WHERE r.selected=1" } else { "" };
         let mut query = self.db.prepare(&format!(
-            "SELECT r.id,r.revision,r.path,r.volume,r.parent,r.size,r.available,r.issue,r.selected,
-             c.selected,c.known,c.outside,c.linked,c.rowid,f.relative,a.error FROM rejections r
+            "SELECT r.path,f.relative,r.volume,f.reliable,f.object,r.size,f.modified,
+             f.created,f.changed,f.links,r.id,r.revision,r.parent,r.available,r.issue,r.selected,
+             c.selected,c.known,c.outside,c.linked,c.rowid,a.error FROM rejections r
              JOIN files f ON f.id=r.id
              LEFT JOIN trash_attempts a ON a.file=r.id AND a.revision=r.revision AND a.path=r.path
              LEFT JOIN rejection_copies c ON c.size=r.size AND c.digest=f.digest
@@ -185,8 +189,9 @@ impl Catalog {
         let mut drive = Totals::default();
         let mut folder = Totals::default();
         while let Some(row) = rows.next()? {
-            let volume = row.get::<_, String>(3)?;
-            let parent = row.get::<_, Vec<u8>>(4)?;
+            let file = read_observation(row)?;
+            let volume = file.volume.clone();
+            let parent = row.get::<_, Vec<u8>>(12)?;
             let key = (volume.clone(), parent);
             if previous.as_ref().is_none_or(|(last, _)| *last != volume) {
                 drive = drive_query.query_row([&volume], totals)?;
@@ -195,45 +200,45 @@ impl Catalog {
                 folder = folder_query.query_row(params![volume, key.1], totals)?;
                 previous = Some(key);
             }
-            let issue: Option<String> = row.get(7)?;
-            let copies = if let Some(selected) = row.get(9)? {
+            let issue: Option<String> = row.get(14)?;
+            let copies = if let Some(selected) = row.get(16)? {
                 Some(CopyCounts {
-                    group: row.get(13)?,
+                    group: row.get(20)?,
                     selected,
-                    known: row.get(10)?,
-                    outside: row.get(11)?,
-                    linked: row.get(12)?,
+                    known: row.get(17)?,
+                    outside: row.get(18)?,
+                    linked: row.get(19)?,
                 })
             } else {
                 None
             };
-            let path = decode(row.get(2)?);
-            let relative = decode(row.get(14)?);
             // A Linux bind mount can hide part of the relative path.
-            let mount = path
+            let mount = file
+                .path
                 .ancestors()
-                .nth(relative.components().count())
-                .filter(|root| root.join(&relative) == path)
+                .nth(file.relative.components().count())
+                .filter(|root| root.join(&file.relative) == file.path)
                 .map(std::path::Path::to_path_buf);
+            let rejection = Rejection {
+                volume,
+                mount,
+                drive,
+                folder,
+                size: file.stamp.size,
+                selected: issue.is_none() && row.get(15)?,
+                issue,
+                failure: row.get(21)?,
+                copies,
+            };
             result.push(Saved {
                 token: Token {
-                    id: row.get(0)?,
-                    revision: row.get(1)?,
+                    id: row.get(10)?,
+                    revision: row.get(11)?,
                     mark: Mark::Rejected,
                 },
-                path,
-                available: row.get(6)?,
-                rejection: Some(Rejection {
-                    volume,
-                    mount,
-                    drive,
-                    folder,
-                    size: row.get(5)?,
-                    selected: issue.is_none() && row.get(8)?,
-                    issue,
-                    failure: row.get(15)?,
-                    copies,
-                }),
+                file,
+                available: row.get(13)?,
+                rejection: Some(rejection),
             });
         }
         Ok(result)

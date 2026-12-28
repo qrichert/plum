@@ -28,6 +28,9 @@ dirs = "=7.0.0"
 eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "accesskit", "glow", "wayland", "x11"] }
 # Decode stills and video with the same locally installed libmpv.
 libmpv2 = "=7.0.1"
+# The `libmpv2` wrapper only exposes OpenGL. Use its transitive
+# dependency directly to render thumbnails in memory.
+libmpv2-sys = "=4.0.1"
 # Use a native picker for adding multiple folders at once.
 rfd = "=0.18.0"
 # Bundle SQLite and check that unsigned file sizes fit its integers.
@@ -35,12 +38,16 @@ rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Check for persistent file IDs and move individual files to Trash.
+# Also pulled in by `eframe` and `rfd` on macOS.
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue", "NSAutoreleasePool", "NSFileManager"] }
 
 [target."cfg(windows)".dependencies]
 # Require recycling through the typed Shell file operation API.
+# Also pulled in by `accesskit_windows` through `eframe`.
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
-# The progress sink macro refers to `windows_core` by crate name.
+# Already pulled in by `windows`. The progress sink macro names
+# `windows_core` directly when it vetoes permanent deletion.
 windows-core = "=0.62.2"
 # Read file IDs and use the Windows shell to open or reveal files.
+# Also pulled in by `eframe` and `rfd` on Windows.
 windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

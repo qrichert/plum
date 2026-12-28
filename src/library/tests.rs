@@ -21,12 +21,15 @@ fn rejected_selection_is_local_to_the_page_and_current_scan() {
     let row = worker.state.rows[0].clone();
     let stale = Selection::File(row.token, dir.0.join("other.jpg"));
     assert!(worker.handle(Command::Select(stale, true)).is_err());
-    if !Observation::read(&row.path).unwrap().reliable {
+    if !Observation::read(&row.file.path).unwrap().reliable {
         assert_eq!(worker.state.selection.selectable, 0);
         return;
     }
     worker
-        .handle(Command::Select(Selection::File(row.token, row.path), true))
+        .handle(Command::Select(
+            Selection::File(row.token, row.file.path),
+            true,
+        ))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.selection.selected, 1);
@@ -74,7 +77,7 @@ fn inspection_leaves_out_changed_files_without_touching_either_file() {
         .state
         .rows
         .iter()
-        .find(|row| row.path == first)
+        .find(|row| row.file.path == first)
         .unwrap();
     assert!(row.rejection.as_ref().unwrap().issue.is_some());
     assert_eq!(fs::read(first).unwrap(), b"changed");
@@ -204,7 +207,7 @@ fn inspection_can_be_cancelled_and_restarted_across_page_boundaries() {
     worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
     worker.update_snapshot().unwrap();
     worker
-        .handle(Command::Reset(last.token, last.path))
+        .handle(Command::Reset(last.token, last.file.path))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert!(worker.state.inspection.is_none());
@@ -416,7 +419,7 @@ fn trash_failure_survives_restart_and_requires_fresh_confirmation() {
     worker.handle(Command::Show(Page::Rejected)).unwrap();
     worker.update_snapshot().unwrap();
     let row = &worker.state.rows[0];
-    assert!(row.path.is_file());
+    assert!(row.file.path.is_file());
     assert_eq!(
         row.rejection.as_ref().unwrap().failure.as_deref(),
         Some("read-only")
@@ -590,7 +593,7 @@ fn a_stale_saved_row_cannot_open_an_offline_file() {
         .unwrap();
     assert!(
         worker
-            .external_file(Page::Kept, row.token, &row.path)
+            .external_file(Page::Kept, row.token, &row.file.path)
             .is_err()
     );
     assert_eq!(worker.catalog.counts().unwrap().kept, 1);
@@ -993,8 +996,8 @@ fn skipped_tab_browses_in_queue_order_without_starting_a_pass() {
     worker.handle(Command::Show(Page::Skipped)).unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.rows.len(), 2);
-    assert_eq!(worker.state.rows[0].path, first);
-    assert_eq!(worker.state.rows[1].path, second);
+    assert_eq!(worker.state.rows[0].file.path, first);
+    assert_eq!(worker.state.rows[1].file.path, second);
     let token = worker.state.rows[1].token;
     assert!(worker.external_file(Page::Skipped, token, &second).is_ok());
     assert!(worker.handle(Command::Reset(token, first)).is_err());
@@ -1014,7 +1017,7 @@ fn returning_a_skip_to_review_can_be_undone() {
     worker.update_snapshot().unwrap();
     let skipped = worker.state.rows[0].clone();
     worker
-        .handle(Command::Reset(skipped.token, skipped.path))
+        .handle(Command::Reset(skipped.token, skipped.file.path))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert!(worker.state.rows.is_empty());
@@ -1051,9 +1054,9 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     assert!(!worker.state.has_more);
     assert_eq!(worker.state.rows.len(), 1);
     let last = worker.state.rows[0].clone();
-    assert_eq!(last.path, dir.0.join("0.jpg"));
+    assert_eq!(last.file.path, dir.0.join("0.jpg"));
     worker
-        .handle(Command::Reset(last.token, last.path))
+        .handle(Command::Reset(last.token, last.file.path))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.offset, 0);
@@ -1183,9 +1186,9 @@ fn saved_reset_is_durable_and_undoable() {
     worker.handle(Command::Show(Page::Kept)).unwrap();
     worker.update_snapshot().unwrap();
     let saved = &worker.state.rows[0];
-    assert_eq!(saved.path, kept);
+    assert_eq!(saved.file.path, kept);
     worker
-        .handle(Command::Reset(saved.token, saved.path.clone()))
+        .handle(Command::Reset(saved.token, saved.file.path.clone()))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert!(worker.state.rows.is_empty());
@@ -1849,7 +1852,7 @@ fn duplicate_filter_wakes_up_when_an_unchecked_peer_finishes_hashing() {
         .remove(0);
     assert!(!saved.available);
     assert!(!worker.hash_step().unwrap());
-    worker.catalog.reset(saved.token, &saved.path).unwrap();
+    worker.catalog.reset(saved.token, &saved.file.path).unwrap();
     let (initial, updates) = hash_updates(worker);
     assert!(initial.preview().is_none());
     let last = updates.last().unwrap();

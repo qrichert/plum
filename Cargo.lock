@@ -2297,6 +2297,7 @@ dependencies = [
  "dirs",
  "eframe",
  "libmpv2",
+ "libmpv2-sys",
  "objc2-foundation 0.3.2",
  "rfd",
  "rusqlite",

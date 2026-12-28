@@ -1,11 +1,11 @@
 //! Update decisions, undo history and the current queue atomically.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 
-use super::{Catalog, Rejection, Result};
-use crate::identity::{decode, encode};
+use super::{Catalog, Rejection, Result, copies::indexed_file};
+use crate::identity::{Observation, encode};
 use crate::review::Decision;
 use crate::scan::MediaKind;
 
@@ -125,7 +125,7 @@ pub(super) enum Mark {
 #[derive(Clone, Debug)]
 pub struct Saved {
     pub token: Token,
-    pub path: PathBuf,
+    pub file: Observation,
     pub available: bool,
     pub rejection: Option<Rejection>,
 }
@@ -234,15 +234,17 @@ impl Catalog {
             Decision::Skip => "f.mark>0 ORDER BY f.mark,f.id",
         };
         let mut query = self.db.prepare(&format!(
-            "SELECT f.id,f.revision,f.mark,f.path,e.id IS NOT NULL
+            "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
+            f.created,f.changed,f.links,f.id,f.revision,f.mark,e.id IS NOT NULL
             FROM files f LEFT JOIN eligible e ON e.id=f.id
             WHERE f.missing=0 AND {selection} LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = query.query_map(params![limit, offset], |row| {
+            let item = indexed_file(row)?;
             Ok(Saved {
-                token: token(row)?,
-                path: decode(row.get(3)?),
-                available: row.get(4)?,
+                token: item.token,
+                file: item.file,
+                available: row.get(13)?,
                 rejection: None,
             })
         })?;

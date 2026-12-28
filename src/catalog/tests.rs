@@ -19,7 +19,7 @@ fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     );
     catalog.begin_rejections().unwrap();
     let first = catalog.rejections(0, 1, false).unwrap().remove(0);
-    let folder = Selection::Folder(first.token, first.path);
+    let folder = Selection::Folder(first.token, first.file.path);
     catalog.select_rejections(&folder, true).unwrap();
     let rows = catalog.rejections(1, 3, false).unwrap();
     let second = rows[0].rejection.as_ref().unwrap();
@@ -35,6 +35,19 @@ fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     assert_eq!(catalog.rejection_totals().unwrap().selected_bytes, 3);
     catalog.select_rejections(&folder, false).unwrap();
     assert_eq!(catalog.rejection_totals().unwrap().selected, 0);
+}
+
+#[test]
+fn paged_rejections_return_the_indexed_observation() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut expected = observation(2);
+    expected.stamp.changed = Some(21);
+    reject_files(&mut catalog, &[observation(1), expected.clone()]);
+    catalog.begin_rejections().unwrap();
+
+    let rows = catalog.rejections(1, 1, false).unwrap();
+    assert_eq!(rows[0].file, expected);
 }
 
 #[test]
@@ -84,7 +97,7 @@ fn inspection_cannot_follow_a_changed_mark_revision_or_same_revision_rename() {
         .unwrap();
     assert!(catalog.inspection_batch(0, 3).unwrap().is_empty());
     assert!(catalog.next_trash().unwrap().is_none());
-    assert!(catalog.reset(first.token, &first.path).is_err());
+    assert!(catalog.reset(first.token, &first.file.path).is_err());
 }
 
 #[test]
@@ -249,7 +262,7 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
     catalog.begin_rejections().unwrap();
     let row = catalog.rejections(1, 1, false).unwrap().remove(0);
     catalog
-        .select_rejections(&Selection::File(row.token, row.path), true)
+        .select_rejections(&Selection::File(row.token, row.file.path), true)
         .unwrap();
     let item = catalog.next_trash().unwrap().unwrap();
     assert_eq!(item.token, row.token);
@@ -550,6 +563,20 @@ fn actions_survive_reopening_and_offline_sources() {
 }
 
 #[test]
+fn a_kept_row_returns_the_indexed_observation() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut expected = observation(1);
+    expected.stamp.changed = Some(21);
+    catalog.merge(std::slice::from_ref(&expected)).unwrap();
+    let token = catalog.current(1).unwrap().unwrap();
+    catalog.change(token, Some(Decision::Keep)).unwrap();
+
+    let rows = catalog.saved(Decision::Keep, 0, 1).unwrap();
+    assert_eq!(rows[0].file, expected);
+}
+
+#[test]
 fn failed_write_rolls_back_both_the_action_and_the_queue() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -617,7 +644,7 @@ fn rename_preserves_only_a_confirmed_move() {
     catalog.merge(&[Observation::read(&new).unwrap()]).unwrap();
     if reliable {
         let saved = catalog.saved(Decision::Keep, 0, 1).unwrap();
-        assert_eq!(saved[0].path, new);
+        assert_eq!(saved[0].file.path, new);
         assert!(saved[0].available);
         assert_eq!(catalog.counts().unwrap().remaining, 0);
     } else {
