@@ -53,6 +53,7 @@ pub enum HashUpdate {
     Stale,
     Recorded,
     Moved,
+    TrashReady,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,15 +274,22 @@ impl Catalog {
                 [job.file.stamp.size],
             )?;
         }
-        let moved = !job.file.reliable
-            && result.digest.is_some()
-            && super::moves::after_hash(&tx, job.token.id)?;
+        let mut update = HashUpdate::Recorded;
+        if !current.file.reliable
+            && let Some(digest) = &result.digest
+        {
+            if current.token.mark == Mark::Rejected
+                && super::trash::supply_digest(&tx, &current, digest)?
+            {
+                update = HashUpdate::TrashReady;
+            }
+            // This hash can also settle a move for a different file.
+            if super::moves::after_hash(&tx, current.token.id)? {
+                update = HashUpdate::Moved;
+            }
+        }
         tx.commit()?;
-        Ok(if moved {
-            HashUpdate::Moved
-        } else {
-            HashUpdate::Recorded
-        })
+        Ok(update)
     }
 
     /// Forget stale evidence without inferring a decision or absence.

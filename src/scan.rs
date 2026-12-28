@@ -124,6 +124,7 @@ pub fn known_status(file: &Observation, sources: &[Source]) -> Status {
 pub enum Purpose {
     Preview,
     Trash,
+    TrashWithDigest,
 }
 
 /// A pinned preview bypasses the walk, so verify its most specific
@@ -219,9 +220,12 @@ impl Source {
     fn allows(&self, root: &Observation, purpose: Purpose) -> bool {
         match self.status(root) {
             Status::Online => true,
-            // SECURITY: Review can resume on an exact match.
-            // Trash always requires persistent file IDs.
-            Status::Uncertain => purpose == Purpose::Preview && has_volume_id(&root.volume),
+            // SECURITY: A known volume can lack persistent file IDs.
+            // Only a move that verifies content can use this root.
+            Status::Uncertain => {
+                matches!(purpose, Purpose::Preview | Purpose::TrashWithDigest)
+                    && has_volume_id(&root.volume)
+            }
             _ => false,
         }
     }
@@ -890,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_drive_allows_preview_only_on_the_original_volume() {
+    fn portable_drive_allows_preview_and_digest_checked_trash_only_on_the_original_volume() {
         let dir = Fixture::new();
         let mut source = source(1, &dir.0);
         let mut root = read_root(&dir.0).unwrap().1;
@@ -900,11 +904,14 @@ mod tests {
         source.object = None;
         assert!(source.allows(&root, Purpose::Preview));
         assert!(!source.allows(&root, Purpose::Trash));
+        assert!(source.allows(&root, Purpose::TrashWithDigest));
         root.volume = "macos:another".into();
         assert!(!source.allows(&root, Purpose::Preview));
+        assert!(!source.allows(&root, Purpose::TrashWithDigest));
         root.volume = "unverified:1:mount".into();
         source.volume.clone_from(&root.volume);
         assert!(!source.allows(&root, Purpose::Preview));
+        assert!(!source.allows(&root, Purpose::TrashWithDigest));
     }
 
     #[test]

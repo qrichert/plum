@@ -114,6 +114,8 @@ CREATE TEMP TABLE rejections (
     parent BLOB NOT NULL,
     size INTEGER NOT NULL,
     available INTEGER NOT NULL,
+    -- Pin the comparison hash for drives without persistent IDs.
+    digest BLOB,
     issue TEXT,
     changed INTEGER NOT NULL DEFAULT 0,
     selected INTEGER NOT NULL DEFAULT 0

@@ -164,6 +164,8 @@ impl Worker {
                     if self.state.page == super::Page::Rejected {
                         self.catalog.populate_rejections(false)?;
                     }
+                } else if update == HashUpdate::TrashReady {
+                    self.queue_changed = true;
                 }
                 if update != HashUpdate::Stale && result.digest.is_some() {
                     progress.completed += 1;

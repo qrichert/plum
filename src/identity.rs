@@ -66,7 +66,7 @@ impl Observation {
     /// Reuse review state only on a known volume and only after an
     /// exact match, including path and all metadata. A drive without
     /// persistent IDs could reuse a number for an indistinguishable
-    /// replacement. Its marks are reversible and never authorize Trash.
+    /// replacement. Trash also requires a fresh full hash in that case.
     pub fn can_resume_exact_match(&self) -> bool {
         self.reliable
             || (has_volume_id(&self.volume)

@@ -515,7 +515,7 @@ fn trash_recovery_identifies_the_interrupted_path_without_resuming_the_batch() {
     decide(&mut worker, Decision::Delete);
     let id = inspect_all(&mut worker);
     worker.handle(Command::MoveToTrash(id)).unwrap();
-    let pending = worker.catalog.next_trash().unwrap().unwrap();
+    let pending = worker.catalog.next_trash().unwrap().unwrap().item;
     drop(worker);
     let worker = open(&dir);
     let message = worker.state.error.as_ref().unwrap();

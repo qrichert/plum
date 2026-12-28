@@ -1,7 +1,7 @@
 //! Inspect rejected files and move only the confirmed selection.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::{Inspection, PAGE_SIZE, Page, TrashReport, Worker};
 use crate::catalog::{CheckFailure, IndexedFile, Result, Selection, Token, Totals, Warnings};
+use crate::identity::Observation;
 use crate::scan;
 
 pub(super) struct Check {
@@ -243,33 +244,22 @@ impl Worker {
             return Err("No confirmed move in progress.".into());
         };
         let sources = self.catalog.sources()?;
-        let Some(item) = self.catalog.next_trash()? else {
+        let Some(target) = self.catalog.next_trash()? else {
             self.state.error = Some("Selection changed. Inspect the remaining files again.".into());
             return self.finish_trash();
         };
+        let item = target.item;
         match verified_file(&item, &sources) {
-            Ok(handle) => {
-                // SECURITY: Hold the checked file open, then recheck
-                // the name. The OS resolves it separately. A concurrent
-                // rename in this narrow gap can trash a replacement
-                // file or directory. Recovery depends on OS retention.
-                // A file reference could follow a rename or choose a
-                // different hard link, losing the reviewed name.
-                match item
-                    .file
-                    .verify_open(&handle)
-                    .and_then(|()| move_file(&item.file.path))
-                {
-                    Ok(()) => {
-                        self.catalog.trash_succeeded(&item)?;
-                        *moved += 1;
-                    }
-                    Err(error) => {
-                        self.catalog.trash_failed(&item, &error.to_string())?;
-                        *failed += 1;
-                    }
+            Ok(handle) => match move_verified(&item.file, &handle, target.digest, move_file) {
+                Ok(()) => {
+                    self.catalog.trash_succeeded(&item)?;
+                    *moved += 1;
                 }
-            }
+                Err(error) => {
+                    self.catalog.trash_failed(&item, &error.to_string())?;
+                    *failed += 1;
+                }
+            },
             Err(issue) => {
                 self.catalog.exclude_rejection(item.token.id, issue)?;
                 self.catalog.trash_failed(&item, issue.message())?;
@@ -345,10 +335,14 @@ fn verified_file(
     sources: &[scan::Source],
 ) -> std::result::Result<File, CheckFailure> {
     let file = &item.file;
-    if !file.reliable
-        || scan::in_trash(file)
-        || !scan::can_pin(&file.path, sources, scan::Purpose::Trash)
-    {
+    let purpose = if file.reliable {
+        scan::Purpose::Trash
+    } else if file.can_resume_exact_match() {
+        scan::Purpose::TrashWithDigest
+    } else {
+        return Err(CheckFailure::Unavailable);
+    };
+    if scan::in_trash(file) || !scan::can_pin(&file.path, sources, purpose) {
         return Err(CheckFailure::Folder);
     }
     file.open_verified().map_err(|error| match error.kind() {
@@ -356,4 +350,104 @@ fn verified_file(
         io::ErrorKind::InvalidData => CheckFailure::Changed,
         _ => CheckFailure::Unreadable,
     })
+}
+
+fn move_verified(
+    file: &Observation,
+    handle: &File,
+    digest: Option<[u8; 32]>,
+    move_file: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // SECURITY: A drive can reuse file numbers. Compare every byte
+    // with the saved hash on this same open handle. A replacement
+    // with identical content and metadata can still pass.
+    if let Some(expected) = digest {
+        let mut hash = blake3::Hasher::new();
+        // Stop at the first extra byte even if the file keeps growing.
+        hash.update_reader(handle.take(file.stamp.size.saturating_add(1)))?;
+        if hash.count() != file.stamp.size || hash.finalize().as_bytes() != &expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "File contents differ from the saved hash. Move cancelled.",
+            ));
+        }
+    } else if !file.reliable {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing full hash for this file.",
+        ));
+    }
+
+    // SECURITY: Hold the checked file open, then recheck the name.
+    // The OS resolves it separately. A concurrent rename in this
+    // narrow gap can trash a replacement file or directory. Recovery
+    // depends on OS retention. A file reference could follow a rename
+    // or choose a different hard link, losing the reviewed name.
+    file.verify_open(handle)?;
+    move_file(&file.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::test_support::Fixture;
+
+    #[test]
+    fn trash_moves_the_reviewed_path_after_a_full_match() {
+        let dir = Fixture::new();
+        let path = dir.0.join("movie.mp4");
+        let bytes = vec![7; 300_000];
+        fs::write(&path, &bytes).unwrap();
+        let file = Observation::read(&path).unwrap();
+        let handle = file.open_verified().unwrap();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let mut moved = None;
+        move_verified(&file, &handle, Some(digest), |name| {
+            moved = Some(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(moved, Some(path));
+    }
+
+    #[test]
+    fn trash_rejects_a_difference_after_the_sample_even_with_matching_metadata() {
+        let dir = Fixture::new();
+        let path = dir.0.join("movie.mp4");
+        let mut bytes = vec![7; 300_000];
+        let digest = *blake3::hash(&bytes).as_bytes();
+        *bytes.last_mut().unwrap() = 0;
+        fs::write(&path, &bytes).unwrap();
+        let file = Observation::read(&path).unwrap();
+        let handle = file.open_verified().unwrap();
+        let error = move_verified(&file, &handle, Some(digest), |_| panic!()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn portable_trash_fails_closed_without_a_baseline() {
+        let dir = Fixture::new();
+        let path = dir.0.join("photo.jpg");
+        fs::write(&path, b"photo").unwrap();
+        let mut file = Observation::read(&path).unwrap();
+        let handle = file.open_verified().unwrap();
+        file.reliable = false;
+        let error = move_verified(&file, &handle, None, |_| panic!()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trash_rechecks_the_name_after_reading_the_open_handle() {
+        let dir = Fixture::new();
+        let path = dir.0.join("photo.jpg");
+        fs::write(&path, b"photo").unwrap();
+        let file = Observation::read(&path).unwrap();
+        let handle = file.open_verified().unwrap();
+        fs::rename(&path, dir.0.join("renamed.jpg")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let digest = *blake3::hash(b"photo").as_bytes();
+        assert!(move_verified(&file, &handle, Some(digest), |_| panic!()).is_err());
+    }
 }

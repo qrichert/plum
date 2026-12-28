@@ -653,7 +653,7 @@ fn source_row(
             } else if source.exclude {
                 ("Excluded", SECONDARY)
             } else {
-                source_status(status)
+                source_status(source, status)
             };
             ui.add(egui::Label::new(RichText::new(description).size(12.0).color(color)).wrap());
         });
@@ -669,13 +669,13 @@ fn source_row(
     });
 }
 
-fn source_status(status: Option<Status>) -> (&'static str, Color32) {
+fn source_status(source: &Source, status: Option<Status>) -> (&'static str, Color32) {
     match status {
         Some(Status::Online) => ("Online", SECONDARY),
-        Some(Status::Uncertain) => (
-            "No stable file IDs · Trash unavailable. Changed files need review.",
-            WARNING,
-        ),
+        Some(Status::Uncertain) if crate::identity::has_volume_id(&source.volume) => {
+            ("Online · Trash verifies file contents", SECONDARY)
+        }
+        Some(Status::Uncertain) => ("No drive ID · Trash unavailable", WARNING),
         Some(Status::Offline) => ("Offline", WARNING),
         Some(Status::Unreadable) => ("Unreadable", WARNING),
         Some(Status::Replaced) => (
@@ -1683,6 +1683,31 @@ mod tests {
     #[test]
     fn an_outstanding_command_disables_pause() {
         assert!(click(&Snapshot::default(), true, "Pause").is_none());
+    }
+
+    #[test]
+    fn folders_explain_portable_trash_only_for_known_drives() {
+        for (volume, status) in [
+            ("macos:portable", "Online · Trash verifies file contents"),
+            ("unverified:1:mount", "No drive ID · Trash unavailable"),
+        ] {
+            let source = Source {
+                id: 1,
+                path: "Photos".into(),
+                volume: volume.into(),
+                object: None,
+                relative: "Photos".into(),
+                exclude: false,
+                enabled: true,
+            };
+            let state = Snapshot {
+                sources: vec![(source, Some(Status::Uncertain))],
+                ..Snapshot::default()
+            };
+            let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+            assert!(has_text(&frame, status));
+            frame.drop_without_applying_deltas();
+        }
     }
 
     #[test]

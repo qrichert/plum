@@ -452,7 +452,7 @@ fn deleted_distinguishes_drive_limits_from_missing_file_metadata() {
     reject_files(&mut catalog, &[portable, incomplete]);
     catalog.begin_rejections().unwrap();
     let rows = catalog.rejections(0, 2, false).unwrap();
-    for (row, reason) in rows.iter().zip(["stable file IDs", "timestamps"]) {
+    for (row, reason) in rows.iter().zip(["drive ID", "timestamps"]) {
         assert!(row.available);
         let warning = row.rejection.as_ref().unwrap().issue.as_ref().unwrap();
         assert!(warning.starts_with("Available · Trash blocked\n"));
@@ -825,9 +825,9 @@ fn trash_recovery_retires_only_the_interrupted_decision() {
     reject_files(&mut catalog, &files);
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
-    let failed = catalog.next_trash().unwrap().unwrap();
+    let failed = catalog.next_trash().unwrap().unwrap().item;
     catalog.trash_failed(&failed, "Drive is read-only").unwrap();
-    let interrupted = catalog.next_trash().unwrap().unwrap();
+    let interrupted = catalog.next_trash().unwrap().unwrap().item;
     let hash = Fingerprint {
         sample: [1; 16],
         digest: Some([2; 32]),
@@ -884,12 +884,12 @@ fn trash_total_counts_only_success_and_survives_reopening() {
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
     assert_eq!(catalog.trashed_bytes().unwrap(), 0);
-    let first = catalog.next_trash().unwrap().unwrap();
+    let first = catalog.next_trash().unwrap().unwrap().item;
     catalog.trash_succeeded(&first).unwrap();
     assert!(catalog.trash_succeeded(&first).is_err());
-    let second = catalog.next_trash().unwrap().unwrap();
+    let second = catalog.next_trash().unwrap().unwrap().item;
     catalog.trash_failed(&second, "unavailable").unwrap();
-    let _interrupted = catalog.next_trash().unwrap().unwrap();
+    let _interrupted = catalog.next_trash().unwrap().unwrap().item;
     drop(catalog);
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     assert_eq!(catalog.trashed_bytes().unwrap(), first.file.stamp.size);
@@ -919,7 +919,8 @@ fn trash_total_deducts_a_matching_restore_once_after_full_hashing() {
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
     let moved = catalog.next_trash().unwrap().unwrap();
-    catalog.trash_succeeded(&moved).unwrap();
+    assert_eq!(moved.digest, None);
+    catalog.trash_succeeded(&moved.item).unwrap();
     drop(catalog);
 
     let mut catalog = Catalog::open(&dir.database()).unwrap();
@@ -969,7 +970,7 @@ fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
     reject_files(&mut catalog, &[observation(1), observation(2)]);
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
-    let item = catalog.next_trash().unwrap().unwrap();
+    let item = catalog.next_trash().unwrap().unwrap().item;
     catalog
         .db
         .execute_batch(
@@ -999,7 +1000,7 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
     catalog
         .select_rejections(&Selection::File(row.token, row.file.path), true)
         .unwrap();
-    let item = catalog.next_trash().unwrap().unwrap();
+    let item = catalog.next_trash().unwrap().unwrap().item;
     assert_eq!(item.token, row.token);
     assert_eq!(
         catalog.library_progress().unwrap(),
@@ -1584,7 +1585,7 @@ fn failed_write_rolls_back_both_the_action_and_the_queue() {
 }
 
 #[test]
-fn portable_drive_keeps_exact_matches_without_authorizing_trash() {
+fn portable_drive_keeps_exact_matches_and_pins_the_digest_for_trash() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     let mut files: Vec<_> = (1..=4).map(observation).collect();
@@ -1624,8 +1625,137 @@ fn portable_drive_keeps_exact_matches_without_authorizing_trash() {
     assert_eq!((counts.kept, counts.skipped, counts.rejected), (1, 1, 1));
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
+    let batch = catalog.inspection_batch(0, 10).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].file, files[2]);
+    let target = catalog.next_trash().unwrap().unwrap();
+    assert_eq!(target.item.token, batch[0].token);
+    assert_eq!(target.digest, Some([2; 32]));
+}
+
+#[test]
+fn completing_a_portable_hash_unblocks_trash_without_deselecting_the_file() {
+    for sampled in [false, true] {
+        let dir = Fixture::new();
+        let mut catalog = portable_rejection(&dir, observation(1));
+        let job = catalog.pending_file(1).unwrap().unwrap();
+        let sample = Fingerprint {
+            sample: [1; 16],
+            digest: None,
+        };
+        if sampled {
+            catalog.record_fingerprint(&job, &sample).unwrap();
+        }
+        catalog.begin_rejections().unwrap();
+        catalog.select_rejections(&Selection::All, true).unwrap();
+        let totals = catalog.rejection_totals().unwrap();
+        assert_eq!(
+            (totals.eligible, totals.selected, totals.blocked),
+            (0, 0, 1)
+        );
+        assert!(catalog.inspection_batch(0, 1).unwrap().is_empty());
+        assert!(catalog.next_trash().unwrap().is_none());
+
+        let full = Fingerprint {
+            digest: Some([2; 32]),
+            ..sample
+        };
+        assert_eq!(
+            catalog.record_fingerprint(&job, &full).unwrap(),
+            HashUpdate::TrashReady
+        );
+        let totals = catalog.rejection_totals().unwrap();
+        assert_eq!(
+            (totals.eligible, totals.selected, totals.blocked),
+            (1, 1, 0)
+        );
+        let target = catalog.next_trash().unwrap().unwrap();
+        assert_eq!(target.item.token, job.token);
+        assert_eq!(target.digest, full.digest);
+    }
+}
+
+#[test]
+fn changing_the_pinned_portable_digest_prevents_inspection_and_trash() {
+    let dir = Fixture::new();
+    let mut catalog = portable_rejection(&dir, observation(1));
+    let job = catalog.pending_file(1).unwrap().unwrap();
+    let full = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&job, &full).unwrap();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    assert_eq!(catalog.inspection_batch(0, 1).unwrap().len(), 1);
+
+    catalog
+        .db
+        .execute("UPDATE files SET digest=?1 WHERE id=1", params![[3_u8; 32]])
+        .unwrap();
     assert!(catalog.inspection_batch(0, 10).unwrap().is_empty());
     assert!(catalog.next_trash().unwrap().is_none());
+}
+
+#[test]
+fn inspection_cannot_promise_a_portable_copy_is_safe_without_a_fresh_hash() {
+    let dir = Fixture::new();
+    let mut catalog = portable_rejection(&dir, observation(1));
+    let mut peer = observation(2);
+    peer.volume = "macos:portable".into();
+    peer.reliable = false;
+    peer.stamp.size = 1;
+    catalog.merge(&[peer]).unwrap();
+    for id in 1..=2 {
+        let job = catalog.pending_file(id).unwrap().unwrap();
+        let hash = Fingerprint {
+            sample: [1; 16],
+            digest: Some([2; 32]),
+        };
+        catalog.record_fingerprint(&job, &hash).unwrap();
+    }
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    assert_eq!(catalog.inspect_copies().unwrap().unverified, 1);
+    assert!(catalog.retained_copy(0, 0).unwrap().is_none());
+}
+
+#[test]
+fn a_full_digest_does_not_unblock_portable_trash_without_complete_metadata() {
+    let dir = Fixture::new();
+    let mut file = observation(1);
+    file.stamp.created = None;
+    let mut catalog = portable_rejection(&dir, file);
+    let job = catalog.pending_file(1).unwrap().unwrap();
+    let full = Fingerprint {
+        sample: [1; 16],
+        digest: Some([2; 32]),
+    };
+    catalog.record_fingerprint(&job, &full).unwrap();
+    catalog.begin_rejections().unwrap();
+    catalog.select_rejections(&Selection::All, true).unwrap();
+    let totals = catalog.rejection_totals().unwrap();
+    assert_eq!(
+        (totals.eligible, totals.selected, totals.blocked),
+        (0, 0, 1)
+    );
+    assert!(catalog.inspection_batch(0, 1).unwrap().is_empty());
+    assert!(catalog.next_trash().unwrap().is_none());
+}
+
+fn portable_rejection(dir: &Fixture, mut file: Observation) -> Catalog {
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    file.volume = "macos:portable".into();
+    file.reliable = false;
+    seed_include(
+        &catalog.db,
+        &file.volume,
+        Path::new("trip"),
+        file.path.parent().unwrap(),
+    );
+    load_folder_rules(&catalog.db).unwrap();
+    reject_files(&mut catalog, &[file]);
+    catalog
 }
 
 #[test]
@@ -1955,7 +2085,7 @@ fn review_filters_leave_saved_availability_and_trash_selection_intact() {
     assert_eq!((counts.kept, counts.rejected), (1, 1));
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
-    assert_eq!(catalog.next_trash().unwrap().unwrap().token.id, 1);
+    assert_eq!(catalog.next_trash().unwrap().unwrap().item.token.id, 1);
 }
 
 #[test]

@@ -8,8 +8,15 @@ use super::{
     Catalog, IndexedFile, Result, Saved, Token, copies::indexed_file, read_observation,
     review::Mark,
 };
-use crate::identity::{decode, encode};
+use crate::identity::{decode, encode, has_volume_id};
 use crate::scan;
+
+const WAITING_FOR_HASH: &str = "Waiting for duplicate detection to finish hashing this file.";
+
+pub struct TrashTarget {
+    pub item: IndexedFile,
+    pub digest: Option<[u8; 32]>,
+}
 
 pub enum Selection {
     All,
@@ -99,45 +106,54 @@ impl Catalog {
         }
         {
             let mut query = tx.prepare(
-                "SELECT f.id,f.revision,f.path,f.volume,f.size,e.id IS NOT NULL,
-                 f.reliable, f.object IS NOT NULL AND f.modified IS NOT NULL
-                 AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
+                "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
+                 f.created,f.changed,f.links,f.id,f.revision,e.id IS NOT NULL,
+                 CASE WHEN NOT f.reliable AND length(f.digest)=32 THEN f.digest END
                  FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
                  WHERE f.mark<0 AND f.mark=-2 AND f.id NOT IN (SELECT id FROM rejections)",
             )?;
             let mut insert = tx.prepare(
-                "INSERT INTO rejections(id,revision,path,volume,parent,size,available,issue)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO rejections(id,revision,path,volume,parent,size,available,issue,digest)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                let path = decode(row.get(2)?);
-                let parent = path.parent().ok_or("Deleted file has no parent folder.")?;
-                let available = row.get::<_, bool>(5)?;
+                let file = read_observation(row)?;
+                let parent = file
+                    .path
+                    .parent()
+                    .ok_or("Deleted file has no parent folder.")?;
+                let available = row.get::<_, bool>(12)?;
+                let digest: Option<[u8; 32]> = row.get(13)?;
                 let issue = if !available {
-                    Some(if scan::selected(&path, &sources) {
+                    Some(if scan::selected(&file.path, &sources) {
                         "Offline or unavailable · Refresh to check again"
                     } else {
                         "Outside checked folders"
                     })
-                } else if !row.get::<_, bool>(6)? {
-                    Some(
-                        "Available · Trash blocked\nPlum can’t verify stable file IDs on this drive.",
-                    )
-                } else if !row.get::<_, bool>(7)? {
-                    Some("Available · Trash blocked\nThe file ID or timestamps are missing.")
+                } else if !file.reliable && !has_volume_id(&file.volume) {
+                    Some("Available · Trash blocked\nPlum can’t verify the drive ID.")
+                } else if !file.can_resume_exact_match()
+                    || file.stamp.object.is_none()
+                    || file.stamp.modified.is_none()
+                    || (file.stamp.created.is_none() && file.stamp.changed.is_none())
+                {
+                    Some("Available · Trash blocked\nMissing file ID, timestamps or link count.")
+                } else if !file.reliable && digest.is_none() {
+                    Some(WAITING_FOR_HASH)
                 } else {
                     None
                 };
                 insert.execute(params![
+                    row.get_ref(10)?,
+                    row.get_ref(11)?,
                     row.get_ref(0)?,
-                    row.get_ref(1)?,
-                    row.get_ref(2)?,
-                    row.get_ref(3)?,
+                    file.volume,
                     encode(parent),
-                    row.get_ref(4)?,
+                    file.stamp.size,
                     available,
                     issue,
+                    digest,
                 ])?;
             }
         }
@@ -301,10 +317,13 @@ impl Catalog {
                 "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
              f.created,f.changed,f.links,f.id,f.revision,f.mark
              FROM rejections r CROSS JOIN visible_files f ON f.id=r.id
-             WHERE r.selected=1 AND r.issue IS NULL AND r.id>?1
-             AND f.path=r.path AND f.revision=r.revision AND f.mark=-2
-             AND f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
+             WHERE r.selected=1 AND r.available AND r.issue IS NULL AND r.id>?1
+             AND f.volume=r.volume AND f.path=r.path AND f.revision=r.revision AND f.mark=-2
+             AND f.object IS NOT NULL AND f.modified IS NOT NULL
              AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
+             AND ((f.reliable AND r.digest IS NULL) OR
+                 (NOT f.reliable AND f.digest=r.digest AND f.created IS NOT NULL
+                  AND f.changed IS NOT NULL AND f.links IS NOT NULL))
              AND EXISTS (SELECT 1 FROM eligible WHERE id=r.id)
              ORDER BY r.id LIMIT ?2",
             )?
@@ -354,7 +373,7 @@ impl Catalog {
              LEFT JOIN rejections r ON r.id=f.id
              WHERE g.rowid>=?1 AND g.known>g.selected+g.outside
              AND f.digest IS NOT NULL AND f.id>CASE WHEN g.rowid=?1 THEN ?2 ELSE 0 END
-             AND r.selected IS NOT 1 AND r.issue IS NULL
+             AND f.reliable AND r.selected IS NOT 1 AND r.issue IS NULL
              AND EXISTS (SELECT 1 FROM eligible WHERE id=f.id)
              ORDER BY g.rowid,f.id LIMIT 1",
             )?
@@ -366,9 +385,18 @@ impl Catalog {
 
     /// The worker is the sole writer. Commit just this attempt before
     /// checking the handle so a crash can never authorize a later file.
-    pub fn next_trash(&self) -> Result<Option<IndexedFile>> {
+    pub fn next_trash(&self) -> Result<Option<TrashTarget>> {
         let Some(item) = self.inspection_batch(0, 1)?.pop() else {
             return Ok(None);
+        };
+        let digest = if item.file.reliable {
+            None
+        } else {
+            Some(self.db.query_row(
+                "SELECT digest FROM rejections WHERE id=?1",
+                [item.token.id],
+                |row| row.get(0),
+            )?)
         };
         let started = self.db.execute(
             "INSERT INTO trash_attempts(file,revision,path) VALUES(?1,?2,?3)
@@ -379,7 +407,7 @@ impl Catalog {
         if started != 1 {
             return Err("An earlier move has no result. Reopen Plum to recover.".into());
         }
-        Ok(Some(item))
+        Ok(Some(TrashTarget { item, digest }))
     }
 
     pub fn trash_failed(&mut self, item: &IndexedFile, reason: &str) -> Result<()> {
@@ -454,6 +482,28 @@ impl Catalog {
         )?;
         Ok(())
     }
+}
+
+/// Complete a waiting selection without replacing an existing baseline
+/// or clearing an earlier inspection failure.
+pub(super) fn supply_digest(
+    db: &Connection,
+    item: &IndexedFile,
+    digest: &[u8; 32],
+) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE rejections SET digest=?1,issue=NULL
+         WHERE id=?2 AND revision=?3 AND path=?4 AND volume=?5
+         AND available AND digest IS NULL AND issue=?6",
+        params![
+            digest,
+            item.token.id,
+            item.token.revision,
+            encode(&item.file.path),
+            item.file.volume,
+            WAITING_FOR_HASH,
+        ],
+    )? == 1)
 }
 
 /// The OS may have moved the file before Plum could save its result.

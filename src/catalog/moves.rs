@@ -38,8 +38,8 @@ pub(super) fn finish_scan(db: &Connection) -> Result<()> {
 }
 
 /// Wait for every possible destination before counting matches.
-/// An identical replacement can inherit a mark, so a match here
-/// never establishes the persistent file identity needed for Trash.
+/// An identical replacement can inherit a mark. Trash still requires
+/// a fresh full hash at the confirmed destination.
 pub(super) fn after_hash(db: &Connection, file: i64) -> Result<bool> {
     let Some((batch, volume, size)) = db
         .prepare_cached(
