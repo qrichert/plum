@@ -315,6 +315,9 @@ fn folders(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option<Comma
                     ))
                     .wrap(),
                 );
+                ui.label(format!("{} left of {} total",
+                    crate::catalog::format_size(progress.remaining_bytes),
+                    crate::catalog::format_size(progress.total_bytes)));
                 ui.add(egui::Label::new(RichText::new(
                     "Includes unchecked and offline folders. Skipped files still need a decision."
                 ).color(SECONDARY)).wrap());
@@ -705,6 +708,15 @@ fn saved_toolbar(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut Option
                     *command = Some(Command::GridView(tiled));
                 }
             });
+        }
+        if state.inspection.is_none() {
+            ui.label(
+                RichText::new(format!(
+                    "{} total",
+                    crate::catalog::format_size(state.saved_bytes)
+                ))
+                .color(SECONDARY),
+            );
         }
         if !paged {
             return;
@@ -1435,6 +1447,8 @@ mod tests {
         ] {
             let state = Snapshot {
                 library_progress: Some(crate::catalog::LibraryProgress {
+                    total_bytes: total * 1_000_000,
+                    remaining_bytes: (total - treated) * 1_000_000,
                     total,
                     treated,
                     skipped,
@@ -1443,9 +1457,11 @@ mod tests {
             };
             let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
             let heading = has_text(&frame, "Library progress");
+            let sizes = has_text(&frame, "50.0 MB left of 100.0 MB total");
             let shown = has_text(&frame, expected);
             frame.drop_without_applying_deltas();
             assert_eq!(heading, total > 0);
+            assert_eq!(sizes, total == 100);
             assert!(total == 0 || shown, "{expected}");
         }
     }
@@ -1531,6 +1547,26 @@ mod tests {
                 Some(Command::GridView(false))
             ));
             assert!(click(&state, false, "Grid").is_none());
+        }
+    }
+
+    #[test]
+    fn saved_size_spans_pages_and_layouts() {
+        for page in [Page::Kept, Page::Skipped, Page::Rejected] {
+            for grid_view in [false, true] {
+                let state = Snapshot {
+                    page,
+                    grid_view,
+                    saved_bytes: 12_345_678_900,
+                    offset: PAGE_SIZE,
+                    has_more: true,
+                    ..Snapshot::default()
+                };
+                let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+                let shown = has_text(&frame, "12.3 GB total");
+                frame.drop_without_applying_deltas();
+                assert!(shown, "{page:?} grid {grid_view}");
+            }
         }
     }
 

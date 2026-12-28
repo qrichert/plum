@@ -69,6 +69,8 @@ pub struct Snapshot {
     pub last_problem: Option<String>,
     pub error: Option<String>,
     pub remaining: usize,
+    pub remaining_bytes: u64,
+    pub saved_bytes: u64,
     pub queue_position: Option<usize>,
     pub skipped: usize,
     pub kept: usize,
@@ -549,18 +551,7 @@ impl Worker {
         }
         match command {
             Command::Shutdown(position, volume) => self.save_session(position, volume)?,
-            Command::Show(page) => {
-                self.clear_selections()?;
-                if page == Page::Rejected && self.scan.is_none() {
-                    self.catalog.begin_rejections()?;
-                }
-                self.state.page = page;
-                self.state.rows.clear();
-                self.state.offset = 0;
-                if page == Page::Review {
-                    self.revalidate()?;
-                }
-            }
+            Command::Show(page) => self.show_page(page)?,
             Command::Add { paths, exclude } => {
                 self.catalog.add(&paths, exclude)?;
                 self.refresh()?;
@@ -642,6 +633,21 @@ impl Worker {
                     return Err(error);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn show_page(&mut self, page: Page) -> Result<()> {
+        self.clear_selections()?;
+        if page == Page::Rejected && self.scan.is_none() {
+            self.catalog.begin_rejections()?;
+        }
+        self.state.page = page;
+        self.state.rows.clear();
+        self.state.saved_bytes = 0;
+        self.state.offset = 0;
+        if page == Page::Review {
+            self.revalidate()?;
         }
         Ok(())
     }
@@ -832,8 +838,11 @@ impl Worker {
             _ => None,
         };
         self.state.remaining = counts.remaining;
+        self.state.remaining_bytes = counts.remaining_bytes;
         if let Some(limit) = self.pass {
-            self.state.remaining += self.catalog.pass_remaining(limit)?;
+            let (count, bytes) = self.catalog.pass_remaining(limit)?;
+            self.state.remaining += count;
+            self.state.remaining_bytes += bytes;
         }
         self.state.skipped = counts.skipped;
         self.state.kept = counts.kept;
@@ -851,6 +860,7 @@ impl Worker {
         }
         if self.state.page == Page::Rejected && !self.state.scanning {
             self.update_rejections()?;
+            self.state.saved_bytes = self.state.selection.bytes;
         } else {
             if matches!(self.state.page, Page::Kept | Page::Skipped) {
                 self.state.saved_selected = self.catalog.saved_selected()?;
@@ -865,6 +875,7 @@ impl Worker {
                 .state
                 .offset
                 .min(total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+            self.state.saved_bytes = self.catalog.saved_bytes(decision)?;
             self.state.rows = self.catalog.saved(decision, self.state.offset, PAGE_SIZE)?;
             self.state.has_more = self.state.offset + PAGE_SIZE < total;
         }

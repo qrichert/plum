@@ -147,6 +147,10 @@ impl Session {
             Some(rank) => format!("{rank} of {remaining}"),
             None => format!("{remaining} remaining"),
         };
+        if let Self::Library(library) = self {
+            let size = catalog::format_size(library.state.remaining_bytes);
+            return format!("{label} · {progress} · {size} left · {skipped} skipped");
+        }
         format!("{preview}{label}   ·   {progress}   ·   {skipped} skipped")
     }
 
@@ -522,13 +526,14 @@ impl PlayerApp<'_> {
                 *action = Some(command);
             }
         }
-        ui.painter().text(
-            center + vec2(0.0, 32.0),
-            Align2::CENTER_CENTER,
+        let status = ui.painter().layout(
             self.review.status(),
             FontId::proportional(12.0),
             desktop::SECONDARY,
+            bounds.width() - 12.0,
         );
+        let rect = Align2::CENTER_CENTER.anchor_size(center + vec2(0.0, 32.0), status.size());
+        ui.painter().galley(rect.min, status, desktop::SECONDARY);
     }
 
     fn finished(&self, ui: &mut egui::Ui, bounds: Rect, action: &mut Option<Action>) {

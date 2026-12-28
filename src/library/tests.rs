@@ -801,6 +801,7 @@ fn filtering_out_the_preview_restarts_in_order_without_deciding_it() {
     let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
     filter(&mut worker, images);
     assert!(path(&worker).ends_with("one.jpg"));
+    assert_eq!(worker.state.remaining_bytes, 3);
     assert!(worker.state.undo.is_none());
     act(&mut worker, Action::Next);
     assert!(path(&worker).ends_with("two.jpg"));
@@ -809,9 +810,11 @@ fn filtering_out_the_preview_restarts_in_order_without_deciding_it() {
     decide(&mut worker, Decision::Skip);
     assert!(worker.state.current.is_none());
     assert_eq!(worker.state.skipped, 1);
+    assert_eq!(worker.state.remaining_bytes, 0);
     filter(&mut worker, ReviewFilters::default());
     assert_eq!(path(&worker), video.path);
     assert_eq!(worker.state.remaining, 1);
+    assert_eq!(worker.state.remaining_bytes, 3);
 }
 
 #[test]
@@ -863,6 +866,7 @@ fn clearing_filters_in_a_skipped_pass_reveals_earlier_undecided_files() {
     filter(&mut worker, ReviewFilters::default());
     assert_eq!(path(&worker), image.path);
     assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.state.remaining_bytes, 3);
     act(&mut worker, Action::Next);
     assert_eq!(path(&worker), video.path);
 }
@@ -877,17 +881,21 @@ fn filters_hide_skipped_history_without_readmitting_a_reskip() {
     for _ in 0..3 {
         decide(&mut worker, Decision::Skip);
     }
+    assert_eq!(worker.state.remaining_bytes, 0);
     act(&mut worker, Action::ReviewSkipped);
+    assert_eq!(worker.state.remaining_bytes, 9);
     act(&mut worker, Action::Next);
     act(&mut worker, Action::Next);
     let images = ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap();
     filter(&mut worker, images);
     assert_eq!((worker.state.remaining, worker.state.skipped), (2, 2));
+    assert_eq!(worker.state.remaining_bytes, 6);
     act(&mut worker, Action::Previous);
     assert!(path(&worker).ends_with("first.jpg"));
     decide(&mut worker, Decision::Skip);
     assert!(path(&worker).ends_with("last.jpg"));
     assert_eq!(worker.state.remaining, 1);
+    assert_eq!(worker.state.remaining_bytes, 2);
     decide(&mut worker, Decision::Keep);
     assert!(worker.state.current.is_none());
     assert_eq!(worker.state.skipped, 1);
@@ -1567,6 +1575,7 @@ fn returning_a_skip_to_review_can_be_undone() {
 #[test]
 fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     let dir = Fixture::new();
+    let total_bytes = (1..=PAGE_SIZE as u64 + 1).sum::<u64>();
     for index in 0..=PAGE_SIZE {
         media(&dir, &format!("{index}.jpg"), index + 1);
     }
@@ -1583,11 +1592,13 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     worker.handle(Command::Show(Page::Skipped)).unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.skipped, 0);
+    assert_eq!(worker.state.saved_bytes, total_bytes);
     assert!(worker.state.has_more);
     worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
     worker.update_snapshot().unwrap();
     assert!(!worker.state.has_more);
     assert_eq!(worker.state.rows.len(), 1);
+    assert_eq!(worker.state.saved_bytes, total_bytes);
     let last = worker.state.rows[0].clone();
     assert_eq!(last.file.path, dir.0.join("0.jpg"));
     worker
@@ -1596,6 +1607,39 @@ fn skipped_tab_pages_all_skips_even_when_review_filters_hide_them() {
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.offset, 0);
     assert_eq!(worker.state.rows.len(), PAGE_SIZE);
+    assert_eq!(worker.state.saved_bytes, total_bytes - 1);
+}
+
+#[test]
+fn kept_and_deleted_sizes_cover_every_page_regardless_of_filters() {
+    let total_bytes = 2 * (PAGE_SIZE as u64 + 1);
+    for (page, decision) in [
+        (Page::Kept, Decision::Keep),
+        (Page::Rejected, Decision::Delete),
+    ] {
+        let dir = Fixture::new();
+        for index in 0..=PAGE_SIZE {
+            media(&dir, &format!("{index}.jpg"), 2);
+        }
+        let mut worker = start_review(&dir);
+        for _ in 0..=PAGE_SIZE {
+            decide(&mut worker, decision);
+        }
+        filter(
+            &mut worker,
+            ReviewFilters::parse(Some(MediaKind::Video), "", "", false).unwrap(),
+        );
+        worker.handle(Command::Show(page)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(worker.state.saved_bytes, total_bytes);
+        worker.handle(Command::Offset(PAGE_SIZE)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(worker.state.rows.len(), 1);
+        assert_eq!(worker.state.saved_bytes, total_bytes);
+        worker.handle(Command::Show(Page::Review)).unwrap();
+        worker.update_snapshot().unwrap();
+        assert_eq!(worker.state.saved_bytes, 0);
+    }
 }
 
 #[test]
@@ -2405,6 +2449,8 @@ fn library_progress_ignores_review_filters_and_includes_offline_and_unchecked_fi
         total: 3,
         treated: 1,
         skipped: 1,
+        total_bytes: 11,
+        remaining_bytes: 8,
     };
     assert_eq!(worker.state.library_progress, Some(progress));
     fs::rename(dir.0.join("main"), dir.0.join("offline")).unwrap();
@@ -2422,6 +2468,8 @@ fn library_progress_ignores_review_filters_and_includes_offline_and_unchecked_fi
         worker.state.library_progress,
         Some(LibraryProgress {
             total: 2,
+            total_bytes: 7,
+            remaining_bytes: 4,
             ..progress
         })
     );

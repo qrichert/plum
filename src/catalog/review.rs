@@ -133,6 +133,7 @@ pub struct Saved {
 
 pub struct Counts {
     pub remaining: usize,
+    pub remaining_bytes: u64,
     pub skipped: usize,
     pub kept: usize,
     pub rejected: usize,
@@ -140,6 +141,8 @@ pub struct Counts {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LibraryProgress {
+    pub total_bytes: u64,
+    pub remaining_bytes: u64,
     pub total: u64,
     pub treated: u64,
     pub skipped: u64,
@@ -343,13 +346,16 @@ impl Catalog {
     pub fn library_progress(&self) -> Result<LibraryProgress> {
         Ok(self.db.query_row(
             "SELECT COUNT(*),COUNT(*) FILTER (WHERE mark<0),
-             COUNT(*) FILTER (WHERE mark>0) FROM visible_files",
+             COUNT(*) FILTER (WHERE mark>0),COALESCE(SUM(size),0),
+             COALESCE(SUM(size) FILTER (WHERE mark>=0),0) FROM visible_files",
             [],
             |row| {
                 Ok(LibraryProgress {
                     total: row.get(0)?,
                     treated: row.get(1)?,
                     skipped: row.get(2)?,
+                    total_bytes: row.get(3)?,
+                    remaining_bytes: row.get(4)?,
                 })
             },
         )?)
@@ -359,10 +365,11 @@ impl Catalog {
         // PERF: Include the partial index predicate for saved marks.
         Ok(self.db.query_row(
             "SELECT
-                (SELECT COUNT(*) FROM review_queue WHERE mark=0),
+                COUNT(*),
                 (SELECT COUNT(*) FROM review_queue WHERE mark>0),
                 (SELECT COUNT(*) FROM visible_files WHERE mark=-1 AND mark<0),
-                (SELECT COUNT(*) FROM visible_files WHERE mark=-2 AND mark<0)",
+                (SELECT COUNT(*) FROM visible_files WHERE mark=-2 AND mark<0),
+                COALESCE(SUM(size),0) FROM review_queue WHERE mark=0",
             [],
             |row| {
                 Ok(Counts {
@@ -370,6 +377,7 @@ impl Catalog {
                     skipped: row.get(1)?,
                     kept: row.get(2)?,
                     rejected: row.get(3)?,
+                    remaining_bytes: row.get(4)?,
                 })
             },
         )?)
@@ -406,7 +414,7 @@ impl Catalog {
             }
             Mark::Skipped(sequence) if pass.is_some_and(|limit| sequence <= limit) => {
                 // Newly discovered undecided files precede the pass.
-                Ok(Some(fresh + self.pass_remaining(sequence)?))
+                Ok(Some(fresh + self.pass_remaining(sequence)?.0))
             }
             _ => Ok(None),
         }
@@ -421,20 +429,25 @@ impl Catalog {
         )?)
     }
 
+    /// Include every page of the saved tab, even on offline drives.
+    pub fn saved_bytes(&self, decision: Decision) -> Result<u64> {
+        let (filter, _) = saved_query(decision);
+        Ok(self.db.query_row(
+            &format!("SELECT COALESCE(SUM(size),0) FROM visible_files f WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn saved(&self, decision: Decision, offset: usize, limit: usize) -> Result<Vec<Saved>> {
-        // PERF: Match the partial index predicates for each order.
-        let selection = match decision {
-            Decision::Keep => "f.mark<0 AND f.mark=-1 ORDER BY f.path,f.id",
-            Decision::Delete => "f.mark<0 AND f.mark=-2 ORDER BY f.path,f.id",
-            Decision::Skip => "f.mark>0 ORDER BY f.mark,f.id",
-        };
+        let (filter, order) = saved_query(decision);
         let mut query = self.db.prepare(&format!(
             "SELECT f.path,f.relative,f.volume,f.reliable,f.object,f.size,f.modified,
             f.created,f.changed,f.links,f.id,f.revision,f.mark,e.id IS NOT NULL,
             EXISTS(SELECT 1 FROM saved_selection WHERE id=f.id AND revision=f.revision
                    AND path=f.path AND mark=f.mark)
             FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
-            WHERE {selection} LIMIT ?1 OFFSET ?2"
+            WHERE {filter} ORDER BY {order} LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = query.query_map(params![limit, offset], |row| {
             let item = indexed_file(row)?;
@@ -522,11 +535,11 @@ impl Catalog {
         )?)
     }
 
-    pub fn pass_remaining(&self, limit: i64) -> Result<usize> {
+    pub fn pass_remaining(&self, limit: i64) -> Result<(usize, u64)> {
         Ok(self.db.query_row(
-            "SELECT COUNT(*) FROM review_queue WHERE mark>0 AND mark<=?1",
+            "SELECT COUNT(*),COALESCE(SUM(size),0) FROM review_queue WHERE mark>0 AND mark<=?1",
             [limit],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }
 
@@ -850,6 +863,15 @@ impl Sort {
 
 pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM review_queue WHERE mark>0 AND mark<=?1
     AND (NOT ?2 OR visited=0) ORDER BY mark LIMIT 1";
+
+// PERF: Use the same partial index predicates for pages and totals.
+fn saved_query(decision: Decision) -> (&'static str, &'static str) {
+    match decision {
+        Decision::Keep => ("f.mark<0 AND f.mark=-1", "f.path,f.id"),
+        Decision::Delete => ("f.mark<0 AND f.mark=-2", "f.path,f.id"),
+        Decision::Skip => ("f.mark>0", "f.mark,f.id"),
+    }
+}
 
 fn record_change(tx: &Connection, item: Token, decision: Option<Decision>) -> Result<()> {
     if item.decision() == decision && decision != Some(Decision::Skip) {

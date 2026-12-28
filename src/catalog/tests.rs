@@ -777,6 +777,8 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
         catalog.library_progress().unwrap(),
         LibraryProgress {
             total: 2,
+            total_bytes: 3,
+            remaining_bytes: 0,
             treated: 2,
             skipped: 0
         }
@@ -786,6 +788,8 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
         catalog.library_progress().unwrap(),
         LibraryProgress {
             total: 1,
+            total_bytes: 1,
+            remaining_bytes: 0,
             treated: 1,
             skipped: 0
         }
