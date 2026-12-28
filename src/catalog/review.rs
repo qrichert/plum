@@ -298,6 +298,13 @@ impl Catalog {
         Ok(self.matches_filters(point.item.token.id)?.then_some(point))
     }
 
+    pub fn in_selection(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM eligible WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
     pub fn matches_filters(&self, id: i64) -> Result<bool> {
         Ok(self
             .db
@@ -712,34 +719,24 @@ impl Catalog {
         self.change(item, None)
     }
 
-    pub(super) fn change(&mut self, item: Token, decision: Option<Decision>) -> Result<()> {
-        if item.decision() == decision && decision != Some(Decision::Skip) {
-            return Ok(());
-        }
+    /// Keep a verified survivor and reject the confirmed peers in a
+    /// single transaction. Undo restores one decision at a time.
+    pub fn keep_one_copy(&mut self, origin: Token, peers: &[Token]) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO actions(file,revision,before_mark,after_mark)
-            VALUES(?1,?2,?3,0)",
-            params![item.id, item.revision, item.mark.value()],
-        )?;
-        let sequence = tx.last_insert_rowid();
-        let mark = match decision {
-            Some(Decision::Keep) => Mark::Kept,
-            Some(Decision::Delete) => Mark::Rejected,
-            Some(Decision::Skip) => Mark::Skipped(sequence),
-            None => Mark::Fresh,
-        };
-        tx.execute(
-            "UPDATE actions SET after_mark=?1 WHERE id=?2",
-            params![mark.value(), sequence],
-        )?;
-        write_mark(&tx, item, mark)?;
-        if item.mark == Mark::Rejected && decision.is_none() {
-            tx.execute("DELETE FROM rejections WHERE id=?1", [item.id])?;
+        record_change(&tx, origin, Some(Decision::Keep))?;
+        for &peer in peers {
+            if !matches!(peer.mark, Mark::Fresh | Mark::Skipped(_)) {
+                return Err("A copy already has a final decision.".into());
+            }
+            record_change(&tx, peer, Some(Decision::Delete))?;
         }
-        if item.mark == Mark::Kept {
-            tx.execute("DELETE FROM kept_selection WHERE id=?1", [item.id])?;
-        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn change(&mut self, item: Token, decision: Option<Decision>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        record_change(&tx, item, decision)?;
         tx.commit()?;
         Ok(())
     }
@@ -838,6 +835,36 @@ impl Sort {
 
 pub(super) const NEXT_SKIPPED: &str = "SELECT id FROM review_queue WHERE mark>0 AND mark<=?1
     AND (NOT ?2 OR visited=0) ORDER BY mark LIMIT 1";
+
+fn record_change(tx: &Connection, item: Token, decision: Option<Decision>) -> Result<()> {
+    if item.decision() == decision && decision != Some(Decision::Skip) {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO actions(file,revision,before_mark,after_mark)
+            VALUES(?1,?2,?3,0)",
+        params![item.id, item.revision, item.mark.value()],
+    )?;
+    let sequence = tx.last_insert_rowid();
+    let mark = match decision {
+        Some(Decision::Keep) => Mark::Kept,
+        Some(Decision::Delete) => Mark::Rejected,
+        Some(Decision::Skip) => Mark::Skipped(sequence),
+        None => Mark::Fresh,
+    };
+    tx.execute(
+        "UPDATE actions SET after_mark=?1 WHERE id=?2",
+        params![mark.value(), sequence],
+    )?;
+    write_mark(tx, item, mark)?;
+    if item.mark == Mark::Rejected && decision.is_none() {
+        tx.execute("DELETE FROM rejections WHERE id=?1", [item.id])?;
+    }
+    if item.mark == Mark::Kept {
+        tx.execute("DELETE FROM kept_selection WHERE id=?1", [item.id])?;
+    }
+    Ok(())
+}
 
 fn write_mark(db: &Connection, item: Token, mark: Mark) -> Result<()> {
     let updated = db.execute(

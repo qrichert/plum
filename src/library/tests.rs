@@ -2554,6 +2554,134 @@ fn finish_hashing(worker: &mut Worker) {
 }
 
 #[test]
+fn delete_others_rejects_pending_matches_across_pages_and_keeps_prior_decisions() {
+    let dir = Fixture::new();
+    for index in 0..PAGE_SIZE + 5 {
+        media(&dir, &format!("{index}.jpg"), 8);
+    }
+    let next = media(&dir, "next.jpg", 3);
+    if !next.reliable {
+        return;
+    }
+    let mut worker = start_review(&dir);
+    finish_hashing(&mut worker);
+    let kept = path(&worker).to_owned();
+    decide(&mut worker, Decision::Keep);
+    decide(&mut worker, Decision::Delete);
+    decide(&mut worker, Decision::Skip);
+    let origin = worker.state.current.clone().unwrap();
+    let selected = prepare_delete_others(&mut worker);
+    assert_eq!(selected.len(), PAGE_SIZE + 2);
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(worker.state.kept, 1);
+    worker
+        .handle(Command::DeleteOthers(origin.token, selected))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.skipped, 0);
+    assert_eq!(worker.state.kept, 2);
+    assert_eq!(worker.state.rejected, PAGE_SIZE + 3);
+    assert_eq!(path(&worker), next.path);
+    let survivors = worker.catalog.saved(Decision::Keep, 0, 3).unwrap();
+    for name in [&kept, &origin.path] {
+        assert!(survivors.iter().any(|row| row.file.path == *name));
+    }
+    for index in 0..PAGE_SIZE + 5 {
+        assert_eq!(
+            fs::read(dir.0.join(format!("{index}.jpg"))).unwrap(),
+            [0; 8]
+        );
+    }
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.rejected, PAGE_SIZE + 2);
+}
+
+#[test]
+fn delete_others_ignores_unchecked_offline_and_hard_linked_matches() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    let peer = media(&dir, "main/peer.jpg", 4);
+    if !peer.reliable {
+        return;
+    }
+    let linked = media(&dir, "main/linked.jpg", 4);
+    fs::hard_link(&linked.path, dir.0.join("main/another.jpg")).unwrap();
+    let offline = media(&dir, "main/offline.jpg", 4);
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    finish_hashing(&mut worker);
+    fs::rename(&offline.path, dir.0.join("gone")).unwrap();
+    let origin = worker.state.current.as_ref().unwrap().token;
+    let selected = prepare_delete_others(&mut worker);
+    assert_eq!(selected.len(), 1);
+    worker
+        .handle(Command::DeleteOthers(origin, selected))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.rejected, 1);
+    assert_eq!(
+        worker.catalog.saved(Decision::Delete, 0, 1).unwrap()[0]
+            .file
+            .path,
+        peer.path
+    );
+}
+
+#[test]
+fn delete_others_requires_the_same_confirmation_and_all_files_to_still_match() {
+    for change_survivor in [false, true] {
+        let dir = Fixture::new();
+        if !media(&dir, "a.jpg", 4).reliable {
+            return;
+        }
+        media(&dir, "b.jpg", 4);
+        media(&dir, "c.jpg", 4);
+        let mut worker = start_review(&dir);
+        finish_hashing(&mut worker);
+        let origin = worker.state.current.clone().unwrap();
+        let stale = prepare_delete_others(&mut worker);
+        let selected = prepare_delete_others(&mut worker);
+        assert!(
+            worker
+                .handle(Command::DeleteOthers(origin.token, stale))
+                .is_err()
+        );
+        let changed = if change_survivor {
+            origin.path
+        } else {
+            worker.catalog.lookup(selected[1]).unwrap().unwrap().path
+        };
+        fs::write(changed, b"replacement").unwrap();
+        assert!(
+            worker
+                .handle(Command::DeleteOthers(origin.token, selected))
+                .is_err()
+        );
+        let counts = worker.catalog.counts().unwrap();
+        assert_eq!((counts.kept, counts.rejected), (0, 0));
+        assert!(worker.catalog.undo_target().unwrap().is_none());
+    }
+}
+
+fn prepare_delete_others(worker: &mut Worker) -> Arc<[Token]> {
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    worker.handle(Command::PrepareDeleteOthers(origin)).unwrap();
+    worker.update_snapshot().unwrap();
+    worker
+        .state
+        .copies
+        .as_ref()
+        .unwrap()
+        .prepared
+        .clone()
+        .unwrap()
+}
+
+#[test]
 fn copy_pages_have_no_gaps_and_only_visible_rows_can_be_revealed() {
     let dir = Fixture::new();
     for index in 0..PAGE_SIZE + 2 {

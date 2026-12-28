@@ -119,6 +119,22 @@ fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
 }
 
 #[test]
+fn keeping_one_copy_rolls_back_the_group_if_a_peer_has_a_new_decision() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog
+        .merge(&[observation(1), observation(2), observation(3)])
+        .unwrap();
+    let [origin, peer, stale] = [1, 2, 3].map(|id| catalog.current(id).unwrap().unwrap());
+    catalog.change(stale, Some(Decision::Keep)).unwrap();
+    let undo = catalog.undo_target().unwrap();
+    assert!(catalog.keep_one_copy(origin, &[peer, stale]).is_err());
+    assert_eq!(catalog.current(1).unwrap(), Some(origin));
+    assert_eq!(catalog.current(2).unwrap(), Some(peer));
+    assert_eq!(catalog.undo_target().unwrap(), undo);
+}
+
+#[test]
 fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_drives() {
     let dir = Fixture::new();
     let trip = dir.0.join("trip");

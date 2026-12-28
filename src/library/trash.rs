@@ -338,7 +338,7 @@ fn start_verifier(first: Verifier) -> SyncSender<Verifier> {
     send
 }
 
-fn verified_file(
+pub(super) fn verified_file(
     item: &IndexedFile,
     sources: &[scan::Source],
 ) -> std::result::Result<File, CheckFailure> {

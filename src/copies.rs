@@ -1,5 +1,7 @@
 //! Compare identical files without leaving the review.
 
+use std::sync::Arc;
+
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Key, Popup, PopupCloseBehavior, Rect, RichText, Ui,
     UiBuilder, pos2, vec2,
@@ -8,7 +10,7 @@ use eframe::egui::{
 use crate::FileAction;
 use crate::catalog::{DuplicateTotals, Token, format_size};
 use crate::external::Launcher;
-use crate::library::{Command, CopyDirection, CopyMarker, CopyRow, Snapshot};
+use crate::library::{Command, CopyDirection, CopyMarker, CopyRow, Item, Snapshot};
 use crate::review::Decision;
 use crate::scan::Status;
 
@@ -81,7 +83,7 @@ pub fn show(
         .show(|ui| {
             ui.set_width((viewport.width() - 64.0).min(440.0));
             ui.push_id((item.token.id, item.token.revision), |ui| {
-                copy_list(ui, state, item.token, opening, busy, launcher)
+                copy_list(ui, state, item, opening, busy, launcher)
             })
             .inner
         });
@@ -89,7 +91,10 @@ pub fn show(
         Some(Command::Copies(item.token, CopyDirection::First))
     } else {
         let command = response.and_then(|popup| popup.inner);
-        if matches!(command, Some(Command::ReviewCopies(_) | Command::EndCopies)) {
+        if matches!(
+            command,
+            Some(Command::ReviewCopies(_) | Command::EndCopies | Command::DeleteOthers(..))
+        ) {
             marker.request_focus();
         }
         command
@@ -116,15 +121,26 @@ pub fn show_totals(ui: &mut Ui, totals: DuplicateTotals, count: &str) {
 fn copy_list(
     ui: &mut Ui,
     state: &Snapshot,
-    origin: Token,
+    item: &Item,
     opening: bool,
     busy: bool,
     launcher: &mut Launcher,
 ) -> Option<Command> {
+    let origin = item.token;
     let page = state
         .copies
         .as_ref()
         .filter(|page| !opening && page.origin == origin);
+    if let Some(prepared) = page.and_then(|page| page.prepared.as_ref()) {
+        // A release must authorize the same preparation that received
+        // the press, even when the new batch has the same count.
+        return ui
+            .push_id(
+                ("confirm deletion of other copies", prepared.as_ptr()),
+                |ui| confirm_delete_others(ui, item, prepared, busy, state.scanning),
+            )
+            .inner;
+    }
     let mut command = None;
     let reviewable = page.is_some_and(|page| {
         page.next
@@ -134,7 +150,7 @@ fn copy_list(
                     && matches!(row.token.decision(), None | Some(Decision::Skip))
             })
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if state.copy_marker == CopyMarker::Reviewing {
             if ui
                 .add_enabled(!busy, Button::new("End copies review"))
@@ -150,6 +166,17 @@ fn copy_list(
         {
             command = Some(Command::ReviewCopies(origin));
             ui.close();
+        }
+        if page.is_some()
+            && ui
+                .add_enabled(
+                    !busy && !state.scanning && command.is_none(),
+                    Button::new("Keep this one, delete others…")
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .clicked()
+        {
+            command = Some(Command::PrepareDeleteOthers(origin));
         }
     });
 
@@ -169,7 +196,7 @@ fn copy_list(
                 (page.next, "Next page", CopyDirection::Next),
             ] {
                 if ui
-                    .add_enabled(!busy && enabled, Button::new(label))
+                    .add_enabled(!busy && command.is_none() && enabled, Button::new(label))
                     .clicked()
                 {
                     command = Some(Command::Copies(origin, direction));
@@ -195,13 +222,64 @@ fn copy_list(
                 // A late release must still refer to the displayed
                 // file revision, even if a scan updates this page.
                 ui.push_id((row.token.id, row.token.revision, &row.path), |ui| {
-                    if let Some(selected) = copy_row(ui, row, origin, busy, launcher) {
+                    if let Some(selected) =
+                        copy_row(ui, row, origin, busy || command.is_some(), launcher)
+                    {
                         command = Some(selected);
                     }
                 });
             }
         });
     command
+}
+
+fn confirm_delete_others(
+    ui: &mut Ui,
+    item: &Item,
+    prepared: &Arc<[Token]>,
+    busy: bool,
+    scanning: bool,
+) -> Option<Command> {
+    let count = prepared.len();
+    if count == 0 {
+        ui.heading("No available copies to reject");
+        ui.label("Current file");
+    } else {
+        let noun = if count == 1 { "copy" } else { "copies" };
+        ui.heading(format!("Move {count} {noun} to Rejected?"));
+        ui.label("Keep this file");
+    }
+    egui::ScrollArea::vertical()
+        .max_height((ui.ctx().content_rect().height() * 0.25).min(100.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(item.path.display().to_string()).wrap());
+        });
+    ui.add(
+        egui::Label::new(
+            "Only undecided and skipped matches in checked folders qualify. Kept files and hard links are left alone. \
+             Rejected files stay on disk until moved to Trash.",
+        )
+        .wrap(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!busy, Button::new("Cancel")).clicked() {
+            return Some(Command::Copies(item.token, CopyDirection::First));
+        }
+        if count > 0
+            && ui
+                .add_enabled(
+                    !busy && !scanning,
+                    Button::new("Keep this one, delete others"),
+                )
+                .clicked()
+        {
+            ui.close();
+            return Some(Command::DeleteOthers(item.token, Arc::clone(prepared)));
+        }
+        None
+    })
+    .inner
 }
 
 fn copy_row(
@@ -265,7 +343,7 @@ mod tests {
     use super::*;
     use crate::catalog::{Catalog, Sort};
     use crate::identity::Observation;
-    use crate::library::{CopyPage, Item, Page};
+    use crate::library::{CopyPage, Page};
     use crate::test_support::{Fixture, click_widgets};
 
     #[test]
@@ -354,6 +432,80 @@ mod tests {
         assert!(matches!(
             click_in_popup(&state, false, "End copies review"),
             Some(Command::EndCopies)
+        ));
+    }
+
+    #[test]
+    fn keeping_one_copy_checks_the_group_only_when_idle() {
+        let mut state = snapshot();
+        let origin = state.current.as_ref().unwrap().token;
+        let label = "Keep this one, delete others…";
+        assert!(matches!(
+            click_in_popup(&state, false, label),
+            Some(Command::PrepareDeleteOthers(token)) if token == origin
+        ));
+        assert!(click_in_popup(&state, true, label).is_none());
+        state.scanning = true;
+        assert!(click_in_popup(&state, false, label).is_none());
+    }
+
+    #[test]
+    fn confirming_uses_the_prepared_tokens_and_shows_the_deferred_effect() {
+        let mut state = snapshot();
+        let item = state.current.as_mut().unwrap();
+        item.path = item
+            .path
+            .parent()
+            .unwrap()
+            .join("Directory/".repeat(90))
+            .join("Original.jpg");
+        let page = state.copies.as_mut().unwrap();
+        let prepared: Arc<[Token]> = Arc::from([page.rows[1].token]);
+        page.prepared = Some(Arc::clone(&prepared));
+        let origin = state.current.as_ref().unwrap();
+        let frame = draw_open_popup(&state);
+        for label in [
+            "Move 1 copy to Rejected?",
+            "Keep this file",
+            origin.path.to_str().unwrap(),
+            "Only undecided and skipped matches in checked folders qualify. Kept files and hard links are left alone. \
+             Rejected files stay on disk until moved to Trash.",
+            "Keep this one, delete others",
+        ] {
+            assert!(frame.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == label
+            )));
+        }
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
+            click_in_popup(&state, false, "Keep this one, delete others"),
+            Some(Command::DeleteOthers(token, selection))
+                if token == origin.token && Arc::ptr_eq(&selection, &prepared)
+        ));
+        assert!(click_in_popup(&state, true, "Keep this one, delete others").is_none());
+        state.scanning = true;
+        assert!(click_in_popup(&state, false, "Keep this one, delete others").is_none());
+    }
+
+    #[test]
+    fn empty_preparation_can_only_return_to_the_comparison() {
+        let mut state = snapshot();
+        state.copies.as_mut().unwrap().prepared = Some(Arc::from([]));
+        let origin = state.current.as_ref().unwrap().token;
+        let frame = draw_open_popup(&state);
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "No available copies to reject"
+        )));
+        assert!(!frame.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Keep this one, delete others"
+        )));
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
+            click_in_popup(&state, false, "Cancel"),
+            Some(Command::Copies(token, CopyDirection::First)) if token == origin
         ));
     }
 
@@ -542,13 +694,28 @@ mod tests {
         click_widgets(vec2(430.0, 360.0), &[marker, label], |ui| {
             let viewport = preview(ui, state.current.as_ref().unwrap());
             match show(ui, viewport, state, opened && busy, &mut launcher) {
-                Some(Command::Copies(_, CopyDirection::First)) => {
+                Some(Command::Copies(_, CopyDirection::First)) if !opened => {
                     opened = true;
                     None
                 }
                 command => command,
             }
         })
+    }
+
+    fn draw_open_popup(state: &Snapshot) -> egui::FullOutput {
+        let context = egui::Context::default();
+        let size = vec2(430.0, 360.0);
+        let mut launcher = Launcher::new();
+        let mut draw = |ui: &mut Ui| {
+            let viewport = preview(ui, state.current.as_ref().unwrap());
+            assert!(show(ui, viewport, state, false, &mut launcher).is_none());
+        };
+        Popup::open_id(&context, popup_id());
+        context
+            .run_ui(input(size, vec![]), &mut draw)
+            .drop_without_applying_deltas();
+        context.run_ui(input(size, vec![]), draw)
     }
 
     fn preview(ui: &mut Ui, origin: &Item) -> Rect {
@@ -590,6 +757,7 @@ mod tests {
                 origin: origin_token,
                 previous: false,
                 next: true,
+                prepared: None,
                 totals: DuplicateTotals {
                     extra_files: 67,
                     duplicated: 37_000_000,

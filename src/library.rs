@@ -134,6 +134,7 @@ pub struct HashProgress {
 
 #[derive(Clone, Debug)]
 pub struct CopyPage {
+    pub prepared: Option<Arc<[Token]>>,
     pub totals: DuplicateTotals,
     pub origin: Token,
     pub rows: Vec<CopyRow>,
@@ -196,6 +197,8 @@ pub enum Command {
     DismissError,
     HashPause(bool),
     Copies(Token, CopyDirection),
+    PrepareDeleteOthers(Token),
+    DeleteOthers(Token, Arc<[Token]>),
     ReviewCopies(Token),
     EndCopies,
     RevealCopy {
@@ -577,6 +580,8 @@ impl Worker {
             Command::DismissError => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
+            Command::PrepareDeleteOthers(origin) => self.prepare_delete_others(origin)?,
+            Command::DeleteOthers(origin, prepared) => self.delete_others(origin, &prepared)?,
             Command::ReviewCopies(origin) => self.start_copies(origin)?,
             Command::EndCopies => self.copy_review = None,
             Command::RevealCopy {
