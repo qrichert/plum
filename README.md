@@ -4,6 +4,19 @@
 spelled like "to prune" in English, which happens to be what this app
 does.
 
+## Platform support
+
+In the library, **Delete** (`D`) marks a file as rejected and leaves it
+on disk. Open **Rejected** to inspect your selection or return files to
+review.
+
+- **macOS** — Confirm **Move to Trash** to use the system Trash.
+- **Linux** — **Move to Trash** requires `gio trash` and a drive that
+  supports it. If the move fails, Plum shows the reason in **Rejected**.
+- **Windows** — **Move to Trash** is disabled until we verify that Plum
+  prevents permanent deletion when the Recycle Bin is disabled, a file
+  is too large for it, or the file is on a removable drive.
+
 ## Installation on macOS
 
 Install [Rust](https://rustup.rs/) and the Xcode Command Line Tools
