@@ -14,8 +14,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, DuplicateTotals, HashSpeed, LibraryProgress, Result, ReviewFilters, Saved, Selection,
-    Sort, Token, Totals, Warnings,
+    Catalog, CopyAction, DuplicateTotals, HashSpeed, LibraryProgress, Result, ReviewFilters, Saved,
+    Selection, Sort, Token, Totals, Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -153,9 +153,16 @@ impl HashProgress {
     }
 }
 
+#[derive(Debug)]
+pub struct PreparedCopies {
+    pub action: CopyAction,
+    pub peers: Vec<Token>,
+    pub unchanged: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct CopyPage {
-    pub prepared: Option<Arc<[Token]>>,
+    pub prepared: Option<Arc<PreparedCopies>>,
     pub totals: DuplicateTotals,
     pub origin: Token,
     pub rows: Vec<CopyRow>,
@@ -220,8 +227,8 @@ pub enum Command {
     HashPause(bool),
     HashSpeed(HashSpeed),
     Copies(Token, CopyDirection),
-    PrepareDeleteOthers(Token),
-    DeleteOthers(Token, Arc<[Token]>),
+    PrepareCopies(Token, CopyAction),
+    ConfirmCopies(Token, Arc<PreparedCopies>),
     ReviewCopies(Token),
     EndCopies,
     RevealCopy {
@@ -606,8 +613,8 @@ impl Worker {
             Command::HashPause(paused) => self.pause_hashing(paused)?,
             Command::HashSpeed(speed) => self.set_hash_speed(speed)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
-            Command::PrepareDeleteOthers(origin) => self.prepare_delete_others(origin)?,
-            Command::DeleteOthers(origin, prepared) => self.delete_others(origin, &prepared)?,
+            Command::PrepareCopies(origin, action) => self.prepare_copies(origin, action)?,
+            Command::ConfirmCopies(origin, prepared) => self.confirm_copies(origin, &prepared)?,
             Command::ReviewCopies(origin) => self.start_copies(origin)?,
             Command::EndCopies => self.copy_review = None,
             Command::RevealCopy {

@@ -128,7 +128,13 @@ fn keeping_one_copy_rolls_back_the_group_if_a_peer_has_a_new_decision() {
     let [origin, peer, stale] = [1, 2, 3].map(|id| catalog.current(id).unwrap().unwrap());
     catalog.change(stale, Some(Decision::Keep)).unwrap();
     let undo = catalog.undo_target().unwrap();
-    assert!(catalog.keep_one_copy(origin, &[peer, stale]).is_err());
+    for action in [CopyAction::KeepCurrent, CopyAction::DeleteAll] {
+        assert!(
+            catalog
+                .decide_copies(action, origin, &[peer, stale])
+                .is_err()
+        );
+    }
     assert_eq!(catalog.current(1).unwrap(), Some(origin));
     assert_eq!(catalog.current(2).unwrap(), Some(peer));
     assert_eq!(catalog.undo_target().unwrap(), undo);

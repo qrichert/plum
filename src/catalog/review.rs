@@ -9,6 +9,12 @@ use crate::identity::{Observation, encode};
 use crate::review::Decision;
 use crate::scan::{self, MediaKind, Source};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyAction {
+    KeepCurrent,
+    DeleteAll,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {
     #[default]
@@ -731,12 +737,23 @@ impl Catalog {
         self.change(item, None)
     }
 
-    /// Keep a verified survivor and reject the confirmed peers in a
-    /// single transaction. Undo restores one decision at a time.
-    pub fn keep_one_copy(&mut self, origin: Token, peers: &[Token]) -> Result<()> {
+    /// Mark the confirmed group atomically. Undo restores one
+    /// decision at a time.
+    pub fn decide_copies(
+        &mut self,
+        action: CopyAction,
+        origin: Token,
+        peers: &[Token],
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
-        record_change(&tx, origin, Some(Decision::Keep))?;
-        for &peer in peers {
+        let current = match action {
+            CopyAction::KeepCurrent => {
+                record_change(&tx, origin, Some(Decision::Keep))?;
+                None
+            }
+            CopyAction::DeleteAll => Some(origin),
+        };
+        for peer in current.into_iter().chain(peers.iter().copied()) {
             if !matches!(peer.mark, Mark::Fresh | Mark::Skipped(_)) {
                 return Err("A copy already has a final decision.".into());
             }

@@ -3215,12 +3215,12 @@ fn delete_others_rejects_pending_matches_across_pages_and_keeps_prior_decisions(
     decide(&mut worker, Decision::Delete);
     decide(&mut worker, Decision::Skip);
     let origin = worker.state.current.clone().unwrap();
-    let selected = prepare_delete_others(&mut worker);
-    assert_eq!(selected.len(), PAGE_SIZE + 2);
+    let selected = prepare_copies(&mut worker, CopyAction::KeepCurrent);
+    assert_eq!(selected.peers.len(), PAGE_SIZE + 2);
     assert_eq!(worker.state.rejected, 1);
     assert_eq!(worker.state.kept, 1);
     worker
-        .handle(Command::DeleteOthers(origin.token, selected))
+        .handle(Command::ConfirmCopies(origin.token, selected))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.skipped, 0);
@@ -3258,10 +3258,10 @@ fn delete_others_ignores_unchecked_offline_and_hard_linked_matches() {
     finish_hashing(&mut worker);
     fs::rename(&offline.path, dir.0.join("gone")).unwrap();
     let origin = worker.state.current.as_ref().unwrap().token;
-    let selected = prepare_delete_others(&mut worker);
-    assert_eq!(selected.len(), 1);
+    let selected = prepare_copies(&mut worker, CopyAction::KeepCurrent);
+    assert_eq!(selected.peers.len(), 1);
     worker
-        .handle(Command::DeleteOthers(origin, selected))
+        .handle(Command::ConfirmCopies(origin, selected))
         .unwrap();
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.rejected, 1);
@@ -3274,8 +3274,111 @@ fn delete_others_ignores_unchecked_offline_and_hard_linked_matches() {
 }
 
 #[test]
-fn delete_others_requires_the_same_confirmation_and_all_files_to_still_match() {
-    for change_survivor in [false, true] {
+fn delete_all_marks_the_current_file_and_skipped_peers_but_preserves_protected_copies() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    let kept = media(&dir, "main/a-kept.jpg", 4);
+    let skipped = media(&dir, "main/b-skipped.jpg", 4);
+    let current = media(&dir, "main/c-current.jpg", 4);
+    if !current.reliable {
+        return;
+    }
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    worker.handle(Command::Refresh).unwrap();
+    finish(&mut worker);
+    finish_hashing(&mut worker);
+    act(&mut worker, Action::First);
+    assert_eq!(path(&worker), kept.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), skipped.path);
+    decide(&mut worker, Decision::Skip);
+    assert_eq!(path(&worker), current.path);
+
+    let origin = worker.state.current.as_ref().unwrap().token;
+    let prepared = prepare_copies(&mut worker, CopyAction::DeleteAll);
+    assert_eq!(prepared.action, CopyAction::DeleteAll);
+    assert_eq!(prepared.peers.len(), 2);
+    assert!(
+        prepared
+            .peers
+            .iter()
+            .any(|token| token.decision() == Some(Decision::Skip))
+    );
+    assert_eq!(prepared.unchanged, 2);
+    worker
+        .handle(Command::ConfirmCopies(origin, prepared))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    assert_eq!(worker.state.kept, 1);
+    assert_eq!(worker.state.skipped, 0);
+    assert_eq!(worker.state.rejected, 3);
+    assert_eq!(path(&worker), dir.0.join("main/next.jpg"));
+    let rejected = worker.catalog.saved(Decision::Delete, 0, 3).unwrap();
+    assert!(rejected.iter().any(|row| row.file.path == current.path));
+    assert!(rejected.iter().any(|row| row.file.path == skipped.path));
+    for row in rejected {
+        assert_eq!(fs::read(row.file.path).unwrap(), [0; 4]);
+    }
+    act(&mut worker, Action::Undo);
+    assert_eq!(worker.state.rejected, 2);
+}
+
+#[test]
+fn delete_all_can_mark_the_current_file_when_every_peer_is_protected() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    if !Observation::read(path(&worker)).unwrap().reliable {
+        return;
+    }
+    finish_hashing(&mut worker);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    let prepared = prepare_copies(&mut worker, CopyAction::DeleteAll);
+    assert_eq!(prepared.peers, []);
+    assert_eq!(prepared.unchanged, 1);
+    worker
+        .handle(Command::ConfirmCopies(origin, prepared))
+        .unwrap();
+    worker.update_snapshot().unwrap();
+    let rejected = worker.catalog.saved(Decision::Delete, 0, 2).unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].token.id, origin.id);
+}
+
+#[test]
+fn delete_all_refuses_a_hard_link_as_the_current_file() {
+    let dir = Fixture::new();
+    let linked = media(&dir, "a-linked.jpg", 4);
+    if !linked.reliable {
+        return;
+    }
+    fs::hard_link(&linked.path, dir.0.join("b-link.jpg")).unwrap();
+    media(&dir, "c-independent.jpg", 4);
+    let mut worker = start_review(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    act(&mut worker, Action::First);
+    finish_hashing(&mut worker);
+    assert_eq!(path(&worker), linked.path);
+    let origin = worker.state.current.as_ref().unwrap().token;
+    worker
+        .handle(Command::Copies(origin, CopyDirection::First))
+        .unwrap();
+    assert!(
+        worker
+            .handle(Command::PrepareCopies(origin, CopyAction::DeleteAll))
+            .is_err()
+    );
+    assert!(worker.state.copies.as_ref().unwrap().prepared.is_none());
+    assert_eq!(worker.state.rejected, 0);
+}
+
+#[test]
+fn copy_actions_require_the_same_confirmation_and_all_files_to_still_match() {
+    for (action, change_current) in [
+        (CopyAction::KeepCurrent, false),
+        (CopyAction::KeepCurrent, true),
+        (CopyAction::DeleteAll, false),
+        (CopyAction::DeleteAll, true),
+    ] {
         let dir = Fixture::new();
         if !media(&dir, "a.jpg", 4).reliable {
             return;
@@ -3285,22 +3388,27 @@ fn delete_others_requires_the_same_confirmation_and_all_files_to_still_match() {
         let mut worker = start_review(&dir);
         finish_hashing(&mut worker);
         let origin = worker.state.current.clone().unwrap();
-        let stale = prepare_delete_others(&mut worker);
-        let selected = prepare_delete_others(&mut worker);
+        let stale = prepare_copies(&mut worker, action);
+        let selected = prepare_copies(&mut worker, action);
         assert!(
             worker
-                .handle(Command::DeleteOthers(origin.token, stale))
+                .handle(Command::ConfirmCopies(origin.token, stale))
                 .is_err()
         );
-        let changed = if change_survivor {
+        let changed = if change_current {
             origin.path
         } else {
-            worker.catalog.lookup(selected[1]).unwrap().unwrap().path
+            worker
+                .catalog
+                .lookup(selected.peers[1])
+                .unwrap()
+                .unwrap()
+                .path
         };
         fs::write(changed, b"replacement").unwrap();
         assert!(
             worker
-                .handle(Command::DeleteOthers(origin.token, selected))
+                .handle(Command::ConfirmCopies(origin.token, selected))
                 .is_err()
         );
         let counts = worker.catalog.counts().unwrap();
@@ -3309,12 +3417,14 @@ fn delete_others_requires_the_same_confirmation_and_all_files_to_still_match() {
     }
 }
 
-fn prepare_delete_others(worker: &mut Worker) -> Arc<[Token]> {
+fn prepare_copies(worker: &mut Worker, action: CopyAction) -> Arc<PreparedCopies> {
     let origin = worker.state.current.as_ref().unwrap().token;
     worker
         .handle(Command::Copies(origin, CopyDirection::First))
         .unwrap();
-    worker.handle(Command::PrepareDeleteOthers(origin)).unwrap();
+    worker
+        .handle(Command::PrepareCopies(origin, action))
+        .unwrap();
     worker.update_snapshot().unwrap();
     worker
         .state

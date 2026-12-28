@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, VisitKind, Worker};
+use super::{
+    CopyAction, CopyDirection, CopyMarker, CopyPage, CopyRow, PAGE_SIZE, Page, PreparedCopies,
+    VisitKind, Worker,
+};
 use crate::catalog::{CopyGroup, IndexedFile, Result, Token};
 use crate::identity::Observation;
 use crate::review::Decision;
@@ -123,7 +126,7 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn prepare_delete_others(&mut self, origin: Token) -> Result<()> {
+    pub(super) fn prepare_copies(&mut self, origin: Token, action: CopyAction) -> Result<()> {
         let group = self.visible_group(origin)?;
         if self.scan.is_some()
             || self
@@ -132,11 +135,15 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|page| page.origin != origin)
         {
-            return Err("Open Copies after scanning to choose the file to keep.".into());
+            return Err("Open Copies after scanning to choose files.".into());
         }
         let sources = self.catalog.sources()?;
-        self.verify_survivor(origin, &sources)?;
-        let mut prepared = Vec::new();
+        self.verify_current_copy(origin, action, &sources)?;
+        let mut prepared = PreparedCopies {
+            action,
+            peers: Vec::new(),
+            unchanged: 0,
+        };
         let mut after = 0;
         // PERF: A group can span many pages. Retain only the exact
         // decision tokens for confirmation, never all file paths.
@@ -150,7 +157,9 @@ impl Worker {
             for item in peers {
                 after = item.token.id;
                 if self.can_reject_copy(&item, &sources)? {
-                    prepared.push(item.token);
+                    prepared.peers.push(item.token);
+                } else {
+                    prepared.unchanged += 1;
                 }
             }
         }
@@ -160,13 +169,17 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn delete_others(&mut self, origin: Token, prepared: &Arc<[Token]>) -> Result<()> {
+    pub(super) fn confirm_copies(
+        &mut self,
+        origin: Token,
+        prepared: &Arc<PreparedCopies>,
+    ) -> Result<()> {
         let group = self.visible_group(origin)?;
         let changed = "The copies changed. Reopen Copies to check them again.";
         // Compare the actual selection behind the displayed count.
         // New matches may have appeared since the popup opened.
         if self.scan.is_some()
-            || prepared.is_empty()
+            || (prepared.action == CopyAction::KeepCurrent && prepared.peers.is_empty())
             || !self.state.copies.as_ref().is_some_and(|page| {
                 page.origin == origin
                     && page
@@ -178,7 +191,7 @@ impl Worker {
             return Err(changed.into());
         }
         let sources = self.catalog.sources()?;
-        for token in prepared.iter() {
+        for token in &prepared.peers {
             let item = self
                 .catalog
                 .peers(group, token.id - 1, token.id, 1, false)?
@@ -188,8 +201,9 @@ impl Worker {
                 return Err(changed.into());
             }
         }
-        self.verify_survivor(origin, &sources)?;
-        self.catalog.keep_one_copy(origin, prepared)?;
+        self.verify_current_copy(origin, prepared.action, &sources)?;
+        self.catalog
+            .decide_copies(prepared.action, origin, &prepared.peers)?;
         self.state.copies = None;
         self.state.current = None;
         self.copy_review = None;
@@ -204,18 +218,29 @@ impl Worker {
             && super::trash::verified_file(item, sources).is_ok())
     }
 
-    fn verify_survivor(&self, origin: Token, sources: &[Source]) -> Result<()> {
+    fn verify_current_copy(
+        &self,
+        origin: Token,
+        action: CopyAction,
+        sources: &[Source],
+    ) -> Result<()> {
+        let file = self
+            .catalog
+            .lookup(origin)?
+            .ok_or("The current file changed.")?;
+        let item = IndexedFile {
+            token: origin,
+            file,
+        };
+        if action == CopyAction::DeleteAll {
+            if self.can_reject_copy(&item, sources)? {
+                return Ok(());
+            }
+            return Err("The current file is protected. Only undecided or skipped files with a verified identity and one link can be deleted together.".into());
+        }
         if self.catalog.in_selection(origin.id)?
-            && let Some(file) = self.catalog.lookup(origin)?
-            && file.reliable
-            && super::trash::verified_file(
-                &IndexedFile {
-                    token: origin,
-                    file,
-                },
-                sources,
-            )
-            .is_ok()
+            && item.file.reliable
+            && super::trash::verified_file(&item, sources).is_ok()
         {
             return Ok(());
         }
