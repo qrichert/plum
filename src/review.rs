@@ -91,6 +91,26 @@ impl Review {
         true
     }
 
+    pub fn jump_first(&mut self) -> bool {
+        let first = if self.remaining() > 0 {
+            self.order
+                .iter()
+                .position(|&i| self.files[i].decision.is_none())
+        } else {
+            self.skipped
+                .first()
+                .and_then(|first| self.order.iter().position(|i| i == first))
+        };
+        let Some(position) = first else {
+            return false;
+        };
+        if position == self.cursor {
+            return false;
+        }
+        self.move_to(position);
+        true
+    }
+
     /// Jump within the pass without changing decisions or skip order.
     pub fn jump_random(&mut self) -> bool {
         let target = (self.remaining() == 0).then_some(Decision::Skip);
@@ -240,6 +260,25 @@ mod tests {
     use std::path::Path;
 
     use super::{Decision, Review};
+
+    #[test]
+    fn first_skips_decided_paths_then_follows_skip_order() {
+        let mut review = Review::new(vec!["a.jpg".into(), "b.mp4".into(), "c.png".into()]);
+        review.decide(Decision::Keep);
+        review.jump_random();
+        assert_eq!(review.current_index(), Some(2));
+        assert!(review.jump_first());
+        assert_eq!(review.current_index(), Some(1));
+        assert!(!review.jump_first());
+        review.next();
+        review.decide(Decision::Skip);
+        review.decide(Decision::Skip);
+        assert!(review.jump_first());
+        assert_eq!(review.current_index(), Some(2));
+        assert_eq!(review.skipped(), 2);
+        review.undo();
+        assert_eq!(review.current_index(), Some(1));
+    }
 
     #[test]
     fn random_waits_for_the_last_undecided_file_before_visiting_skips() {

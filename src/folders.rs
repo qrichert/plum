@@ -178,13 +178,19 @@ fn navigation(
             if let Some(filters) = filters::show(ui, state.filters, busy) {
                 *command = Some(Command::Filter(filters));
             }
-            // Show the shortcut alone when the full label would
-            // push scan progress onto a third row.
-            let compact = ui.available_size_before_wrap().x < 195.0;
+            let compact = ui.available_size_before_wrap().x < 240.0;
             let target = state.current.as_ref().map(|item| item.token);
+            let pending = state.remaining > 0 || state.skipped > 0;
+            if ui
+                .add_enabled(!busy && pending, Button::new("First"))
+                .on_hover_text("Jump to the first pending file (Home)")
+                .clicked()
+            {
+                *command = Some(Command::Review(crate::Action::First, target));
+            }
             if ui
                 .add_enabled(
-                    !busy && (state.remaining > 0 || state.skipped > 0),
+                    !busy && pending,
                     Button::new(if compact { "R" } else { "Random" }),
                 )
                 .accessible_name("Random")
@@ -198,22 +204,31 @@ fn navigation(
         }
         if state.scanning || state.found > 0 || state.problems > 0 {
             let prefix = if state.scanning { "Scanning… " } else { "" };
-            let status = RichText::new(format!(
+            let full = format!(
                 "{prefix}{} found · {} unreadable",
                 state.found, state.problems
-            ))
-            .size(12.0)
-            .color(if state.problems > 0 {
+            );
+            let room = ui.available_size_before_wrap().x;
+            // Keep both counts visible in two lines when First and
+            // Random leave too little room for the scanning label.
+            let text = if state.page == Page::Review && room < 130.0 {
+                let suffix = if state.scanning { "…" } else { "" };
+                format!(
+                    "{} found{suffix}\n{} unreadable",
+                    state.found, state.problems
+                )
+            } else {
+                full.clone()
+            };
+            let status = RichText::new(text).size(12.0).color(if state.problems > 0 {
                 WARNING
             } else {
                 SECONDARY
             });
-            // Wrap beside the filters if there is room for a count
-            // and its label. A third row would crowd the preview.
-            if state.page == Page::Review && ui.available_size_before_wrap().x >= 130.0 {
-                ui.horizontal(|ui| ui.add(egui::Label::new(status).wrap()));
+            if state.page == Page::Review && room >= 90.0 {
+                ui.horizontal(|ui| ui.add(egui::Label::new(status).wrap()).on_hover_text(full));
             } else {
-                ui.label(status);
+                ui.label(status).on_hover_text(full);
             }
         }
         refresh
@@ -822,6 +837,22 @@ mod tests {
             click(&state, false, "Review"),
             Some(Command::Show(Page::Review))
         ));
+    }
+
+    #[test]
+    fn first_is_available_in_narrow_reviews_with_pending_work() {
+        let mut state = Snapshot {
+            page: Page::Review,
+            remaining: 3,
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            click(&state, false, "First"),
+            Some(Command::Review(crate::Action::First, None))
+        ));
+        assert!(click(&state, true, "First").is_none());
+        state.remaining = 0;
+        assert!(click(&state, false, "First").is_none());
     }
 
     #[test]

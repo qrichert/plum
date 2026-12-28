@@ -163,6 +163,7 @@ impl Session {
             Self::Files(review) => match action {
                 Action::Decide(decision) => review.decide(decision),
                 Action::Next => review.next(),
+                Action::First => review.jump_first(),
                 Action::Random => review.jump_random(),
                 Action::Previous => review.previous(),
                 Action::Undo => review.undo(),
@@ -185,6 +186,7 @@ fn library_preview(state: &library::Snapshot) -> Option<(PreviewId, &Path)> {
 enum Action {
     Decide(Decision),
     Next,
+    First,
     Random,
     Previous,
     Undo,
@@ -757,6 +759,7 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
         Key::S => Action::Decide(Decision::Skip),
         Key::N if modifiers.shift => Action::Previous,
         Key::N => Action::Next,
+        Key::Home if !modifiers.shift => Action::First,
         Key::R if !modifiers.shift => Action::Random,
         Key::U => Action::Undo,
         Key::F => Action::Fullscreen(!fullscreen),
@@ -960,6 +963,17 @@ mod tests {
             Some(())
         });
         assert!(open.is_some());
+    }
+
+    #[test]
+    fn home_only_jumps_during_an_active_review() {
+        let home = [press(Key::Home, Modifiers::NONE)];
+        assert!(matches!(
+            keyboard_action(&home, false, false),
+            Some(Action::First)
+        ));
+        assert!(keyboard_action(&home, false, true).is_none());
+        assert!(shortcut(&press(Key::Home, Modifiers::COMMAND), false).is_none());
     }
 
     #[test]

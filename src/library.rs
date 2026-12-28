@@ -894,14 +894,25 @@ impl Worker {
                 self.browse(true)?;
             }
             Action::Previous => self.browse(false)?,
-            Action::Random => self.jump(current)?,
+            Action::First => self.jump(current, false)?,
+            Action::Random => self.jump(current, true)?,
             _ => {}
         }
         Ok(())
     }
 
-    fn jump(&mut self, current: Option<Token>) -> Result<()> {
-        while let Some(next) = self.catalog.random_candidate(current, self.pass)? {
+    fn jump(&mut self, current: Option<Token>, random: bool) -> Result<()> {
+        while let Some(next) = if random {
+            self.catalog.random_candidate(current, self.pass)?
+        } else {
+            // First can revisit a pending file bypassed with Next.
+            // Only fall back to skips once no fresh files remain.
+            self.catalog.next_candidate(
+                self.state.sort,
+                Some(self.pass.unwrap_or(i64::MAX)),
+                false,
+            )?
+        } {
             let Some(file) = self.catalog.verify(next)? else {
                 self.withdraw_offline_sources()?;
                 continue;

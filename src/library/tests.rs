@@ -1158,6 +1158,49 @@ fn queue_position_tracks_an_active_skipped_pass_without_readmitting_reskips() {
 }
 
 #[test]
+fn first_after_random_follows_the_filtered_sort_and_preserves_undo() {
+    let dir = Fixture::new();
+    media(&dir, "0.mov", 1);
+    media(&dir, "a.jpg", 4);
+    let first = media(&dir, "b.jpg", 3);
+    let second = media(&dir, "c.jpg", 2);
+    let mut worker = start_review(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    filter(
+        &mut worker,
+        ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap(),
+    );
+    decide(&mut worker, Decision::Keep);
+    let undo = worker.state.undo;
+    assert_eq!(path(&worker), first.path);
+    act(&mut worker, Action::Random);
+    assert_eq!(path(&worker), second.path);
+    act(&mut worker, Action::First);
+    assert_eq!(path(&worker), first.path);
+    assert_eq!(worker.state.queue_position, Some(1));
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.state.undo, undo);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), second.path);
+}
+
+#[test]
+fn first_uses_skip_order_and_respects_the_current_pass_cutoff() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let second = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::First);
+    assert_eq!(path(&worker), first);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::First);
+    assert_eq!(path(&worker), second);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
 fn random_jump_preserves_the_filtered_queue_and_its_neighbors() {
     let dir = Fixture::new();
     media(&dir, "hidden.mov", 1);
