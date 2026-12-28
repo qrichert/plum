@@ -27,7 +27,7 @@ pub fn show(
     let bounds = panel.bounds(viewport);
     let settings = player.transport();
     let paused = settings.paused;
-    if !panel.visible(ui, bounds, paused) {
+    if !panel.visible(ui, viewport, bounds, paused) {
         return None;
     }
     let bounds = panel.interact(ui, viewport, bounds);
@@ -118,7 +118,7 @@ impl Panel {
         Rect::from_min_size(viewport.min + offset, size)
     }
 
-    fn visible(&mut self, ui: &Ui, bounds: Rect, paused: bool) -> bool {
+    fn visible(&mut self, ui: &Ui, viewport: Rect, bounds: Rect, paused: bool) -> bool {
         let (now, active) = ui.input(|input| {
             let active = input.pointer.is_decidedly_dragging()
                 || input
@@ -135,7 +135,11 @@ impl Panel {
             self.last_interaction = now;
         }
         // Hide the panel after two seconds of uninterrupted playback.
-        now - self.last_interaction <= 2.0
+        let visible = now - self.last_interaction <= 2.0;
+        if !visible && ui.rect_contains_pointer(viewport) && !egui::Popup::is_any_open(ui.ctx()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        }
+        visible
     }
 
     fn interact(&mut self, ui: &mut Ui, viewport: Rect, bounds: Rect) -> Rect {
@@ -413,6 +417,39 @@ fn clock(seconds: f64) -> String {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn only_idle_playback_over_the_video_hides_the_cursor() {
+        let context = egui::Context::default();
+        let mut panel = Panel::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+        let bounds = panel.bounds(viewport);
+        let mut hidden = |time, pointer: Option<Pos2>, paused| {
+            let input = RawInput {
+                time: Some(time),
+                events: pointer.into_iter().map(Event::PointerMoved).collect(),
+                ..RawInput::default()
+            };
+            let output = context.run_ui(input, |ui| {
+                panel.visible(ui, viewport, bounds, paused);
+            });
+            let hidden = output.platform_output.cursor_icon == egui::CursorIcon::None;
+            output.drop_without_applying_deltas();
+            hidden
+        };
+        assert!(!hidden(1.0, Some(viewport.center()), false));
+        assert!(!hidden(2.9, None, false));
+        assert!(hidden(3.1, None, false));
+        assert!(!hidden(3.2, Some(pos2(150.0, 125.0)), false));
+        assert!(hidden(5.3, None, false));
+        egui::Popup::open_id(&context, egui::Id::unique("file"));
+        assert!(!hidden(5.4, None, false));
+        egui::Popup::close_all(&context);
+        assert!(hidden(5.5, None, false));
+        assert!(!hidden(5.6, None, true));
+        assert!(!hidden(6.0, Some(pos2(300.0, 510.0)), false));
+        assert!(!hidden(9.0, None, false));
+    }
 
     #[test]
     fn the_blurred_video_stays_inside_the_moved_panel() {
