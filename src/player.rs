@@ -96,6 +96,8 @@ pub enum State {
 pub enum Playback {
     Toggle,
     Mute,
+    NextFrame,
+    PreviousFrame,
     Seek(i32),
     Jump(f64),
     Preview(f64),
@@ -109,13 +111,17 @@ impl<'a> Player<'a> {
             .get_proc_address
             .clone()
             .ok_or("OpenGL is unavailable")?;
-        let renderer = mpv.create_render_context([
+        let mut renderer = mpv.create_render_context([
             RenderParam::ApiType(RenderParamApiType::OpenGl),
             RenderParam::InitParams(OpenGLInitParams {
                 get_proc_address: resolve_symbol,
                 ctx: resolve,
             }),
         ])?;
+        // A stepped frame may arrive after the paused UI stops
+        // polling. Let the renderer wake it when the frame is ready.
+        let context = creation.egui_ctx.clone();
+        renderer.set_update_callback(move || context.request_repaint());
         Ok(Self {
             mpv,
             renderer,
@@ -176,6 +182,8 @@ impl<'a> Player<'a> {
         match action {
             Playback::Toggle => self.mpv.command("cycle", &["pause"]),
             Playback::Mute => self.mpv.command("cycle", &["mute"]),
+            Playback::NextFrame => self.seeks.step_frame(self.mpv, false),
+            Playback::PreviousFrame => self.seeks.step_frame(self.mpv, true),
             Playback::Speed(rate) => self.mpv.set_property("speed", rate),
             Playback::Volume(volume) => {
                 self.mpv.set_property("volume", volume)?;
@@ -334,6 +342,14 @@ impl<'a> Player<'a> {
     }
 }
 
+impl Drop for Player<'_> {
+    fn drop(&mut self) {
+        // `libmpv2` drops the callback before freeing the renderer.
+        // Detach its captured context while both are still alive.
+        self.renderer.set_update_callback(|| {});
+    }
+}
+
 impl Playheads {
     fn switch(&mut self, next: Option<PreviewId>, outgoing: Option<f64>) -> Option<f64> {
         if let (Some(id), Some(seconds)) = (self.current, outgoing)
@@ -370,6 +386,18 @@ impl Seeks {
             Some(Seek::Exact(seconds)) => Some(seconds),
             None => reported,
         }
+    }
+
+    fn step_frame(&mut self, mpv: &Mpv, backward: bool) -> libmpv2::Result<()> {
+        mpv.set_property("pause", true)?;
+        // A queued scrub must not overwrite the newly stepped frame.
+        *self = Self::Idle;
+        let command = if backward {
+            "frame-back-step"
+        } else {
+            "frame-step"
+        };
+        mpv.command(command, &[])
     }
 
     fn request(&mut self, seek: Seek) -> Option<Seek> {
@@ -688,14 +716,7 @@ mod tests {
     #[test]
     fn a_saved_start_applies_to_one_video_only_and_always_loads_paused() {
         let dir = Fixture::new();
-        let file = dir.0.join("video.y4m");
-        // Two seconds of uncompressed frames need no external encoder.
-        let mut video = b"YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n".to_vec();
-        for frame in 0..20 {
-            video.extend_from_slice(b"FRAME\n");
-            video.extend_from_slice(&[frame; 384]);
-        }
-        std::fs::write(&file, video).unwrap();
+        let file = test_video(&dir);
         let mpv = engine().unwrap();
         mpv.set_property("vo", "null").unwrap();
         for (start, expected) in [(Some(1.2), 1.2), (None, 0.0), (Some(1.999), 1.9)] {
@@ -710,6 +731,51 @@ mod tests {
             let actual = mpv.get_property::<f64>("time-pos").unwrap();
             assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
         }
+    }
+
+    #[test]
+    fn frame_steps_pause_and_move_one_frame_in_each_direction() {
+        let dir = Fixture::new();
+        let file = test_video(&dir);
+        let mpv = engine().unwrap();
+        mpv.set_property("vo", "null").unwrap();
+        let mut state = State::open(&mpv, Some(&file), Some(1.0)).unwrap();
+        while state.loading() {
+            let event = mpv.wait_event(5.0).expect("Timed out waiting for a frame");
+            state.receive(&mpv, event).unwrap();
+        }
+        assert!(matches!(state, State::Video));
+        let mut seeks = Seeks::default();
+        for (backward, expected) in [(false, 1.1), (true, 1.0)] {
+            seeks.step_frame(&mpv, backward).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let position = mpv.get_property::<f64>("time-pos").unwrap();
+                if (position - expected).abs() < 0.001 && state.playing(&mpv) == Some(false) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{position} != {expected}"
+                );
+                let _ = mpv.wait_event(0.01);
+            }
+        }
+        mpv.set_property("pause", false).unwrap();
+        seeks.step_frame(&mpv, true).unwrap();
+        assert_eq!(state.playing(&mpv), Some(false));
+    }
+
+    fn test_video(dir: &Fixture) -> std::path::PathBuf {
+        let file = dir.0.join("video.y4m");
+        // Two seconds of uncompressed frames need no external encoder.
+        let mut video = b"YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..20 {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend_from_slice(&[frame; 384]);
+        }
+        std::fs::write(&file, video).unwrap();
+        file
     }
 
     #[test]

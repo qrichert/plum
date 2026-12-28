@@ -778,6 +778,8 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
         Key::F => Action::Fullscreen(!fullscreen),
         Key::Escape => Action::Fullscreen(false),
         Key::M => Action::Playback(Playback::Mute),
+        Key::E if modifiers.shift => Action::Playback(Playback::PreviousFrame),
+        Key::E => Action::Playback(Playback::NextFrame),
         Key::Space => Action::Playback(Playback::Toggle),
         Key::ArrowLeft => Action::Playback(Playback::Seek(-step)),
         Key::ArrowRight => Action::Playback(Playback::Seek(step)),
@@ -1065,6 +1067,22 @@ mod tests {
             *repeat = true;
         }
         assert!(shortcut(&event, false).is_none());
+    }
+
+    #[test]
+    fn frame_steps_respect_direction_and_playback_guards() {
+        for (modifiers, expected) in [
+            (Modifiers::NONE, Playback::NextFrame),
+            (Modifiers::SHIFT, Playback::PreviousFrame),
+        ] {
+            let events = [press(Key::E, modifiers)];
+            assert!(matches!(
+                keyboard_action(&events, false, false),
+                Some(Action::Playback(command)) if command == expected
+            ));
+            assert!(keyboard_action(&events, false, true).is_none());
+        }
+        assert!(shortcut(&press(Key::E, Modifiers::COMMAND), false).is_none());
     }
 
     #[test]
