@@ -3,7 +3,7 @@ use eframe::egui::{
     TextWrapMode, Ui, UiBuilder, vec2,
 };
 
-use crate::catalog::{Saved, Sort};
+use crate::catalog::{HashSpeed, Saved, Sort};
 use crate::desktop::{BORDER, CANVAS, SECONDARY, SURFACE};
 use crate::external::Launcher;
 use crate::library::{Command, Inspection, PAGE_SIZE, Page, SavedAction, Snapshot};
@@ -359,18 +359,25 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                for (fast, label) in [(false, "Background"), (true, "Fast")] {
-                    let selected = fast == state.hashing.fast;
+                for (speed, label) in [
+                    (HashSpeed::Background, "Background"),
+                    (HashSpeed::Fast, "Fast"),
+                    (HashSpeed::Maximum, "Maximum"),
+                ] {
+                    let selected = speed == progress.speed;
                     if ui
                         .add_enabled(!busy, Button::new(label).selected(selected))
                         .clicked()
                         && !selected
                     {
-                        *command = Some(Command::FastHashing(fast));
+                        *command = Some(Command::HashSpeed(speed));
                     }
                 }
-                let rate = if state.hashing.fast { 80 } else { 16 };
-                ui.label(RichText::new(format!("Up to {rate} MiB/s")).color(SECONDARY));
+                let rate = match progress.speed.limit_mib() {
+                    Some(rate) => format!("Up to {rate} MiB/s"),
+                    None => "Uncapped".to_owned(),
+                };
+                ui.label(RichText::new(rate).color(SECONDARY));
             });
             let status = if progress.paused {
                 "Paused · "
@@ -1230,21 +1237,29 @@ mod tests {
     }
 
     #[test]
-    fn folders_show_large_hash_progress_and_offer_both_speeds() {
+    fn folders_show_large_hash_progress_and_offer_all_speeds() {
         let mut state = Snapshot::default();
         assert!(matches!(
             click(&state, false, "Fast"),
-            Some(Command::FastHashing(true))
+            Some(Command::HashSpeed(HashSpeed::Fast))
         ));
-        state.hashing.fast = true;
+        state.hashing.speed = HashSpeed::Fast;
         state.hashing.file_bytes = Some((51_000_000, 2_000_000_000));
         let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
         assert!(has_text(&frame, "Current file · 51.0 MB of 2.0 GB"));
         assert!(has_text(&frame, "Up to 80 MiB/s"));
         frame.drop_without_applying_deltas();
         assert!(matches!(
+            click(&state, false, "Maximum"),
+            Some(Command::HashSpeed(HashSpeed::Maximum))
+        ));
+        state.hashing.speed = HashSpeed::Maximum;
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        assert!(has_text(&frame, "Uncapped"));
+        frame.drop_without_applying_deltas();
+        assert!(matches!(
             click(&state, false, "Background"),
-            Some(Command::FastHashing(false))
+            Some(Command::HashSpeed(HashSpeed::Background))
         ));
     }
 

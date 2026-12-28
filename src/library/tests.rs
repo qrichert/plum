@@ -2882,7 +2882,7 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
         .set_len(size)
         .unwrap();
     let mut worker = start_review(&dir);
-    assert!(!worker.state.hashing.fast);
+    assert_eq!(worker.state.hashing.speed, HashSpeed::Background);
     worker.handle(Command::Show(Page::Folders)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while worker
@@ -2896,7 +2896,9 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
     }
     let progress = worker.state.hashing.file_bytes;
     assert_eq!(progress.unwrap().1, size);
-    worker.handle(Command::FastHashing(true)).unwrap();
+    worker
+        .handle(Command::HashSpeed(HashSpeed::Maximum))
+        .unwrap();
     assert_eq!(worker.state.hashing.file_bytes, progress);
     assert_eq!(worker.state.hashing.completed, 0);
     finish_hashing(&mut worker);
@@ -2904,10 +2906,12 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
     assert!(worker.state.hashing.file_bytes.is_none());
     drop(worker);
     let mut worker = open(&dir);
-    assert!(worker.state.hashing.fast);
-    worker.handle(Command::FastHashing(false)).unwrap();
+    assert_eq!(worker.state.hashing.speed, HashSpeed::Maximum);
+    worker
+        .handle(Command::HashSpeed(HashSpeed::Background))
+        .unwrap();
     drop(worker);
-    assert!(!open(&dir).state.hashing.fast);
+    assert_eq!(open(&dir).state.hashing.speed, HashSpeed::Background);
 }
 
 #[test]

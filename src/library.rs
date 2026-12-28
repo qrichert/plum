@@ -14,8 +14,8 @@ use eframe::egui;
 
 use crate::Action;
 use crate::catalog::{
-    Catalog, DuplicateTotals, LibraryProgress, Result, ReviewFilters, Saved, Selection, Sort,
-    Token, Totals, Warnings,
+    Catalog, DuplicateTotals, HashSpeed, LibraryProgress, Result, ReviewFilters, Saved, Selection,
+    Sort, Token, Totals, Warnings,
 };
 use crate::external;
 use crate::identity::Observation;
@@ -126,7 +126,7 @@ pub enum CopyMarker {
 
 #[derive(Clone, Debug, Default)]
 pub struct HashProgress {
-    pub fast: bool,
+    pub speed: HashSpeed,
     pub paused: bool,
     pub completed: usize,
     pub total: usize,
@@ -200,7 +200,7 @@ pub enum Command {
     StopTrash,
     DismissError,
     HashPause(bool),
-    FastHashing(bool),
+    HashSpeed(HashSpeed),
     Copies(Token, CopyDirection),
     PrepareDeleteOthers(Token),
     DeleteOthers(Token, Arc<[Token]>),
@@ -355,7 +355,7 @@ impl Worker {
 
     fn new(catalog: Catalog) -> Result<Self> {
         let sort = catalog.sort()?;
-        let fast_hashing = catalog.fast_hashing()?;
+        let hash_speed = catalog.hash_speed()?;
         let grid_view = catalog.grid_view()?;
         let sound_enabled = catalog.sound_enabled()?;
         let initial_volume = catalog.volume()?;
@@ -365,7 +365,7 @@ impl Worker {
             state: Snapshot {
                 sort,
                 hashing: HashProgress {
-                    fast: fast_hashing,
+                    speed: hash_speed,
                     ..HashProgress::default()
                 },
                 grid_view,
@@ -379,7 +379,7 @@ impl Worker {
             position: 0,
             explicit_preview: false,
             pass: None,
-            hashing: Hashing::new(fast_hashing),
+            hashing: Hashing::new(hash_speed),
             new_duplicates: false,
             last_totals: Instant::now(),
             copy_review: None,
@@ -596,7 +596,7 @@ impl Worker {
             Command::StopTrash => self.finish_trash()?,
             Command::DismissError => {}
             Command::HashPause(paused) => self.pause_hashing(paused)?,
-            Command::FastHashing(fast) => self.set_fast_hashing(fast)?,
+            Command::HashSpeed(speed) => self.set_hash_speed(speed)?,
             Command::Copies(origin, direction) => self.show_copies(origin, direction)?,
             Command::PrepareDeleteOthers(origin) => self.prepare_delete_others(origin)?,
             Command::DeleteOthers(origin, prepared) => self.delete_others(origin, &prepared)?,
@@ -723,7 +723,7 @@ impl Worker {
         let sources = self.catalog.sources()?;
         self.hashing.cancel();
         self.state.hashing = HashProgress {
-            fast: self.state.hashing.fast,
+            speed: self.state.hashing.speed,
             paused: self.catalog.hashing_paused()?,
             ..HashProgress::default()
         };

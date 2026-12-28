@@ -42,18 +42,44 @@ pub(super) const PEERS: &str =
 pub(super) const PENDING: &str = "SELECT id FROM visible_files WHERE digest IS NULL
     AND id>?1 ORDER BY id LIMIT 64";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashSpeed {
+    #[default]
+    Background = 0,
+    Fast = 1,
+    Maximum = 2,
+}
+
+impl HashSpeed {
+    pub fn limit_mib(self) -> Option<u32> {
+        match self {
+            Self::Background => Some(16),
+            Self::Fast => Some(80),
+            Self::Maximum => None,
+        }
+    }
+}
+
 impl Catalog {
-    pub fn fast_hashing(&self) -> Result<bool> {
-        Ok(self
-            .db
-            .query_row("SELECT fast_hashing FROM settings WHERE id=1", [], |row| {
-                row.get(0)
-            })?)
+    pub fn hash_speed(&self) -> Result<HashSpeed> {
+        let speed: i64 =
+            self.db
+                .query_row("SELECT hash_speed FROM settings WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        match speed {
+            0 => Ok(HashSpeed::Background),
+            1 => Ok(HashSpeed::Fast),
+            2 => Ok(HashSpeed::Maximum),
+            _ => Err("Unknown duplicate detection speed.".into()),
+        }
     }
 
-    pub fn set_fast_hashing(&self, fast: bool) -> Result<()> {
-        self.db
-            .execute("UPDATE settings SET fast_hashing=?1 WHERE id=1", [fast])?;
+    pub fn set_hash_speed(&self, speed: HashSpeed) -> Result<()> {
+        self.db.execute(
+            "UPDATE settings SET hash_speed=?1 WHERE id=1",
+            [speed as i64],
+        )?;
         Ok(())
     }
 

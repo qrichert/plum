@@ -17,7 +17,7 @@ use crate::identity::{
 };
 use crate::scan::{Source, Status, media_kind};
 
-pub use copies::{CopyGroup, DuplicateTotals, IndexedFile};
+pub use copies::{CopyGroup, DuplicateTotals, HashSpeed, IndexedFile};
 pub use review::{LibraryProgress, ReviewFilters, Saved, Sort, Token, format_size};
 pub use trash::{CheckFailure, Rejection, Selection, Totals, Warnings};
 
@@ -42,7 +42,7 @@ impl Catalog {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=9 => {
+            0..=10 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("catalog/schema.sql"))?;
@@ -71,10 +71,13 @@ impl Catalog {
                 if version < 9 {
                     tx.execute_batch(include_str!("catalog/apple_double.sql"))?;
                 }
-                tx.execute_batch(include_str!("catalog/hash_speed.sql"))?;
+                if version < 10 {
+                    tx.execute_batch(include_str!("catalog/hash_speed.sql"))?;
+                }
+                tx.execute_batch(include_str!("catalog/maximum_speed.sql"))?;
                 tx.commit()?;
             }
-            10 => {}
+            11 => {}
             _ => {
                 return Err(format!(
                     "Unsupported library version {version}. Update Plum to open it."

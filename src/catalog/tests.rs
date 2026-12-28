@@ -1101,15 +1101,34 @@ fn a_second_instance_cannot_write_the_same_library() {
 }
 
 #[test]
+fn maximum_speed_migration_preserves_fast_and_pause() {
+    let dir = Fixture::new();
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.pause_hashing(true).unwrap();
+    catalog
+        .db
+        .execute_batch(
+            "ALTER TABLE settings RENAME COLUMN hash_speed TO fast_hashing;
+         UPDATE settings SET fast_hashing=1;
+         PRAGMA user_version=10;",
+        )
+        .unwrap();
+    drop(catalog);
+    let reopened = Catalog::open(&dir.database()).unwrap();
+    assert_eq!(reopened.hash_speed().unwrap(), HashSpeed::Fast);
+    assert!(reopened.hashing_paused().unwrap());
+}
+
+#[test]
 fn newer_schemas_are_left_alone() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
-    db.execute_batch("PRAGMA user_version=11").unwrap();
+    db.execute_batch("PRAGMA user_version=12").unwrap();
     assert!(Catalog::open(&dir.database()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        11
+        12
     );
 }
 
