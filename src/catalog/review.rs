@@ -337,7 +337,7 @@ impl Catalog {
     }
 
     /// Include saved observations on unchecked or disconnected drives.
-    /// Only confirmed absences and active exclusions leave the total.
+    /// Removed folders retain their data outside this total.
     pub fn library_progress(&self) -> Result<LibraryProgress> {
         Ok(self.db.query_row(
             "SELECT COUNT(*),COUNT(*) FILTER (WHERE mark<0),

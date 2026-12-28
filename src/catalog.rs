@@ -82,7 +82,7 @@ impl Catalog {
             "CREATE INDEX IF NOT EXISTS skipped ON files(mark) WHERE missing=0 AND mark>0",
         )?;
         db.execute_batch(include_str!("catalog/selection.sql"))?;
-        load_exclusions(&db)?;
+        load_folder_rules(&db)?;
         let interrupted_trash = trash::recover(&mut db)?;
         Ok(Self {
             db,
@@ -151,7 +151,7 @@ impl Catalog {
                 ],
             )?;
         }
-        load_exclusions(&tx)?;
+        load_folder_rules(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -162,7 +162,7 @@ impl Catalog {
             "UPDATE sources SET enabled=?1 WHERE id=?2",
             params![enabled, id],
         )?;
-        load_exclusions(&tx)?;
+        load_folder_rules(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -170,7 +170,7 @@ impl Catalog {
     pub fn remove(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM sources WHERE id=?1", [id])?;
-        load_exclusions(&tx)?;
+        load_folder_rules(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -298,17 +298,23 @@ impl Catalog {
 /// Keep path components intact in the platform's native encoding.
 /// Match the volume-relative prefix too. A remounted drive can
 /// still have saved files indexed under its previous mount point.
-fn load_exclusions(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM exclusions", [])?;
-    let mut query =
-        db.prepare("SELECT path,volume,relative FROM sources WHERE enabled AND exclude")?;
-    let mut insert = db.prepare("INSERT INTO exclusions(path,volume,relative) VALUES(?1,?2,?3)")?;
+fn load_folder_rules(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM folder_rules", [])?;
+    let mut query = db
+        .prepare("SELECT path,volume,relative,exclude FROM sources WHERE NOT exclude OR enabled")?;
+    let mut insert =
+        db.prepare("INSERT INTO folder_rules(path,volume,relative,exclude) VALUES(?1,?2,?3,?4)")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         // A trailing separator distinguishes Trip from Tripod.
         let path = decode(row.get(0)?).join("");
         let relative = decode(row.get(2)?).join("");
-        insert.execute(params![encode(&path), row.get_ref(1)?, encode(&relative)])?;
+        insert.execute(params![
+            encode(&path),
+            row.get_ref(1)?,
+            encode(&relative),
+            row.get_ref(3)?
+        ])?;
     }
     Ok(())
 }

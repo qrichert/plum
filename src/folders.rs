@@ -1344,6 +1344,7 @@ mod tests {
         let path = dir.0.join("deferred.jpg");
         fs::write(&path, []).unwrap();
         let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
         catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
         let token = catalog.current(1).unwrap().unwrap();
         catalog.decide(token, Decision::Skip).unwrap();
@@ -1429,6 +1430,7 @@ mod tests {
     fn grid_displays_distinct_full_paths_and_resets_the_clicked_file() {
         let dir = Fixture::new();
         let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
         for folder in ["Trip", "tmp"] {
             let path = dir.0.join(folder).join("A.jpg");
             fs::create_dir(path.parent().unwrap()).unwrap();
@@ -1479,6 +1481,9 @@ mod tests {
     fn saved_file_actions_target_the_clicked_row() {
         let fixture = Fixture::new();
         let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog
+            .add(std::slice::from_ref(&fixture.0), false)
+            .unwrap();
         for name in ["Album.jpg", "Trip.jpg"] {
             let path = fixture.0.join(name);
             fs::write(&path, []).unwrap();
@@ -1610,6 +1615,9 @@ mod tests {
         let path = fixture.0.join("Camera roll.mp4");
         fs::write(&path, []).unwrap();
         let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog
+            .add(std::slice::from_ref(&fixture.0), false)
+            .unwrap();
         catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
         let item = catalog
             .next_candidate(Sort::Largest, None, false)
@@ -2167,6 +2175,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, [1; 42]).unwrap();
         let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
         catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
         let token = catalog.current(1).unwrap().unwrap();
         catalog.decide(token, Decision::Delete).unwrap();
@@ -2199,6 +2208,9 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, []).unwrap();
         let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog
+            .add(std::slice::from_ref(&fixture.0), false)
+            .unwrap();
         catalog.merge(&[Observation::read(&path).unwrap()]).unwrap();
         let token = catalog
             .next_candidate(Sort::Path, None, false)

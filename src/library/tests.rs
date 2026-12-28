@@ -550,6 +550,10 @@ fn first_launch_waits_for_explicit_sources() {
 fn new_batches_never_interrupt_a_preview() {
     let dir = Fixture::new();
     let mut worker = open(&dir);
+    worker
+        .catalog
+        .add(std::slice::from_ref(&dir.0), false)
+        .unwrap();
     let first = media(&dir, "small.jpg", 1);
     let large = media(&dir, "large.mp4", 9);
     worker.state.page = Page::Review;
@@ -1873,6 +1877,10 @@ fn review_five_hundred_files_and_reopen() {
 fn the_first_batch_is_actionable_while_the_walker_is_blocked() {
     let dir = Fixture::new();
     let mut worker = open(&dir);
+    worker
+        .catalog
+        .add(std::slice::from_ref(&dir.0), false)
+        .unwrap();
     let file = media(&dir, "frame.jpg", 6);
     let (batches, scan) = mpsc::sync_channel(2);
     worker.scan = Some(scan);
@@ -2511,6 +2519,68 @@ fn a_skipped_copy_is_not_repeated_in_the_same_pass() {
     assert_eq!(worker.state.skipped, 1);
     act(&mut worker, Action::ReviewSkipped);
     assert_eq!(path(&worker), first);
+}
+
+#[test]
+fn removing_includes_hides_saved_files_until_the_parent_is_added() {
+    let dir = Fixture::new();
+    let mut worker = with_unchecked_copy(&dir);
+    finish_hashing(&mut worker);
+    let reliable = Observation::read(path(&worker)).unwrap().reliable;
+    assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
+    let sources = worker.catalog.sources().unwrap();
+    let unchecked = sources.iter().find(|source| !source.enabled).unwrap();
+    worker.handle(Command::Remove(unchecked.id)).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.copy_marker, CopyMarker::None);
+    assert_eq!(worker.catalog.hash_counts().unwrap(), (2, 2));
+    decide(&mut worker, Decision::Keep);
+    decide(&mut worker, Decision::Skip);
+    let main = sources.iter().find(|source| source.enabled).unwrap();
+    worker.handle(Command::Remove(main.id)).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.state.remaining, 0);
+    drop(worker);
+
+    let mut worker = open(&dir);
+    assert_eq!(worker.catalog.library_progress().unwrap().total, 0);
+    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 0));
+    assert_eq!(worker.catalog.saved_skips().unwrap(), 0);
+    assert_eq!(worker.state.kept, 0);
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    if reliable {
+        assert_eq!(worker.catalog.hash_counts().unwrap(), (3, 3));
+        assert_eq!(worker.state.kept, 1);
+        assert_eq!(worker.catalog.saved_skips().unwrap(), 1);
+    }
+}
+
+#[test]
+fn removing_a_parent_preserves_only_the_remaining_included_subtree() {
+    let dir = Fixture::new();
+    for name in ["trip", "trip 2"] {
+        fs::create_dir(dir.0.join(name)).unwrap();
+        media(&dir, &format!("{name}/photo.jpg"), 1);
+    }
+    let mut worker = start_review(&dir);
+    let parent = worker.state.sources[0].0.id;
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.join("trip")],
+            exclude: false,
+        })
+        .unwrap();
+    finish(&mut worker);
+    worker.handle(Command::Remove(parent)).unwrap();
+    finish(&mut worker);
+    assert_eq!(worker.catalog.library_progress().unwrap().total, 1);
+    assert_eq!(path(&worker), dir.0.join("trip/photo.jpg"));
 }
 
 #[test]

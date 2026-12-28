@@ -155,6 +155,7 @@ mod tests {
         let path = dir.0.join("original.jpg");
         fs::write(&path, []).unwrap();
         let mut catalog = Catalog::open(&dir.database()).unwrap();
+        catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
         let file = Observation::read(&path).unwrap();
         catalog.merge(std::slice::from_ref(&file)).unwrap();
         catalog

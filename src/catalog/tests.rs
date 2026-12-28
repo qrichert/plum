@@ -8,7 +8,7 @@ use crate::test_support::Fixture;
 #[test]
 fn duplicate_totals_group_full_hashes_by_size_and_count_distinct_objects() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let fingerprints = [
         (10, Some(1)),
         (10, Some(1)),
@@ -93,7 +93,7 @@ fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
     files[1].stamp = files[0].stamp.clone();
     files[2].stamp.links = Some(2);
     files[3].stamp = files[2].stamp.clone();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     catalog.merge(&files).unwrap();
     catalog
         .db
@@ -121,7 +121,7 @@ fn recoverable_bytes_leave_an_accessible_object_and_respect_excluded_links() {
 #[test]
 fn keeping_one_copy_rolls_back_the_group_if_a_peer_has_a_new_decision() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     catalog
         .merge(&[observation(1), observation(2), observation(3)])
         .unwrap();
@@ -140,7 +140,7 @@ fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_dr
     let trip = dir.0.join("trip");
     let private = trip.join("private");
     fs::create_dir_all(&private).unwrap();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut files: Vec<_> = (1..=7).map(observation).collect();
     files[4].volume = "another drive".into();
     for (file, name) in files.iter_mut().zip([
@@ -170,7 +170,12 @@ fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_dr
     assert_eq!(catalog.kept_selected().unwrap(), 2);
     catalog.return_selected_kept(2).unwrap();
     assert_eq!(catalog.kept_selected().unwrap(), 0);
-    let source = catalog.sources().unwrap().remove(0);
+    let source = catalog
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.exclude)
+        .unwrap();
     catalog.toggle(source.id, false).unwrap();
     let counts = catalog.counts().unwrap();
     assert_eq!((counts.kept, counts.skipped, counts.rejected), (3, 1, 1));
@@ -183,7 +188,7 @@ fn kept_folder_includes_subfolders_but_stops_at_exclusions_siblings_and_other_dr
 #[test]
 fn kept_selection_rolls_back_every_action_if_a_selected_name_changes() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let files = [observation(1), observation(2)];
     catalog.merge(&files).unwrap();
     for id in 1..=2 {
@@ -207,7 +212,7 @@ fn kept_selection_rolls_back_every_action_if_a_selected_name_changes() {
 #[test]
 fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut nested = observation(3);
     nested.path = nested.path.parent().unwrap().join("day/3.mp4");
     let mut other = observation(1);
@@ -239,7 +244,7 @@ fn rejected_folder_selection_spans_pages_but_respects_drives_and_subfolders() {
 #[test]
 fn paged_rejections_return_the_indexed_observation() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut expected = observation(2);
     expected.stamp.changed = Some(21);
     reject_files(&mut catalog, &[observation(1), expected.clone()]);
@@ -252,7 +257,7 @@ fn paged_rejections_return_the_indexed_observation() {
 #[test]
 fn select_all_omits_weak_identity_and_explicitly_visited_unchecked_copies() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut weak = observation(2);
     weak.reliable = false;
     reject_files(&mut catalog, &[observation(1), weak, observation(3)]);
@@ -278,7 +283,7 @@ fn select_all_omits_weak_identity_and_explicitly_visited_unchecked_copies() {
 #[test]
 fn inspection_cannot_follow_a_changed_mark_revision_or_same_revision_rename() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(
         &mut catalog,
         &[observation(1), observation(2), observation(3)],
@@ -302,7 +307,7 @@ fn inspection_cannot_follow_a_changed_mark_revision_or_same_revision_rename() {
 #[test]
 fn inspection_counts_full_matches_across_the_whole_live_index() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut files: Vec<_> = (1..=7).map(observation).collect();
     for file in &mut files {
         file.stamp.size = 5;
@@ -372,6 +377,7 @@ fn inspection_omits_excluded_hard_links_but_keeps_other_unavailable_copies() {
     files[0].stamp.links = Some(2);
     files[1].stamp = files[0].stamp.clone();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
     reject_files(&mut catalog, &files);
     let fingerprint = Fingerprint {
         sample: [1; 16],
@@ -395,7 +401,13 @@ fn inspection_omits_excluded_hard_links_but_keeps_other_unavailable_copies() {
     assert_eq!(evidence(&mut catalog), (1, 3, 2, true));
     catalog.add(&[excluded], true).unwrap();
     assert_eq!(evidence(&mut catalog), (1, 2, 1, false));
-    catalog.remove(catalog.sources().unwrap()[0].id).unwrap();
+    let source = catalog
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.exclude)
+        .unwrap();
+    catalog.remove(source.id).unwrap();
     assert_eq!(evidence(&mut catalog), (1, 3, 2, true));
 }
 
@@ -422,10 +434,19 @@ fn trash_total_migration_never_guesses_why_files_are_missing() {
     ] {
         db.execute_batch(migration).unwrap();
     }
-    db.execute_batch(
-        "UPDATE settings SET volume=34.5;
-        INSERT INTO files(volume,relative,path,reliable,size,missing)
-        VALUES('A',X'00',X'00',1,777,1)",
+    db.execute_batch("UPDATE settings SET volume=34.5;")
+        .unwrap();
+    let file = observation(1);
+    seed_include(
+        &db,
+        &file.volume,
+        Path::new("trip"),
+        file.path.parent().unwrap(),
+    );
+    db.execute(
+        "INSERT INTO files(volume,relative,path,reliable,size,missing)
+         VALUES(?1,?2,?3,1,777,1)",
+        params![file.volume, encode(&file.relative), encode(&file.path)],
     )
     .unwrap();
     drop(db);
@@ -535,10 +556,19 @@ fn trash_migration_preserves_version_two_decisions_and_pause_setting() {
     let db = Connection::open(dir.database()).unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
     db.execute_batch(include_str!("fingerprints.sql")).unwrap();
-    db.execute_batch(
-        "UPDATE settings SET hashing_paused=1;
-         INSERT INTO files(volume,relative,path,reliable,size,mark,digest)
-         VALUES('drive',x'61',x'2f61',1,5,-2,zeroblob(32));",
+    db.execute_batch("UPDATE settings SET hashing_paused=1;")
+        .unwrap();
+    let file = observation(1);
+    seed_include(
+        &db,
+        &file.volume,
+        Path::new("trip"),
+        file.path.parent().unwrap(),
+    );
+    db.execute(
+        "INSERT INTO files(volume,relative,path,reliable,size,mark,digest)
+         VALUES(?1,?2,?3,1,5,-2,zeroblob(32));",
+        params![file.volume, encode(&file.relative), encode(&file.path)],
     )
     .unwrap();
     drop(db);
@@ -554,7 +584,7 @@ fn trash_migration_preserves_version_two_decisions_and_pause_setting() {
 fn trash_recovery_retires_only_the_interrupted_decision() {
     let dir = Fixture::new();
     let files = [observation(1), observation(2), observation(3)];
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(&mut catalog, &files);
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
@@ -606,7 +636,7 @@ fn trash_recovery_retires_only_the_interrupted_decision() {
 #[test]
 fn trash_total_counts_only_success_and_survives_reopening() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(
         &mut catalog,
         &[observation(7), observation(8), observation(9)],
@@ -637,7 +667,7 @@ fn trash_total_counts_only_success_and_survives_reopening() {
 #[test]
 fn trash_total_deducts_a_matching_restore_once_after_full_hashing() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let file = observation(37);
     reject_files(&mut catalog, std::slice::from_ref(&file));
     let full = Fingerprint {
@@ -683,7 +713,7 @@ fn trash_total_deducts_a_matching_restore_once_after_full_hashing() {
 #[test]
 fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(&mut catalog, &[observation(1), observation(2)]);
     catalog.begin_rejections().unwrap();
     catalog.select_rejections(&Selection::All, true).unwrap();
@@ -710,7 +740,7 @@ fn trash_recording_error_rolls_back_to_an_unfinished_attempt() {
 #[test]
 fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(&mut catalog, &[observation(1), observation(2)]);
     catalog.begin_rejections().unwrap();
     let row = catalog.rejections(1, 1, false).unwrap().remove(0);
@@ -758,13 +788,21 @@ fn version_one_preserves_actions_when_enabling_fingerprints() {
     let dir = Fixture::new();
     let db = Connection::open(dir.database()).unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
-    db.execute_batch(
+    let file = observation(1);
+    seed_include(
+        &db,
+        &file.volume,
+        Path::new("trip"),
+        file.path.parent().unwrap(),
+    );
+    db.execute(
         "INSERT INTO files(volume,relative,path,reliable,size,mark)
-         VALUES('drive',x'61',x'2f61',1,5,1);
-         INSERT INTO actions(file,revision,before_mark,after_mark)
-         VALUES(1,1,0,1);",
+         VALUES(?1,?2,?3,1,5,1);",
+        params![file.volume, encode(&file.relative), encode(&file.path)],
     )
     .unwrap();
+    db.execute_batch("INSERT INTO actions(file,revision,before_mark,after_mark) VALUES(1,1,0,1);")
+        .unwrap();
     drop(db);
     let catalog = Catalog::open(&dir.database()).unwrap();
     assert_eq!(catalog.hash_counts().unwrap(), (0, 1));
@@ -804,7 +842,7 @@ fn failed_migration_leaves_the_original_catalog_intact() {
 #[test]
 fn a_sample_alone_never_confirms_identical_contents() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let a = observation(1);
     let mut b = observation(2);
     b.stamp.size = a.stamp.size;
@@ -846,7 +884,7 @@ fn a_sample_alone_never_confirms_identical_contents() {
 #[test]
 fn an_offline_match_survives_reopening_and_an_intervening_decision() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let a = observation(1);
     catalog.merge(std::slice::from_ref(&a)).unwrap();
     let first = catalog.pending_file(1).unwrap().unwrap();
@@ -884,7 +922,7 @@ fn an_offline_match_survives_reopening_and_an_intervening_decision() {
 #[test]
 fn replacement_loses_completed_evidence_and_rejects_late_results() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut file = observation(1);
     catalog.merge(std::slice::from_ref(&file)).unwrap();
     let old = catalog.pending_file(1).unwrap().unwrap();
@@ -959,7 +997,7 @@ fn reselecting_a_remounted_root_keeps_nested_exclusions() {
 #[test]
 fn only_the_verified_version_inherits_a_decision() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut file = observation(1);
     catalog.merge(&[file.clone()]).unwrap();
     let token = catalog
@@ -980,7 +1018,7 @@ fn only_the_verified_version_inherits_a_decision() {
 #[test]
 fn another_drive_at_the_same_path_starts_undecided() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut file = observation(1);
     catalog.merge(&[file.clone()]).unwrap();
     let token = catalog
@@ -998,6 +1036,35 @@ fn another_drive_at_the_same_path_starts_undecided() {
     assert_ne!(token.id, fresh.id);
     assert!(catalog.undo_target().unwrap().is_none());
     assert_eq!(catalog.counts().unwrap().kept, 1);
+}
+
+#[test]
+fn an_include_follows_remounts_and_nested_drives_without_covering_a_replacement() {
+    let dir = Fixture::new();
+    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let included = Path::new("/drive").join("trip");
+    seed_include(&catalog.db, "drive A", Path::new("trip"), &included);
+    load_folder_rules(&catalog.db).unwrap();
+
+    let mut remounted = observation(1);
+    remounted.path = Path::new("/remounted").join(&remounted.relative);
+    let mut replacement = observation(2);
+    replacement.volume = "drive B".into();
+    let mut nested = observation(3);
+    nested.volume = "another drive".into();
+    nested.relative = PathBuf::from("3.mp4");
+    nested.path = included.join("nested").join(&nested.relative);
+    let mut sibling = observation(4);
+    sibling.relative = Path::new("trip 2").join("4.mp4");
+    sibling.path = Path::new("/drive").join(&sibling.relative);
+    catalog
+        .merge(&[remounted, replacement, nested, sibling])
+        .unwrap();
+
+    assert!(catalog.pending_file(1).unwrap().is_some());
+    assert!(catalog.pending_file(2).unwrap().is_none());
+    assert!(catalog.pending_file(3).unwrap().is_some());
+    assert!(catalog.pending_file(4).unwrap().is_none());
 }
 
 #[test]
@@ -1025,7 +1092,7 @@ fn newer_schemas_are_left_alone() {
 #[test]
 fn actions_survive_reopening_and_offline_sources() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let observations = [observation(1), observation(2)];
     catalog.merge(&observations).unwrap();
     let keep = catalog
@@ -1058,7 +1125,7 @@ fn actions_survive_reopening_and_offline_sources() {
 #[test]
 fn a_kept_row_returns_the_indexed_observation() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut expected = observation(1);
     expected.stamp.changed = Some(21);
     catalog.merge(std::slice::from_ref(&expected)).unwrap();
@@ -1072,7 +1139,7 @@ fn a_kept_row_returns_the_indexed_observation() {
 #[test]
 fn failed_write_rolls_back_both_the_action_and_the_queue() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     catalog.merge(&[observation(1)]).unwrap();
     let item = catalog
         .next_candidate(Sort::Path, None, false)
@@ -1098,7 +1165,7 @@ fn failed_write_rolls_back_both_the_action_and_the_queue() {
 #[test]
 fn an_unverified_revision_never_inherits_a_rejection() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut candidate = observation(1);
     candidate.reliable = false;
     catalog.merge(std::slice::from_ref(&candidate)).unwrap();
@@ -1121,6 +1188,7 @@ fn an_unverified_revision_never_inherits_a_rejection() {
 fn rename_preserves_only_a_confirmed_move() {
     let dir = Fixture::new();
     let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
     let old = dir.0.join("old.jpg");
     let new = dir.0.join("new.jpg");
     fs::write(&old, b"original").unwrap();
@@ -1170,7 +1238,7 @@ fn filter_bounds_round_trip_to_the_byte_and_reject_invalid_ranges() {
 #[test]
 fn filters_combine_kind_and_inclusive_sizes_in_every_order() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut files: Vec<_> = (1..=6).map(observation).collect();
     files[2].path.set_extension("GIF");
     files[3].stamp.size = 2;
@@ -1204,7 +1272,7 @@ fn filters_combine_kind_and_inclusive_sizes_in_every_order() {
 #[test]
 fn review_filters_leave_saved_availability_and_trash_selection_intact() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     reject_files(&mut catalog, &[observation(1), observation(2)]);
     let second = catalog.current(2).unwrap().unwrap();
     catalog.change(second, Some(Decision::Keep)).unwrap();
@@ -1231,6 +1299,7 @@ fn saved_decisions_follow_active_exclusions_without_losing_marks() {
     let rejected = nested.join("rejected.jpg");
     let visible = sibling.join("rejected.jpg");
     let mut catalog = Catalog::open(&dir.database()).unwrap();
+    catalog.add(std::slice::from_ref(&dir.0), false).unwrap();
     for (path, decision) in [
         (&kept, Decision::Keep),
         (&skipped, Decision::Skip),
@@ -1266,8 +1335,13 @@ fn saved_decisions_follow_active_exclusions_without_losing_marks() {
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     assert_hidden(&mut catalog);
 
-    let rule = catalog.sources().unwrap()[0].id;
-    catalog.toggle(rule, false).unwrap();
+    let rule = catalog
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.exclude)
+        .unwrap();
+    catalog.toggle(rule.id, false).unwrap();
     let counts = catalog.counts().unwrap();
     assert_eq!((counts.kept, counts.rejected), (1, 2));
     assert_eq!(catalog.saved_skips().unwrap(), 1);
@@ -1292,7 +1366,7 @@ fn saved_decisions_follow_active_exclusions_without_losing_marks() {
 #[test]
 fn sort_order_is_stable_and_saved() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut files = [observation(2), observation(1), observation(3)];
     files[0].stamp.modified = Some(30);
     files[2].stamp.modified = Some(30);
@@ -1312,7 +1386,7 @@ fn sort_order_is_stable_and_saved() {
 #[test]
 fn successors_follow_the_same_order_as_the_queue_including_ties_and_missing_dates() {
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let mut files = [
         observation(3),
         observation(2),
@@ -1385,7 +1459,7 @@ fn large_index_uses_ordered_lookups() {
     use std::time::Instant;
 
     let dir = Fixture::new();
-    let mut catalog = Catalog::open(&dir.database()).unwrap();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
     let start = Instant::now();
     for batch in 0..1000 {
         let files = (0..100)
@@ -1560,7 +1634,7 @@ fn check_middle_neighbors(catalog: &Catalog) {
 }
 
 fn observation(index: u64) -> Observation {
-    let relative = PathBuf::from(format!("trip/{index}.mp4"));
+    let relative = Path::new("trip").join(format!("{index}.mp4"));
     Observation {
         path: Path::new("/drive").join(&relative),
         relative,
@@ -1575,4 +1649,23 @@ fn observation(index: u64) -> Observation {
             links: Some(1),
         },
     }
+}
+
+fn catalog_with_synthetic_includes(dir: &Fixture) -> Catalog {
+    let catalog = Catalog::open(&dir.database()).unwrap();
+    let relative = Path::new("trip");
+    let path = Path::new("/drive").join(relative);
+    for volume in ["drive A", "drive B", "another drive"] {
+        seed_include(&catalog.db, volume, relative, &path);
+    }
+    load_folder_rules(&catalog.db).unwrap();
+    catalog
+}
+
+fn seed_include(db: &Connection, volume: &str, relative: &Path, path: &Path) {
+    db.execute(
+        "INSERT INTO sources(volume,relative,path,enabled,exclude) VALUES(?1,?2,?3,1,0)",
+        params![volume, encode(relative), encode(path)],
+    )
+    .unwrap();
 }

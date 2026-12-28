@@ -34,19 +34,31 @@ CREATE INDEX by_path ON eligible(path, id, mark, kind, size)
 CREATE INDEX remaining ON eligible(id,kind,size,mark) WHERE mark = 0;
 CREATE INDEX deferred ON eligible(mark) WHERE mark > 0;
 
--- Exclude rules apply even to offline and unchecked sources.
--- Keep indexed paths and fingerprints intact for the next toggle.
-CREATE TEMP TABLE exclusions (
+-- All Includes count, even offline or unchecked. Keep observations
+-- and fingerprints outside them for when a folder is added again.
+CREATE TEMP TABLE folder_rules (
     path BLOB NOT NULL,
     volume TEXT NOT NULL,
-    relative BLOB NOT NULL
+    relative BLOB NOT NULL,
+    exclude INTEGER NOT NULL
 );
 CREATE TEMP VIEW visible_files AS
-    SELECT f.* FROM files f WHERE f.missing=0 AND NOT EXISTS (
-        SELECT 1 FROM exclusions x
-        WHERE substr(f.path,1,length(x.path))=x.path
-           OR (f.volume=x.volume AND
-               substr(f.relative,1,length(x.relative))=x.relative)
+    SELECT f.* FROM files f WHERE f.missing=0 AND EXISTS (
+        SELECT 1 FROM folder_rules i WHERE NOT i.exclude AND (
+            (f.volume=i.volume AND
+             substr(f.relative,1,length(i.relative))=i.relative)
+            -- An outer folder can cover a nested mount. Require the
+            -- mount itself to be below the Include so swapping drives
+            -- at the same mount point cannot reveal a removed drive.
+            OR (length(f.path)-length(f.relative)>length(i.path)
+                AND substr(f.path,1,length(i.path))=i.path)
+        )
+    ) AND NOT EXISTS (
+        SELECT 1 FROM folder_rules x WHERE x.exclude AND (
+            substr(f.path,1,length(x.path))=x.path
+            OR (f.volume=x.volume AND
+                substr(f.relative,1,length(x.relative))=x.relative)
+        )
     );
 
 -- Both sides of a match must be visible.

@@ -760,6 +760,9 @@ mod tests {
     fn snapshot() -> Snapshot {
         let fixture = Fixture::new();
         let mut catalog = Catalog::open(&fixture.database()).unwrap();
+        catalog
+            .add(std::slice::from_ref(&fixture.0), false)
+            .unwrap();
         let [archive, copy, origin] = ["Archive.jpg", "Copy.jpg", "Original.jpg"].map(|name| {
             let path = fixture.0.join(name);
             fs::write(&path, []).unwrap();
