@@ -94,7 +94,7 @@ impl Catalog {
         {
             let mut query = tx.prepare(
                 "SELECT f.id,f.revision,f.path,f.volume,f.size,e.id IS NOT NULL,
-                 f.reliable AND f.object IS NOT NULL AND f.modified IS NOT NULL
+                 f.reliable, f.object IS NOT NULL AND f.modified IS NOT NULL
                  AND (f.created IS NOT NULL OR f.changed IS NOT NULL)
                  FROM visible_files f LEFT JOIN eligible e ON e.id=f.id
                  WHERE f.mark<0 AND f.mark=-2",
@@ -115,7 +115,11 @@ impl Catalog {
                         "Outside checked folders"
                     })
                 } else if !row.get::<_, bool>(6)? {
-                    Some("File identity is uncertain")
+                    Some(
+                        "Available · Trash blocked\nPlum can’t verify stable file IDs on this drive.",
+                    )
+                } else if !row.get::<_, bool>(7)? {
+                    Some("Available · Trash blocked\nThe file ID or timestamps are missing.")
                 } else {
                     None
                 };

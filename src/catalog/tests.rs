@@ -281,6 +281,26 @@ fn paged_rejections_return_the_indexed_observation() {
 }
 
 #[test]
+fn deleted_distinguishes_drive_limits_from_missing_file_metadata() {
+    let dir = Fixture::new();
+    let mut catalog = catalog_with_synthetic_includes(&dir);
+    let mut portable = observation(1);
+    portable.reliable = false;
+    let mut incomplete = observation(2);
+    incomplete.stamp.modified = None;
+    reject_files(&mut catalog, &[portable, incomplete]);
+    catalog.begin_rejections().unwrap();
+    let rows = catalog.rejections(0, 2, false).unwrap();
+    for (row, reason) in rows.iter().zip(["stable file IDs", "timestamps"]) {
+        assert!(row.available);
+        let warning = row.rejection.as_ref().unwrap().issue.as_ref().unwrap();
+        assert!(warning.starts_with("Available · Trash blocked\n"));
+        assert!(warning.contains(reason));
+    }
+    assert_eq!(catalog.rejection_totals().unwrap().eligible, 0);
+}
+
+#[test]
 fn select_all_includes_weak_and_unchecked_files_only_for_unmarking() {
     let dir = Fixture::new();
     let mut catalog = catalog_with_synthetic_includes(&dir);
