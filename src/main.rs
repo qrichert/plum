@@ -122,6 +122,7 @@ impl Session {
             Self::Files(review) => match action {
                 Action::Decide(decision) => review.decide(decision),
                 Action::Next => review.next(),
+                Action::Random => false,
                 Action::Previous => review.previous(),
                 Action::Undo => review.undo(),
                 Action::ReviewSkipped => {
@@ -143,6 +144,7 @@ fn library_preview(state: &library::Snapshot) -> Option<(PreviewId, &Path)> {
 enum Action {
     Decide(Decision),
     Next,
+    Random,
     Previous,
     Undo,
     ReviewSkipped,
@@ -690,6 +692,7 @@ fn shortcut(event: &egui::Event, fullscreen: bool) -> Option<Action> {
         Key::S => Action::Decide(Decision::Skip),
         Key::N if modifiers.shift => Action::Previous,
         Key::N => Action::Next,
+        Key::R if !modifiers.shift => Action::Random,
         Key::U => Action::Undo,
         Key::F => Action::Fullscreen(!fullscreen),
         Key::Escape => Action::Fullscreen(false),
@@ -863,6 +866,11 @@ mod tests {
             shortcut(&press(Key::N, Modifiers::SHIFT), false),
             Some(Action::Previous)
         ));
+        assert!(matches!(
+            shortcut(&press(Key::R, Modifiers::NONE), false),
+            Some(Action::Random)
+        ));
+        assert!(shortcut(&press(Key::R, Modifiers::SHIFT), false).is_none());
         assert!(shortcut(&press(Key::N, Modifiers::COMMAND), false).is_none());
     }
 

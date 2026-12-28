@@ -308,6 +308,64 @@ impl Catalog {
         }
     }
 
+    /// Pick one offset in the filtered queue. Never mix skips into
+    /// the draw while the current file is the only fresh candidate.
+    pub fn random_candidate(
+        &self,
+        current: Option<Token>,
+        pass: Option<i64>,
+    ) -> Result<Option<Token>> {
+        let fresh: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_queue WHERE mark=0)",
+            [],
+            |row| row.get(0),
+        )?;
+        let filter = if fresh {
+            "mark=0"
+        } else {
+            "mark>0 AND mark<=?2"
+        };
+        // PERF: Draw a single offset without sorting by a random
+        // value for every row or loading any intervening paths.
+        let query = format!(
+            "SELECT id FROM review_queue WHERE {filter} AND id IS NOT ?1
+             LIMIT 1 OFFSET (SELECT abs(random() % MAX(1,COUNT(*)))
+             FROM review_queue WHERE {filter} AND id IS NOT ?1)"
+        );
+        let mut query = self.db.prepare_cached(&query)?;
+        let current = current.map(|token| token.id);
+        let id = if fresh {
+            query.query_row([current], |row| row.get(0)).optional()?
+        } else {
+            query
+                .query_row(params![current, pass.unwrap_or(i64::MAX)], |row| row.get(0))
+                .optional()?
+        };
+        match id {
+            Some(id) => self.current(id),
+            None => Ok(None),
+        }
+    }
+
+    /// A jump into skipped files can leave unvisited predecessors.
+    pub fn previous_skip(&self, item: Token) -> Result<Option<Token>> {
+        let Mark::Skipped(sequence) = item.mark else {
+            return Ok(None);
+        };
+        let id = self
+            .db
+            .query_row(
+                "SELECT id FROM review_queue WHERE mark>0 AND mark<?1 ORDER BY mark DESC LIMIT 1",
+                [sequence],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.current(id),
+            None => Ok(None),
+        }
+    }
+
     /// Use the outgoing skip number even when a re-skip moved the
     /// file beyond this pass. New arrivals always precede skips.
     pub fn pending_after(

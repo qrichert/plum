@@ -154,6 +154,21 @@ fn navigation(
             if let Some(filters) = filters::show(ui, state.filters, busy) {
                 *command = Some(Command::Filter(filters));
             }
+            // Show the shortcut alone when the full label would
+            // push scan progress onto a third row.
+            let compact = ui.available_size_before_wrap().x < 195.0;
+            let target = state.current.as_ref().map(|item| item.token);
+            if ui
+                .add_enabled(
+                    !busy && (state.remaining > 0 || state.skipped > 0),
+                    Button::new(if compact { "R" } else { "Random" }),
+                )
+                .accessible_name("Random")
+                .on_hover_text("Jump to a random pending file (R)")
+                .clicked()
+            {
+                *command = Some(Command::Review(crate::Action::Random, target));
+            }
         } else {
             filters::close(ui.ctx());
         }
@@ -669,6 +684,20 @@ mod tests {
             click(&state, false, "Review"),
             Some(Command::Show(Page::Review))
         ));
+    }
+
+    #[test]
+    fn random_is_available_when_only_skips_remain() {
+        let state = Snapshot {
+            page: Page::Review,
+            skipped: 2,
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            click(&state, false, "Random"),
+            Some(Command::Review(crate::Action::Random, None))
+        ));
+        assert!(click(&state, true, "Random").is_none());
     }
 
     #[test]

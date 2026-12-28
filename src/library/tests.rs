@@ -984,6 +984,73 @@ fn deciding_after_going_back_offers_the_visited_undecided_successor() {
 }
 
 #[test]
+fn random_jump_preserves_the_filtered_queue_and_its_neighbors() {
+    let dir = Fixture::new();
+    media(&dir, "hidden.mov", 1);
+    let first = media(&dir, "a.jpg", 2);
+    let second = media(&dir, "b.jpg", 3);
+    let mut worker = start_review(&dir);
+    worker.handle(Command::Sort(Sort::Path)).unwrap();
+    filter(
+        &mut worker,
+        ReviewFilters::parse(Some(MediaKind::Image), "", "", false).unwrap(),
+    );
+    assert_eq!(path(&worker), second.path);
+    act(&mut worker, Action::Random);
+    assert_eq!(path(&worker), first.path);
+    assert_eq!(worker.state.remaining, 2);
+    assert_eq!(worker.state.undo, None);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), second.path);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), first.path);
+    decide(&mut worker, Decision::Keep);
+    assert_eq!(path(&worker), second.path);
+    act(&mut worker, Action::Random);
+    assert_eq!(path(&worker), second.path);
+}
+
+#[test]
+fn random_excludes_skips_until_only_skips_remain_and_keeps_their_order() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    let first = path(&worker).to_owned();
+    decide(&mut worker, Decision::Skip);
+    let second = path(&worker).to_owned();
+    act(&mut worker, Action::Random);
+    assert_eq!(path(&worker), second);
+    decide(&mut worker, Decision::Skip);
+    let undo = worker.state.undo;
+    assert!(worker.state.current.is_none());
+    act(&mut worker, Action::Random);
+    if path(&worker) == first {
+        act(&mut worker, Action::Random);
+    }
+    assert_eq!(path(&worker), second);
+    act(&mut worker, Action::Previous);
+    assert_eq!(path(&worker), first);
+    act(&mut worker, Action::Next);
+    assert_eq!(path(&worker), second);
+    assert_eq!(worker.state.undo, undo);
+    assert_eq!(worker.state.skipped, 2);
+    assert_eq!(worker.state.remaining, 2);
+}
+
+#[test]
+fn random_never_readmits_a_reskip_to_the_current_pass() {
+    let dir = Fixture::new();
+    let mut worker = review(&dir);
+    decide(&mut worker, Decision::Skip);
+    decide(&mut worker, Decision::Skip);
+    act(&mut worker, Action::ReviewSkipped);
+    decide(&mut worker, Decision::Skip);
+    let remaining = path(&worker).to_owned();
+    act(&mut worker, Action::Random);
+    assert_eq!(path(&worker), remaining);
+    assert_eq!(worker.state.remaining, 1);
+}
+
+#[test]
 fn saved_grid_view_is_shared_across_tabs_and_restarts() {
     let dir = Fixture::new();
     let mut worker = review(&dir);

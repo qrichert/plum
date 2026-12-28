@@ -739,7 +739,27 @@ impl Worker {
                 self.browse(true)?;
             }
             Action::Previous => self.browse(false)?,
+            Action::Random => self.jump(current)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn jump(&mut self, current: Option<Token>) -> Result<()> {
+        while let Some(next) = self.catalog.random_candidate(current, self.pass)? {
+            let Some(file) = self.catalog.verify(next)? else {
+                self.withdraw_offline_sources()?;
+                continue;
+            };
+            // A jump leaves any copy detour. The catalog still owns
+            // decisions, undo, and the sorted correction history.
+            self.copy_review = None;
+            self.history.clear();
+            if next.decision() == Some(Decision::Skip) && self.pass.is_none() {
+                self.pass = self.catalog.skip_limit()?;
+                self.catalog.begin_pass()?;
+            }
+            return self.present(next, &file, VisitKind::Queue);
         }
         Ok(())
     }
@@ -805,6 +825,35 @@ impl Worker {
                 return self.present(token, &file, kind);
             }
             position = if forward { position + 1 } else { position - 1 };
+        }
+        // A random jump can start in the middle of a skipped pass.
+        // Follow skip order beyond either end of the visit history.
+        if let Some(limit) = self.pass
+            && let Some(item) = &self.state.current
+            && item.token.decision() == Some(Decision::Skip)
+            && !self.explicit_preview
+        {
+            let anchor = item.token;
+            while let Some(next) = if forward {
+                self.catalog
+                    .pending_after(anchor, self.state.sort, Some(limit))?
+            } else {
+                self.catalog.previous_skip(anchor)?
+            } {
+                if let Some(file) = self.catalog.verify(next)? {
+                    if !forward {
+                        self.history.insert(
+                            0,
+                            Visit {
+                                token: next,
+                                copy: false,
+                            },
+                        );
+                    }
+                    return self.present(next, &file, VisitKind::Queue);
+                }
+                self.withdraw_offline_sources()?;
+            }
         }
         if forward && self.state.current.is_some() {
             self.advance(true)?;
