@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 grid: folders::Grid::default(),
                 buttons: review_button::Buttons::new(&creation.egui_ctx),
                 transport: controls::Panel::default(),
+                held_key: None,
                 requested_fullscreen: None,
                 fullscreen_ready_at: 0.0,
             }))
@@ -79,6 +80,7 @@ struct PlayerApp<'a> {
     grid: folders::Grid,
     buttons: review_button::Buttons,
     transport: controls::Panel,
+    held_key: Option<HeldKey>,
     requested_fullscreen: Option<bool>,
     fullscreen_ready_at: f64,
 }
@@ -201,6 +203,13 @@ enum Action {
     Fullscreen(bool),
 }
 
+struct HeldKey {
+    key: Key,
+    modifiers: egui::Modifiers,
+    action: Action,
+    next: f64,
+}
+
 impl eframe::App for PlayerApp<'_> {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Session::Library(library) = &self.review {
@@ -229,6 +238,7 @@ impl eframe::App for PlayerApp<'_> {
         let mut copies_open = copies::is_open(ui.ctx());
         let mut editing_filters = folders::filters_open(ui.ctx());
         let Some((bounds, busy)) = self.review_area(ui) else {
+            self.held_key = None;
             if !popup && ui.input(|input| input.key_pressed(Key::Escape)) {
                 self.requested_fullscreen = Some(false);
             }
@@ -245,10 +255,8 @@ impl eframe::App for PlayerApp<'_> {
         let fullscreen = self
             .requested_fullscreen
             .unwrap_or_else(|| ui.input(|input| input.viewport().fullscreen.unwrap_or(false)));
-        // A key that dismisses a menu must not also act on the preview.
-        let mut action = (!popup)
-            .then(|| review_shortcut(ui, fullscreen, loading, busy))
-            .flatten();
+        let menu = popup || copies_open || editing_filters;
+        let mut action = self.keyboard(ui, fullscreen, menu, busy);
         let mut copy_command = None;
         if let Some((id, path)) = self.review.preview() {
             let enabled = !busy && !self.launcher.pending() && !copies_open;
@@ -402,6 +410,27 @@ impl PlayerApp<'_> {
             library.send(command);
         }
         Some((area?, library.busy()))
+    }
+
+    fn keyboard(
+        &mut self,
+        ui: &egui::Ui,
+        fullscreen: bool,
+        menu: bool,
+        busy: bool,
+    ) -> Option<Action> {
+        // A key that dismisses a menu must not also act on the preview.
+        if menu || egui::Popup::is_any_open(ui.ctx()) {
+            self.held_key = None;
+            return None;
+        }
+        let pressed = review_shortcut(ui, fullscreen, self.player.state.loading(), busy);
+        repeat_shortcut(
+            ui,
+            &mut self.held_key,
+            pressed,
+            busy || self.player.loading_or_seeking(),
+        )
     }
 
     fn apply(&mut self, context: &egui::Context, action: Action) {
@@ -721,6 +750,58 @@ fn review_shortcut(ui: &egui::Ui, fullscreen: bool, loading: bool, busy: bool) -
         Action::External(_) if busy => None,
         _ => Some(action),
     }
+}
+
+fn repeat_shortcut(
+    ui: &egui::Ui,
+    held: &mut Option<HeldKey>,
+    pressed: Option<Action>,
+    busy: bool,
+) -> Option<Action> {
+    let (now, modifiers, focused) = ui.input(|input| (input.time, input.modifiers, input.focused));
+    if !focused || ui.ctx().egui_wants_keyboard_input() {
+        *held = None;
+        return pressed;
+    }
+    if let Some(action) = pressed {
+        *held = None;
+        let key = match action {
+            Action::Next | Action::Previous => Key::N,
+            Action::Playback(Playback::NextFrame | Playback::PreviousFrame) => Key::E,
+            Action::Playback(Playback::Seek(seconds)) if seconds < 0 => Key::ArrowLeft,
+            Action::Playback(Playback::Seek(_)) => Key::ArrowRight,
+            _ => return pressed,
+        };
+        // Leave time for a single tap before repeating.
+        *held = Some(HeldKey {
+            key,
+            modifiers,
+            action,
+            next: now + 0.4,
+        });
+    }
+    let current = held.as_mut()?;
+    if current.modifiers != modifiers || !ui.input(|input| input.key_down(current.key)) {
+        *held = None;
+        return pressed;
+    }
+    let mut result = pressed;
+    if now >= current.next {
+        // File changes need more reading time than frame steps or
+        // seeks. Drop missed ticks so slow loads never cause a burst.
+        current.next = now
+            + if current.key == Key::N {
+                1.0 / 3.0
+            } else {
+                0.2
+            };
+        if !busy {
+            result = Some(current.action);
+        }
+    }
+    ui.ctx()
+        .request_repaint_after(Duration::from_secs_f64(current.next - now));
+    result
 }
 
 fn keyboard_action(events: &[egui::Event], mut fullscreen: bool, loading: bool) -> Option<Action> {
@@ -1063,6 +1144,100 @@ mod tests {
             let (viewport, _) = show_path(ui, bounds, &path, Some((1, 1)), true);
             assert!(viewport.height() - DETAILS_HEIGHT >= 108.0);
         });
+    }
+
+    #[test]
+    fn held_shortcuts_repeat_slowly_in_the_original_direction() {
+        for (key, modifiers, interval, expected) in [
+            (
+                Key::E,
+                Modifiers::NONE,
+                0.2,
+                Action::Playback(Playback::NextFrame),
+            ),
+            (
+                Key::E,
+                Modifiers::SHIFT,
+                0.2,
+                Action::Playback(Playback::PreviousFrame),
+            ),
+            (Key::N, Modifiers::NONE, 1.0 / 3.0, Action::Next),
+            (Key::N, Modifiers::SHIFT, 1.0 / 3.0, Action::Previous),
+            (
+                Key::ArrowRight,
+                Modifiers::NONE,
+                0.2,
+                Action::Playback(Playback::Seek(5)),
+            ),
+            (
+                Key::ArrowLeft,
+                Modifiers::SHIFT,
+                0.2,
+                Action::Playback(Playback::Seek(-30)),
+            ),
+        ] {
+            let context = egui::Context::default();
+            let mut held = None;
+            let mut tick = |time, events, busy| {
+                let mut action = None;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                context
+                    .run_ui(input, |ui| {
+                        let pressed = review_shortcut(ui, false, false, busy);
+                        action = repeat_shortcut(ui, &mut held, pressed, busy);
+                    })
+                    .drop_without_applying_deltas();
+                action
+            };
+            let check = |action| match (action, expected) {
+                (Some(Action::Next), Action::Next) | (Some(Action::Previous), Action::Previous) => {
+                }
+                (Some(Action::Playback(actual)), Action::Playback(wanted)) => {
+                    assert_eq!(actual, wanted);
+                }
+                _ => panic!("Unexpected action for {key:?}"),
+            };
+            check(tick(
+                0.0,
+                vec![Event::ModifiersChanged(modifiers), press(key, modifiers)],
+                false,
+            ));
+            assert!(tick(0.39, vec![press(key, modifiers)], false).is_none());
+            check(tick(0.4, vec![], false));
+            assert!(tick(0.399 + interval, vec![], false).is_none());
+            check(tick(0.401 + interval, vec![], false));
+            assert!(tick(2.0, vec![], true).is_none());
+            assert!(tick(2.01, vec![], false).is_none());
+            check(tick(2.01 + interval, vec![], false));
+            let mut release = press(key, modifiers);
+            if let Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            assert!(tick(2.5, vec![release], false).is_none());
+            assert!(tick(3.0, vec![], false).is_none());
+        }
+    }
+
+    #[test]
+    fn decisions_and_undo_never_arm_a_repeat() {
+        for key in [Key::D, Key::K, Key::S, Key::U] {
+            let mut held = None;
+            let input = egui::RawInput {
+                events: vec![press(key, Modifiers::NONE)],
+                ..Default::default()
+            };
+            egui::Context::default()
+                .run_ui(input, |ui| {
+                    let pressed = review_shortcut(ui, false, false, false);
+                    assert!(repeat_shortcut(ui, &mut held, pressed, false).is_some());
+                    assert!(held.is_none());
+                })
+                .drop_without_applying_deltas();
+        }
     }
 
     #[test]
