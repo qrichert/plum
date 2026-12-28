@@ -598,7 +598,7 @@ fn trash_migration_preserves_version_two_decisions_and_pause_setting() {
     drop(db);
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     assert!(catalog.hashing_paused().unwrap());
-    assert_eq!(catalog.hash_counts().unwrap(), (1, 1));
+    assert_eq!(catalog.hash_totals().unwrap().files, (1, 1));
     catalog.begin_rejections().unwrap();
     let rows = catalog.rejections(0, 1, false).unwrap();
     assert!(rows[0].rejection.as_ref().unwrap().failure.is_none());
@@ -628,7 +628,7 @@ fn trash_recovery_retires_only_the_interrupted_decision() {
         Some(&interrupted.file.path)
     );
     catalog.merge(&files).unwrap();
-    assert_eq!(catalog.hash_counts().unwrap(), (0, 3));
+    assert_eq!(catalog.hash_totals().unwrap().files, (0, 3));
     let fresh = catalog.current(interrupted.token.id).unwrap().unwrap();
     assert_ne!(fresh.revision, interrupted.token.revision);
     assert_eq!(fresh.decision(), None);
@@ -794,7 +794,7 @@ fn trash_success_retires_preview_undo_and_hash_work_until_a_fresh_restore() {
     assert!(catalog.lookup(item.token).unwrap().is_none());
     assert_eq!(catalog.rejection_totals().unwrap().count, 1);
     assert_eq!(catalog.undo_target().unwrap().unwrap().id, 1);
-    assert_eq!(catalog.hash_counts().unwrap(), (0, 1));
+    assert_eq!(catalog.hash_totals().unwrap().files, (0, 1));
     let hash = Fingerprint {
         sample: [1; 16],
         digest: Some([2; 32]),
@@ -829,7 +829,7 @@ fn version_one_preserves_actions_when_enabling_fingerprints() {
         .unwrap();
     drop(db);
     let catalog = Catalog::open(&dir.database()).unwrap();
-    assert_eq!(catalog.hash_counts().unwrap(), (0, 1));
+    assert_eq!(catalog.hash_totals().unwrap().files, (0, 1));
     assert_eq!(catalog.pending(0).unwrap(), [1]);
     let pending = catalog.pending_file(1).unwrap().unwrap();
     assert_eq!(pending.token.decision(), Some(Decision::Skip));
@@ -901,7 +901,7 @@ fn a_sample_alone_never_confirms_identical_contents() {
         );
     }
     assert!(catalog.copy_group(first.token).unwrap().is_none());
-    assert_eq!(catalog.hash_counts().unwrap(), (2, 2));
+    assert_eq!(catalog.hash_totals().unwrap().files, (2, 2));
     assert_eq!(catalog.counts().unwrap().remaining, 0);
 }
 
@@ -956,10 +956,10 @@ fn replacement_loses_completed_evidence_and_rejects_late_results() {
     };
     catalog.record_fingerprint(&old, &hash).unwrap();
     catalog.merge(std::slice::from_ref(&file)).unwrap();
-    assert_eq!(catalog.hash_counts().unwrap(), (1, 1));
+    assert_eq!(catalog.hash_totals().unwrap().files, (1, 1));
     file.stamp.object = Some(vec![42]);
     catalog.merge(&[file]).unwrap();
-    assert_eq!(catalog.hash_counts().unwrap(), (0, 1));
+    assert_eq!(catalog.hash_totals().unwrap().files, (0, 1));
     assert!(!catalog.record_fingerprint(&old, &hash).unwrap());
     let replacement = catalog.pending_file(1).unwrap().unwrap();
     assert_ne!(replacement.token.revision, old.token.revision);
@@ -1241,7 +1241,7 @@ fn portable_drive_keeps_exact_matches_without_authorizing_trash() {
     let mut catalog = Catalog::open(&dir.database()).unwrap();
     catalog.merge(&files).unwrap();
     assert_eq!(catalog.current(4).unwrap(), Some(pending));
-    assert_eq!(catalog.hash_counts().unwrap(), (3, 4));
+    assert_eq!(catalog.hash_totals().unwrap().files, (3, 4));
     let counts = catalog.counts().unwrap();
     assert_eq!((counts.kept, counts.skipped, counts.rejected), (1, 1, 1));
     catalog.begin_rejections().unwrap();
@@ -1621,7 +1621,7 @@ fn large_index_uses_ordered_lookups() {
         assert_eq!(peers.len(), 32);
         assert_eq!(peers[0].token.id, if backwards { 40_000 } else { 25_001 });
     }
-    assert_eq!(catalog.hash_counts().unwrap(), (50_000, 100_000));
+    assert_eq!(catalog.hash_totals().unwrap().files, (50_000, 100_000));
     check_filtered_lookups(&catalog);
     for (sql, params) in [
         (Sort::Largest.next_fresh(), params![false]),

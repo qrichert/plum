@@ -2717,7 +2717,7 @@ fn an_indexed_apple_double_file_leaves_review_and_stays_hidden_offline() {
     fs::rename(&folder, &away).unwrap();
     let mut worker = open(&dir);
     assert_eq!(worker.catalog.library_progress().unwrap().total, 0);
-    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 0));
+    assert_eq!(worker.catalog.hash_totals().unwrap().files, (0, 0));
     fs::rename(&away, &folder).unwrap();
     fs::write(&path, [42; 50]).unwrap();
     worker.handle(Command::Refresh).unwrap();
@@ -2738,7 +2738,7 @@ fn removing_includes_hides_saved_files_until_the_parent_is_added() {
     worker.handle(Command::Remove(unchecked.id)).unwrap();
     finish(&mut worker);
     assert_eq!(worker.state.copy_marker, CopyMarker::None);
-    assert_eq!(worker.catalog.hash_counts().unwrap(), (2, 2));
+    assert_eq!(worker.catalog.hash_totals().unwrap().files, (2, 2));
     decide(&mut worker, Decision::Keep);
     decide(&mut worker, Decision::Skip);
     let main = sources.iter().find(|source| source.enabled).unwrap();
@@ -2749,7 +2749,7 @@ fn removing_includes_hides_saved_files_until_the_parent_is_added() {
 
     let mut worker = open(&dir);
     assert_eq!(worker.catalog.library_progress().unwrap().total, 0);
-    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 0));
+    assert_eq!(worker.catalog.hash_totals().unwrap().files, (0, 0));
     assert_eq!(worker.catalog.saved_skips().unwrap(), 0);
     assert_eq!(worker.state.kept, 0);
     worker
@@ -2760,7 +2760,7 @@ fn removing_includes_hides_saved_files_until_the_parent_is_added() {
         .unwrap();
     finish(&mut worker);
     if reliable {
-        assert_eq!(worker.catalog.hash_counts().unwrap(), (3, 3));
+        assert_eq!(worker.catalog.hash_totals().unwrap().files, (3, 3));
         assert_eq!(worker.state.kept, 1);
         assert_eq!(worker.catalog.saved_skips().unwrap(), 1);
     }
@@ -2809,6 +2809,7 @@ fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
     ));
     assert_eq!(worker.state.copy_marker, CopyMarker::None);
     assert_eq!(worker.state.hashing.total, 2);
+    assert_eq!(worker.state.hashing.total_bytes, 7);
     let origin = worker.state.current.as_ref().unwrap().token;
     assert!(
         worker
@@ -2831,6 +2832,8 @@ fn refreshing_with_an_exclusion_cancels_the_detour_and_keeps_saved_evidence() {
     worker.handle(Command::Toggle(exclusion, false)).unwrap();
     finish(&mut worker);
     // The disabled include is still known and needs no new read.
+    assert_eq!(worker.state.hashing.total_bytes, 11);
+    assert_eq!(worker.state.hashing.completed_bytes, 11);
     assert_eq!(worker.state.hashing.completed, 3);
     assert_eq!(worker.state.copy_marker, CopyMarker::Available(1));
     assert_eq!(worker.state.remaining, 1);
@@ -2853,7 +2856,7 @@ fn offline_evidence_does_not_grant_review_access() {
     worker.handle(Command::ReviewCopies(origin)).unwrap();
     decide(&mut worker, Decision::Keep);
     assert!(path(&worker).ends_with("next.jpg"));
-    assert_eq!(worker.catalog.hash_counts().unwrap(), (3, 3));
+    assert_eq!(worker.catalog.hash_totals().unwrap().files, (3, 3));
 }
 
 #[test]
@@ -2871,6 +2874,7 @@ fn replacement_after_opening_the_popup_cannot_be_revealed() {
     worker.update_snapshot().unwrap();
     assert_eq!(worker.state.copy_marker, CopyMarker::None);
     assert_eq!(worker.state.hashing.completed, 2);
+    assert_eq!(worker.state.hashing.completed_bytes, 7);
 }
 
 #[test]
@@ -2896,6 +2900,8 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
     }
     let progress = worker.state.hashing.file_bytes;
     assert_eq!(progress.unwrap().1, size);
+    assert_eq!(worker.state.hashing.total_bytes, size);
+    assert_eq!(worker.state.hashing.completed_bytes, 0);
     worker
         .handle(Command::HashSpeed(HashSpeed::Maximum))
         .unwrap();
@@ -2904,6 +2910,7 @@ fn changing_hash_speed_keeps_the_current_read_and_survives_reopening() {
     finish_hashing(&mut worker);
     assert_eq!(worker.state.hashing.completed, 1);
     assert!(worker.state.hashing.file_bytes.is_none());
+    assert_eq!(worker.state.hashing.completed_bytes, size);
     drop(worker);
     let mut worker = open(&dir);
     assert_eq!(worker.state.hashing.speed, HashSpeed::Maximum);
@@ -2921,7 +2928,7 @@ fn a_pause_while_playback_has_priority_survives_restart() {
     worker.hashing.playback_busy.store(true, Ordering::Relaxed);
     worker.hash_step().unwrap();
     worker.handle(Command::HashPause(true)).unwrap();
-    assert_eq!(worker.catalog.hash_counts().unwrap(), (0, 3));
+    assert_eq!(worker.catalog.hash_totals().unwrap().files, (0, 3));
     drop(worker);
     let mut worker = open(&dir);
     assert!(worker.state.hashing.paused && !worker.state.hashing.active);
@@ -3287,6 +3294,8 @@ fn sampling_prioritizes_likely_duplicates_then_finishes_unmatched_files() {
         .into_iter()
         .map(|id| worker.catalog.pending_file(id).unwrap().unwrap().file.path)
         .collect::<Vec<_>>();
+    assert_eq!(worker.state.hashing.completed_bytes, 200_000);
+    assert_eq!(worker.state.hashing.total_bytes, 400_001);
     assert!(pending.contains(&dir.0.join("c.jpg")));
     assert!(pending.contains(&dir.0.join("singleton.jpg")));
     finish_hashing(&mut worker);

@@ -42,6 +42,12 @@ pub(super) const PEERS: &str =
 pub(super) const PENDING: &str = "SELECT id FROM visible_files WHERE digest IS NULL
     AND id>?1 ORDER BY id LIMIT 64";
 
+pub struct HashTotals {
+    pub files: (usize, usize),
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HashSpeed {
     #[default]
@@ -97,11 +103,20 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn hash_counts(&self) -> Result<(usize, usize)> {
+    /// Count completed and total files and their logical sizes.
+    pub fn hash_totals(&self) -> Result<HashTotals> {
         Ok(self.db.query_row(
-            "SELECT count(digest),count(*) FROM visible_files",
+            "SELECT count(digest),count(*),
+             coalesce(sum(size) FILTER (WHERE digest IS NOT NULL),0),
+             coalesce(sum(size),0) FROM visible_files",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok(HashTotals {
+                    files: (row.get(0)?, row.get(1)?),
+                    completed_bytes: row.get(2)?,
+                    total_bytes: row.get(3)?,
+                })
+            },
         )?)
     }
 

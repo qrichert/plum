@@ -379,25 +379,7 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 };
                 ui.label(RichText::new(rate).color(SECONDARY));
             });
-            let status = if progress.paused {
-                "Paused · "
-            } else if progress.active {
-                "Checking contents… "
-            } else {
-                ""
-            };
-            ui.add(
-                egui::Label::new(format!(
-                    "{status}{} of {} files checked",
-                    progress.completed, progress.total
-                ))
-                .wrap(),
-            );
-            if let Some((read, total)) = progress.file_bytes {
-                let read = crate::catalog::format_size(read);
-                let total = crate::catalog::format_size(total);
-                ui.label(format!("Current file · {read} of {total}"));
-            }
+            hash_progress(ui, progress);
             ui.add(
                 egui::Label::new(
                     RichText::new("Includes known files in unchecked folders.").color(SECONDARY),
@@ -435,6 +417,48 @@ fn duplicate_detection(ui: &mut Ui, state: &Snapshot, busy: bool, command: &mut 
                 );
             }
         });
+}
+
+fn hash_progress(ui: &mut Ui, progress: &crate::library::HashProgress) {
+    if progress.total_bytes > 0 {
+        // The current read is provisional until the hash is accepted.
+        // Never show completion while the last file is being verified.
+        let live = progress.file_bytes.map_or(0, |(read, _)| read);
+        let checked = progress.completed_bytes + live;
+        let total = progress.total_bytes;
+        let percent = if progress.completed == progress.total {
+            100
+        } else {
+            (100 * u128::from(checked) / u128::from(total)).min(99)
+        };
+        #[expect(clippy::cast_precision_loss)]
+        let fraction = checked as f32 / total as f32;
+        ui.add(egui::ProgressBar::new(fraction).desired_height(5.0));
+        ui.label(format!(
+            "{} of {} · {percent}%",
+            crate::catalog::format_size(checked),
+            crate::catalog::format_size(total)
+        ));
+    }
+    let status = if progress.paused {
+        "Paused · "
+    } else if progress.active {
+        "Checking contents… "
+    } else {
+        ""
+    };
+    ui.add(
+        egui::Label::new(format!(
+            "{status}{} of {} files checked",
+            progress.completed, progress.total
+        ))
+        .wrap(),
+    );
+    if let Some((read, total)) = progress.file_bytes {
+        let read = crate::catalog::format_size(read);
+        let total = crate::catalog::format_size(total);
+        ui.label(format!("Current file · {read} of {total}"));
+    }
 }
 
 fn source_group(
@@ -1261,6 +1285,39 @@ mod tests {
             click(&state, false, "Background"),
             Some(Command::HashSpeed(HashSpeed::Background))
         ));
+    }
+
+    #[test]
+    fn overall_hash_progress_includes_only_the_live_read_until_verified() {
+        let mut state = Snapshot::default();
+        state.hashing.total = 2;
+        state.hashing.completed = 1;
+        state.hashing.completed_bytes = 100_000_000;
+        state.hashing.total_bytes = 300_000_000;
+        for (live, label) in [
+            (
+                Some((50_000_000, 200_000_000)),
+                "150.0 MB of 300.0 MB · 50%",
+            ),
+            (None, "100.0 MB of 300.0 MB · 33%"),
+            (
+                Some((200_000_000, 200_000_000)),
+                "300.0 MB of 300.0 MB · 99%",
+            ),
+        ] {
+            state.hashing.file_bytes = live;
+            let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+            let shown = has_text(&frame, label);
+            frame.drop_without_applying_deltas();
+            assert!(shown, "{label}");
+        }
+        state.hashing.completed = 2;
+        state.hashing.file_bytes = None;
+        state.hashing.completed_bytes = state.hashing.total_bytes;
+        let (frame, _) = draw(&egui::Context::default(), &state, Vec::new());
+        let shown = has_text(&frame, "300.0 MB of 300.0 MB · 100%");
+        frame.drop_without_applying_deltas();
+        assert!(shown);
     }
 
     #[test]

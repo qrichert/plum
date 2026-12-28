@@ -133,6 +133,8 @@ pub struct HashProgress {
     pub active: bool,
     pub errors: usize,
     pub waiting: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
     pub file_bytes: Option<(u64, u64)>,
 }
 

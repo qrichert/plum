@@ -58,12 +58,15 @@ enum Outcome {
 impl Worker {
     pub(super) fn restart_hashing(&mut self) -> Result<()> {
         let paused = self.catalog.hashing_paused()?;
-        let (completed, total) = self.catalog.hash_counts()?;
+        let totals = self.catalog.hash_totals()?;
+        let (completed, total) = totals.files;
         self.state.hashing = HashProgress {
             speed: self.state.hashing.speed,
             paused,
             completed,
             total,
+            completed_bytes: totals.completed_bytes,
+            total_bytes: totals.total_bytes,
             active: !paused && completed < total,
             ..HashProgress::default()
         };
@@ -136,6 +139,7 @@ impl Worker {
             Outcome::Read(result) => {
                 if self.catalog.record_fingerprint(item, &result)? && result.digest.is_some() {
                     progress.completed += 1;
+                    progress.completed_bytes += item.file.stamp.size;
                     // A peer can be unchecked or have a different
                     // decision by the time the read completes.
                     if self.state.filters.duplicates_only && !self.new_duplicates {

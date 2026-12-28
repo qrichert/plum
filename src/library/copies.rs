@@ -324,7 +324,11 @@ impl Worker {
             Ok(now) if now.volume != item.file.volume => Ok(Status::WrongVolume),
             Ok(_) => {
                 self.catalog.invalidate_fingerprint(item.token)?;
-                self.state.hashing.completed = self.state.hashing.completed.saturating_sub(1);
+                let progress = &mut self.state.hashing;
+                progress.completed = progress.completed.saturating_sub(1);
+                progress.completed_bytes = progress
+                    .completed_bytes
+                    .saturating_sub(item.file.stamp.size);
                 self.catalog.block_hash(item.token.id)?;
                 self.state.hashing.errors += 1;
                 Ok(Status::Replaced)
