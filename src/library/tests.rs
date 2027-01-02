@@ -6,6 +6,13 @@ use crate::review::Decision;
 use crate::scan::MediaKind;
 use crate::test_support::Fixture;
 
+impl UpdateReceiver {
+    fn next(&self) -> Update {
+        self.ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        self.take()
+    }
+}
+
 #[test]
 fn rejected_selection_is_local_to_the_page_and_current_scan() {
     let dir = Fixture::new();
@@ -287,33 +294,31 @@ fn inspection_holds_fingerprint_results_until_returning_to_the_list() {
         .unwrap();
     worker.handle(Command::Inspect).unwrap();
     let (commands, requests) = mpsc::channel();
-    let (updates, results) = mpsc::sync_channel(2);
+    let (updates, results) = update_channel(egui::Context::default());
     let thread = thread::spawn(move || {
-        worker
-            .run(&requests, &updates, &egui::Context::default())
-            .unwrap();
+        worker.run(&requests, &updates).unwrap();
     });
-    let timeout = Duration::from_secs(10);
+    let mut replies = 0;
     loop {
-        let (state, ack) = results.recv_timeout(timeout).unwrap();
+        let update = results.next();
+        replies += update.replies;
+        let state = update.state;
         assert_eq!(state.hashing.completed, 0);
         if let Some(Inspection::Ready { warnings, .. }) = state.inspection {
-            assert!(!ack);
+            assert_eq!(replies, 1);
             assert_eq!(warnings.unhashed, 1);
             break;
         }
     }
     commands.send(Command::CloseInspection).unwrap();
-    let (state, ack) = results.recv_timeout(timeout).unwrap();
-    assert!(ack && state.inspection.is_none() && !state.hashing.paused);
-    loop {
-        let (state, ack) = results.recv_timeout(timeout).unwrap();
-        assert!(!ack);
-        if !state.hashing.active {
-            assert_eq!(state.hashing.completed, 2);
-            break;
-        }
+    let mut update = results.next();
+    assert_eq!(update.replies, 1);
+    assert!(update.state.inspection.is_none() && !update.state.hashing.paused);
+    while update.state.hashing.active {
+        update = results.next();
+        assert_eq!(update.replies, 0);
     }
+    assert_eq!(update.state.hashing.completed, 2);
     drop(commands);
     thread.join().unwrap();
 }
@@ -804,16 +809,7 @@ fn browsing_forward_preserves_bypassed_files() {
 
 #[test]
 fn live_filter_updates_keep_decisions_locked_until_the_last_response() {
-    let (commands, requests) = mpsc::channel();
-    let (updates, receiver) = mpsc::sync_channel(2);
-    let mut library = Library {
-        commands,
-        updates: receiver,
-        state: Snapshot::default(),
-        failed: false,
-        pending: 0,
-        playback_busy: Arc::new(AtomicBool::new(false)),
-    };
+    let (mut library, requests, updates) = library_channels(Snapshot::default(), 0);
     let videos = ReviewFilters::parse(Some(MediaKind::Video), "", "", false).unwrap();
     library.send(Command::Filter(videos));
     library.send(Command::Filter(ReviewFilters::default()));
@@ -821,24 +817,114 @@ fn live_filter_updates_keep_decisions_locked_until_the_last_response() {
     assert!(
         matches!(requests.try_recv(), Ok(Command::Filter(value)) if value == ReviewFilters::default())
     );
-    updates.send((Snapshot::default(), false)).unwrap();
+    updates.send(Snapshot::default(), false).unwrap();
     updates
-        .send((
+        .send(
             Snapshot {
                 filters: videos,
                 ..Snapshot::default()
             },
             true,
-        ))
+        )
         .unwrap();
     library.poll();
     assert!(library.busy());
     library.send(Command::Review(Action::Decide(Decision::Delete), None));
     assert!(requests.try_recv().is_err());
-    updates.send((Snapshot::default(), true)).unwrap();
+    updates.send(Snapshot::default(), true).unwrap();
     library.poll();
     assert!(!library.busy());
     assert_eq!(library.state.filters, ReviewFilters::default());
+}
+
+#[test]
+fn unread_replies_unlock_input_together_even_after_more_progress() {
+    let (mut library, _requests, updates) = library_channels(Snapshot::default(), 2);
+    updates.send(Snapshot::default(), true).unwrap();
+    updates.send(Snapshot::default(), true).unwrap();
+    let latest = Snapshot {
+        found: 10,
+        ..Snapshot::default()
+    };
+    updates.send(latest, false).unwrap();
+    library.poll();
+    assert!(!library.busy());
+    assert_eq!(library.state.found, 10);
+}
+
+#[test]
+fn progress_arriving_between_wakeup_and_read_uses_the_same_notification() {
+    let (updates, receiver) = update_channel(egui::Context::default());
+    updates.send(Snapshot::default(), true).unwrap();
+    receiver.ready.try_recv().unwrap();
+    let latest = Snapshot {
+        found: 5,
+        ..Snapshot::default()
+    };
+    updates.send(latest, false).unwrap();
+    let update = receiver.take();
+    assert_eq!(update.state.found, 5);
+    assert_eq!(update.replies, 1);
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn startup_resume_survives_unread_progress_exactly_once() {
+    let dir = Fixture::new();
+    media(&dir, "movie.mp4", 2);
+    let worker = start_review(&dir);
+    let mut state = worker.state.clone();
+    let point = (state.current.as_ref().unwrap().token, 12.5);
+    let (mut library, _requests, updates) = library_channels(Snapshot::default(), 1);
+    state.resume = Some(point);
+    updates.send(state.clone(), true).unwrap();
+    state.resume = None;
+    updates.send(state.clone(), false).unwrap();
+    assert_eq!(library.poll(), (true, Some(point)));
+    assert!(!library.busy());
+    updates.send(state, false).unwrap();
+    assert_eq!(library.poll(), (false, None));
+}
+
+#[test]
+fn returning_to_the_same_preview_before_a_poll_still_reloads_it() {
+    let dir = Fixture::new();
+    let worker = review(&dir);
+    let (mut library, _requests, updates) = library_channels(worker.state.clone(), 0);
+    updates.send(worker.state.clone(), false).unwrap();
+    updates.send(Snapshot::default(), false).unwrap();
+    updates.send(worker.state.clone(), false).unwrap();
+    assert!(library.poll().0);
+    assert!(!library.poll().0);
+}
+
+#[test]
+fn a_worker_error_replaces_unread_progress_and_survives_disconnect() {
+    let (mut library, _requests, updates) = library_channels(Snapshot::default(), 1);
+    updates.send(Snapshot::default(), true).unwrap();
+    let failure = Snapshot {
+        error: Some("Catalog unavailable".into()),
+        ..Snapshot::default()
+    };
+    updates.send(failure, true).unwrap();
+    drop(updates);
+    library.poll();
+    assert!(library.failed);
+    assert_eq!(library.state.error.as_deref(), Some("Catalog unavailable"));
+}
+
+fn library_channels(state: Snapshot, pending: usize) -> (Library, Receiver<Command>, UpdateSender) {
+    let (commands, requests) = mpsc::channel();
+    let (updates, receiver) = update_channel(egui::Context::default());
+    let library = Library {
+        state,
+        pending,
+        failed: false,
+        commands,
+        updates: receiver,
+        playback_busy: Arc::default(),
+    };
+    (library, requests, updates)
 }
 
 #[test]
@@ -1649,20 +1735,9 @@ fn closing_the_window_saves_the_current_video_through_the_worker_channel() {
     let mut worker = start_review(&dir);
     decide(&mut worker, Decision::Keep);
     let token = worker.state.current.as_ref().unwrap().token;
-    let (commands, requests) = mpsc::channel();
-    let (updates, receiver) = mpsc::sync_channel(1);
-    let library = Library {
-        commands,
-        updates: receiver,
-        state: worker.state.clone(),
-        failed: false,
-        pending: 0,
-        playback_busy: Arc::new(AtomicBool::new(false)),
-    };
+    let (library, requests, updates) = library_channels(worker.state.clone(), 0);
     let thread = thread::spawn(move || {
-        worker
-            .run(&requests, &updates, &egui::Context::default())
-            .unwrap();
+        worker.run(&requests, &updates).unwrap();
     });
     library.shutdown(Some((token, 12.5)), None);
     thread.join().unwrap();
@@ -1678,24 +1753,13 @@ fn shutdown_drains_busy_snapshots_and_never_uses_an_outgoing_timestamp() {
     let dir = Fixture::new();
     let mut worker = review(&dir);
     let outgoing = worker.state.current.as_ref().unwrap().token;
-    let (commands, requests) = mpsc::channel();
-    let (updates, receiver) = mpsc::sync_channel(1);
-    let library = Library {
-        commands,
-        updates: receiver,
-        state: worker.state.clone(),
-        failed: false,
-        pending: 1,
-        playback_busy: Arc::new(AtomicBool::new(false)),
-    };
+    let (library, requests, updates) = library_channels(worker.state.clone(), 1);
     library
         .commands
         .send(Command::Review(Action::Next, Some(outgoing)))
         .unwrap();
     let thread = thread::spawn(move || {
-        worker
-            .run(&requests, &updates, &egui::Context::default())
-            .unwrap();
+        worker.run(&requests, &updates).unwrap();
     });
     library.shutdown(Some((outgoing, 42.0)), Some(22.5));
     thread.join().unwrap();
@@ -2638,25 +2702,25 @@ fn the_first_batch_is_actionable_while_the_walker_is_blocked() {
     worker.state.page = Page::Review;
     worker.state.scanning = true;
     let (commands, requests) = mpsc::channel();
-    let (updates, results) = mpsc::sync_channel(2);
+    let (updates, results) = update_channel(egui::Context::default());
     let thread = thread::spawn(move || {
-        worker
-            .run(&requests, &updates, &egui::Context::default())
-            .unwrap();
+        worker.run(&requests, &updates).unwrap();
     });
-    let timeout = Duration::from_secs(3);
-    let (initial, ready) = results.recv_timeout(timeout).unwrap();
-    assert!(ready && initial.scanning);
+    let initial = results.next();
+    assert_eq!(initial.replies, 1);
+    assert!(initial.state.scanning);
     batches.send(Batch::Files(vec![file])).unwrap();
-    let (state, ack) = results.recv_timeout(timeout).unwrap();
-    assert!(!ack && state.scanning);
-    let token = state.current.unwrap().token;
+    let update = results.next();
+    assert_eq!(update.replies, 0);
+    assert!(update.state.scanning);
+    let token = update.state.current.unwrap().token;
     commands
         .send(Command::Review(Action::Decide(Decision::Keep), Some(token)))
         .unwrap();
-    let (next, ack) = results.recv_timeout(timeout).unwrap();
-    assert!(ack && next.scanning);
-    assert_eq!(next.kept, 1);
+    let next = results.next();
+    assert_eq!(next.replies, 1);
+    assert!(next.state.scanning);
+    assert_eq!(next.state.kept, 1);
     drop(commands);
     thread.join().unwrap();
 }
@@ -3561,6 +3625,63 @@ fn a_cancelled_read_cannot_publish_after_an_exclusion() {
 }
 
 #[test]
+fn scanning_and_hashing_finish_without_ui_polling() {
+    let dir = Fixture::new();
+    let files = 12;
+    for index in 1..=files {
+        media(&dir, &format!("{index}.jpg"), index);
+    }
+    let mut worker = open(&dir);
+    worker
+        .handle(Command::Add {
+            paths: vec![dir.0.clone()],
+            exclude: false,
+        })
+        .unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        dir.database(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (mut library, requests, updates) = library_channels(Snapshot::default(), 1);
+    let thread = thread::spawn(move || {
+        worker.run(&requests, &updates).unwrap();
+    });
+
+    // Wait for the idle snapshot without taking it. Verify the
+    // committed hashes independently before the first UI poll.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if library
+            .updates
+            .latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|update| !update.state.scanning && !update.state.hashing.active)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let completed: usize = db
+        .query_row(
+            "SELECT count(*) FROM files WHERE digest IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    library.poll();
+    let progress = library.state.hashing.clone();
+    let busy = library.busy();
+    drop(library);
+    thread.join().unwrap();
+    assert_eq!(completed, files);
+    assert_eq!(progress.completed, files);
+    assert!(!progress.active && !busy);
+}
+
+#[test]
 fn hash_updates_cannot_acknowledge_commands_or_restart_the_preview() {
     let dir = Fixture::new();
     let worker = with_unchecked_copy(&dir);
@@ -3611,22 +3732,18 @@ fn duplicate_filter_wakes_up_when_an_unchecked_peer_finishes_hashing() {
 }
 
 fn hash_updates(mut worker: Worker) -> (Snapshot, Vec<Snapshot>) {
+    let initial = worker.state.clone();
     let (commands, requests) = mpsc::channel();
-    let (updates, results) = mpsc::sync_channel(2);
+    let (updates, results) = update_channel(egui::Context::default());
     let thread = thread::spawn(move || {
-        worker
-            .run(&requests, &updates, &egui::Context::default())
-            .unwrap();
+        worker.run(&requests, &updates).unwrap();
     });
-    let timeout = Duration::from_secs(10);
-    let (initial, ready) = results.recv_timeout(timeout).unwrap();
-    assert!(ready);
     let mut snapshots = Vec::new();
     loop {
-        let (state, ack) = results.recv_timeout(timeout).unwrap();
-        assert!(!ack);
-        let active = state.hashing.active;
-        snapshots.push(state);
+        let update = results.next();
+        assert_eq!(update.replies, usize::from(snapshots.is_empty()));
+        let active = update.state.hashing.active;
+        snapshots.push(update.state);
         if !active {
             break;
         }

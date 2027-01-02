@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
@@ -41,7 +41,7 @@ pub struct Library {
     pending: usize,
     pub failed: bool,
     commands: Sender<Command>,
-    updates: Receiver<(Snapshot, bool)>,
+    updates: UpdateReceiver,
     playback_busy: Arc<AtomicBool>,
 }
 
@@ -261,20 +261,20 @@ pub enum Command {
 impl Library {
     pub fn start(context: egui::Context) -> Self {
         let (commands, requests) = mpsc::channel();
-        let (updates, receiver) = mpsc::sync_channel(2);
+        let (updates, receiver) = update_channel(context.clone());
         let playback_busy = Arc::new(AtomicBool::new(false));
         let busy = Arc::clone(&playback_busy);
         thread::spawn(move || {
             let result = Worker::open().and_then(|mut worker| {
                 worker.hashing.playback_busy = busy;
-                worker.run(&requests, &updates, &context)
+                worker.run(&requests, &updates)
             });
             if let Err(error) = result {
                 let state = Snapshot {
                     error: Some(error.to_string()),
                     ..Snapshot::default()
                 };
-                let _ = updates.send((state, true));
+                let _ = updates.send(state, true);
             }
             drop(updates);
             context.request_repaint();
@@ -316,13 +316,12 @@ impl Library {
         let mut resume = None;
         loop {
             match self.updates.try_recv() {
-                Ok((mut state, ack)) => {
-                    changed |= self.state.preview() != state.preview();
-                    resume = state.resume.take().or(resume);
-                    self.state = state;
-                    if ack {
-                        self.pending = self.pending.saturating_sub(1);
-                    }
+                Ok(mut update) => {
+                    changed |=
+                        update.preview_changed || self.state.preview() != update.state.preview();
+                    resume = update.state.resume.take().or(resume);
+                    self.state = update.state;
+                    self.pending = self.pending.saturating_sub(update.replies);
                 }
                 Err(TryRecvError::Empty) => return (changed, resume),
                 Err(TryRecvError::Disconnected) => {
@@ -337,19 +336,97 @@ impl Library {
     }
 
     pub fn shutdown(&self, position: Option<(Token, f64)>, volume: Option<f64>) {
-        // A command may still be in flight. Drain the bounded update
-        // channel so the worker can reach the final save and exit.
+        // The sender disconnects after the final save or its error.
         if self
             .commands
             .send(Command::Shutdown(position, volume))
             .is_ok()
         {
-            while let Ok((state, _)) = self.updates.recv() {
-                if let Some(error) = state.error {
+            while let Some(update) = self.updates.recv() {
+                if let Some(error) = update.state.error {
                     eprintln!("Library error during shutdown: {error}");
                 }
             }
         }
+    }
+}
+
+struct Update {
+    state: Snapshot,
+    replies: usize,
+    preview_changed: bool,
+}
+
+struct UpdateSender {
+    latest: Arc<Mutex<Option<Update>>>,
+    ready: SyncSender<()>,
+    context: egui::Context,
+}
+
+struct UpdateReceiver {
+    latest: Arc<Mutex<Option<Update>>>,
+    ready: Receiver<()>,
+}
+
+// PERF: A covered window can stop polling indefinitely. Keep only
+// the latest snapshot and one wakeup so discovery and hashing never
+// wait for a redraw or accumulate a backlog of obsolete frames.
+fn update_channel(context: egui::Context) -> (UpdateSender, UpdateReceiver) {
+    let latest = Arc::default();
+    let (send, ready) = mpsc::sync_channel(1);
+    let sender = UpdateSender {
+        latest: Arc::clone(&latest),
+        ready: send,
+        context,
+    };
+    (sender, UpdateReceiver { latest, ready })
+}
+
+impl UpdateSender {
+    fn send(&self, state: Snapshot, ack: bool) -> Result<()> {
+        let mut next = Update {
+            state,
+            replies: usize::from(ack),
+            preview_changed: false,
+        };
+        let mut latest = self.latest.lock().unwrap();
+        if let Some(previous) = latest.as_ref() {
+            // A preview can change and return to the same file.
+            // Resume and replies are also absent from later progress.
+            next.preview_changed =
+                previous.preview_changed || previous.state.preview() != next.state.preview();
+            next.state.resume = next.state.resume.or(previous.state.resume);
+            next.replies += previous.replies;
+        }
+        let previous = latest.replace(next);
+        drop(latest);
+        if previous.is_none() {
+            self.ready.try_send(())?;
+            self.context.request_repaint();
+        }
+        Ok(())
+    }
+}
+
+impl UpdateReceiver {
+    fn try_recv(&self) -> std::result::Result<Update, TryRecvError> {
+        self.ready.try_recv()?;
+        Ok(self.take())
+    }
+
+    fn recv(&self) -> Option<Update> {
+        self.ready.recv().ok()?;
+        Some(self.take())
+    }
+
+    // Take the wakeup first. Until the slot is empty the worker can
+    // replace its contents without sending a second wakeup.
+    fn take(&self) -> Update {
+        self.latest
+            .lock()
+            .unwrap()
+            .take()
+            .expect("One update per wakeup")
     }
 }
 
@@ -453,16 +530,10 @@ impl Worker {
         Ok(worker)
     }
 
-    fn run(
-        &mut self,
-        commands: &Receiver<Command>,
-        updates: &SyncSender<(Snapshot, bool)>,
-        context: &egui::Context,
-    ) -> Result<()> {
+    fn run(&mut self, commands: &Receiver<Command>, updates: &UpdateSender) -> Result<()> {
         self.update_snapshot()?;
-        updates.send((self.state.clone(), true))?;
+        updates.send(self.state.clone(), true)?;
         self.state.resume = None;
-        context.request_repaint();
         let mut last_update = Instant::now();
         let mut pending = false;
         loop {
@@ -559,12 +630,11 @@ impl Worker {
             } else {
                 self.update_snapshot()?;
             }
-            if updates.send((self.state.clone(), ack)).is_err() {
+            if updates.send(self.state.clone(), ack).is_err() {
                 break;
             }
             pending = false;
             last_update = Instant::now();
-            context.request_repaint();
         }
         Ok(())
     }

@@ -221,6 +221,16 @@ struct HeldKey {
 }
 
 impl eframe::App for PlayerApp<'_> {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // PERF: A hidden window can stop drawing mid-seek, so
+        // `ui` may never clear the reader's wait for playback.
+        if let Session::Library(library) = &self.review
+            && should_release_playback_priority(ctx)
+        {
+            library.set_playback_busy(false);
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Session::Library(library) = &self.review {
             let position = library.state.current.as_ref().and_then(|item| {
@@ -346,6 +356,10 @@ impl eframe::App for PlayerApp<'_> {
         }
         self.update_fullscreen(ui.ctx());
     }
+}
+
+fn should_release_playback_priority(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().visible() == Some(false))
 }
 
 impl PlayerApp<'_> {
@@ -959,6 +973,29 @@ mod tests {
     use super::*;
     use crate::test_support::click_widgets;
     use egui::{Event, Modifiers};
+
+    #[test]
+    fn playback_priority_survives_losing_focus_until_the_window_is_hidden() {
+        let context = egui::Context::default();
+        let mut input = egui::RawInput {
+            focused: false,
+            ..egui::RawInput::default()
+        };
+        for (occluded, minimized, release) in [
+            (None, None, false),
+            (Some(false), Some(false), false),
+            (Some(true), None, true),
+            (None, Some(true), true),
+        ] {
+            let viewport = input.viewports.get_mut(&input.viewport_id).unwrap();
+            viewport.focused = Some(false);
+            viewport.occluded = occluded;
+            viewport.minimized = minimized;
+            let _ = context.run_logic(&input, |ctx| {
+                assert_eq!(should_release_playback_priority(ctx), release);
+            });
+        }
+    }
 
     #[test]
     fn temporary_status_uses_pending_rank_and_shows_skips_separately() {
